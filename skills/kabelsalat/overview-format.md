@@ -13,13 +13,15 @@ The user names one directory per group as the overview root (`kabelsalat
 overview root DIR`). Every `*.md` file below it whose content starts with a
 YAML frontmatter block — a `---` line, YAML, a `---` line — containing an
 `id` is a node. Files without such a block or without an `id` are ignored, as
-is every directory whose name starts with `.`; symlinked directories are not
-followed, and only the exact extension `.md` is read (not `.markdown` or
+is every directory whose name starts with `.`, every `node_modules`
+directory and every cache directory holding a `CACHEDIR.TAG` file (cargo's
+`target/`); symlinked directories are not followed, and only the exact extension `.md` is read (not `.markdown` or
 `.mdx`). The Markdown after the frontmatter is the node's body.
 
 Make the root the directory that holds the node files (`docs/`, `overview/`),
-not the whole repository: everything below it is read and watched, which for
-a repository root means `target/`, `node_modules/` and the like. A root
+not the whole repository: everything below it is read and every directory
+watched. A root with more than 2000 directories below it is not read at all;
+the GUI says so in place of the map. A root
 without a single node file shows "No node files below the root" in the GUI
 with a setup checklist; the same checklist is behind the `?` button next to
 the zoom controls while the map is up.

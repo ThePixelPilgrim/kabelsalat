@@ -23,7 +23,9 @@ use crate::control;
 use crate::overview::canvas::{Callbacks, EmptyState, OverviewView, TabChip, Unmapped};
 use crate::overview::issues::{self, Issue, TaggedTab};
 use crate::overview::layout::{self, Layout, Metrics};
-use crate::overview::model::{Graph, Loaded, Source, load_root, overview_dirs, scan_root};
+use crate::overview::model::{
+    Graph, Loaded, MAX_WATCHED_DIRS, Source, load_root, overview_dirs, scan_root, skipped_dir,
+};
 use crate::overview::tagger::{self, ENV_LINKS, ENV_TAG_MARK, NodeSummary, Tags, Watermark};
 use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
@@ -7242,11 +7244,7 @@ impl App {
     /// A directory appeared below the root: watch it (and what is already
     /// below it) and take its files into the graph.
     fn overview_dir_created(&mut self, group_id: usize, dir: &Path) {
-        if dir
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with('.'))
-        {
+        if skipped_dir(dir) {
             return;
         }
         let Some(data) = self
@@ -7255,6 +7253,14 @@ impl App {
             .find(|g| g.id == group_id)
             .and_then(|g| g.overview.as_ref())
         else {
+            return;
+        };
+        // The limit is the root's as a whole. A tree that takes the group
+        // past it is not watched piecemeal: the reload gives the error state.
+        let room = MAX_WATCHED_DIRS.saturating_sub(data.monitors.len());
+        let Some(dirs) = overview_dirs(dir, room) else {
+            self.load_overview(group_id);
+            self.overview_changed(group_id);
             return;
         };
         let mut sources: Vec<Source> = data
@@ -7266,7 +7272,7 @@ impl App {
             .collect();
         sources.extend(scan_root(dir));
         let graph = Graph::build(sources);
-        let fresh = self.watch_overview_dirs(group_id, &overview_dirs(dir));
+        let fresh = self.watch_overview_dirs(group_id, &dirs);
         self.set_overview_graph(group_id, graph, None, None, None);
         if let Some(data) = self
             .groups

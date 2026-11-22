@@ -412,6 +412,15 @@ pub type Source = (PathBuf, Result<String, String>);
 /// How deep `scan_root` follows directories; a symlink loop ends here.
 const MAX_SCAN_DEPTH: usize = 64;
 
+/// Whether a directory below a root is left out of the overview, neither
+/// read nor watched: a name starting with `.`, a `node_modules` tree, or a
+/// cache directory carrying a `CACHEDIR.TAG` (cargo's `target/` does). Such
+/// trees hold no node files and can run to tens of thousands of directories.
+pub fn skipped_dir(dir: &Path) -> bool {
+    let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    name.starts_with('.') || name == "node_modules" || dir.join("CACHEDIR.TAG").is_file()
+}
+
 fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Source>) {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -429,12 +438,11 @@ fn scan_dir(dir: &Path, depth: usize, out: &mut Vec<Source>) {
             }
         };
         let path = entry.path();
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
         // `file_type` does not follow symlinks, so a symlinked directory is
         // neither read nor (in `overview_dirs`) watched; `is_dir` would.
         let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
         if is_dir {
-            if !name.starts_with('.') && depth < MAX_SCAN_DEPTH {
+            if !skipped_dir(&path) && depth < MAX_SCAN_DEPTH {
                 scan_dir(&path, depth + 1, out);
             }
         } else if path.extension().is_some_and(|ext| ext == "md") {
@@ -455,26 +463,34 @@ pub fn scan_root(root: &Path) -> Vec<Source> {
     out
 }
 
+/// How many directories one overview root may hold (the root included,
+/// skipped ones not counted). Each is watched by a monitor of its own on
+/// the GTK main loop, which walks every one of them on every wakeup: a
+/// whole repository's worth (118,000 in the case that set this limit)
+/// keeps a core busy while nothing happens.
+pub const MAX_WATCHED_DIRS: usize = 2000;
+
 /// `root` and every directory below it, breadth first, as `scan_root` walks
-/// them: directories whose name starts with `.` and symlinks are skipped.
-pub fn overview_dirs(root: &Path) -> Vec<PathBuf> {
+/// them: symlinks and the directories `skipped_dir` names are left out.
+/// `None` when that is more than `limit` directories; the walk stops there.
+pub fn overview_dirs(root: &Path, limit: usize) -> Option<Vec<PathBuf>> {
     let mut dirs = vec![root.to_path_buf()];
     let mut next = 0;
     while next < dirs.len() {
         if let Ok(entries) = std::fs::read_dir(&dirs[next]) {
             for entry in entries.flatten() {
-                let hidden = entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|name| name.starts_with('.'));
-                if !hidden && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    dirs.push(entry.path());
+                let path = entry.path();
+                if entry.file_type().is_ok_and(|kind| kind.is_dir()) && !skipped_dir(&path) {
+                    dirs.push(path);
                 }
             }
         }
+        if dirs.len() > limit {
+            return None;
+        }
         next += 1;
     }
-    dirs
+    Some(dirs)
 }
 
 /// What one read of an overview root yields. Pure over the file system, so
@@ -494,23 +510,38 @@ pub struct Loaded {
 /// Read `root`: the graph of its node files and the directories to watch.
 /// A root that is not a directory, or a directory that cannot be listed, is
 /// as unreadable as a missing one — the error state, not a blank map with
-/// an "unreadable file" issue naming the root.
+/// an "unreadable file" issue naming the root. So is a root holding more
+/// than `MAX_WATCHED_DIRS` directories: nothing below it is read or watched.
 pub fn load_root(root: &Path) -> Loaded {
+    load_root_capped(root, MAX_WATCHED_DIRS)
+}
+
+/// `load_root` with the directory limit as a parameter, for the tests.
+fn load_root_capped(root: &Path, limit: usize) -> Loaded {
+    let failed = |error: String| Loaded {
+        error: Some(error),
+        ..Loaded::default()
+    };
     let error = match std::fs::metadata(root) {
         Ok(meta) if meta.is_dir() => std::fs::read_dir(root).err().map(|e| e.to_string()),
         Ok(_) => Some("not a directory".to_string()),
         Err(err) => Some(err.to_string()),
     };
     if let Some(error) = error {
-        return Loaded {
-            error: Some(error),
-            ..Loaded::default()
-        };
+        return failed(error);
     }
+    // The directories first: listing them is cheap next to reading every
+    // file, and a root that is too large is not read at all.
+    let Some(dirs) = overview_dirs(root, limit) else {
+        return failed(format!(
+            "more than {limit} directories below the root; choose the directory \
+             that holds the node files, such as docs/, not the whole repository"
+        ));
+    };
     Loaded {
         error: None,
         graph: Graph::build(scan_root(root)),
-        dirs: overview_dirs(root),
+        dirs,
     }
 }
 
@@ -520,7 +551,8 @@ pub fn load_root(root: &Path) -> Loaded {
 pub fn setup_checklist() -> &'static [&'static str] {
     &[
         "Pick one directory for the node files, such as docs/ or overview/, \
-         not the whole repository: every *.md file below the root is read.",
+         not the whole repository: every *.md file below the root is read, \
+         and a root with more than 2000 directories is not read at all.",
         "Name node files *.md and keep them out of directories whose name \
          starts with a dot; symlinked directories are not followed.",
         "Start each node file on line 1 with a YAML frontmatter block: a --- \
@@ -1789,9 +1821,80 @@ owner: ops\ntags: [security, access]\n---\n# ADR-118: Emergency access account\n
         std::fs::create_dir_all(root.join(".git/objects")).unwrap();
         std::fs::write(root.join("a/n.md"), "x").unwrap();
         std::os::unix::fs::symlink(&root, root.join("a/loop")).unwrap();
-        let mut dirs = overview_dirs(&root);
+        let mut dirs = overview_dirs(&root, usize::MAX).unwrap();
         dirs.sort();
         assert_eq!(dirs, vec![root.clone(), root.join("a"), root.join("a/b")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A root with one node directory, a `node_modules` tree and a cache
+    /// directory (tagged as cargo tags `target/`), each holding a node file.
+    fn root_with_dependency_and_cache_dirs(name: &str) -> PathBuf {
+        let root = tmp_dir(name);
+        std::fs::create_dir_all(root.join("a")).unwrap();
+        std::fs::create_dir_all(root.join("web/node_modules/pkg")).unwrap();
+        std::fs::create_dir_all(root.join("target/doc")).unwrap();
+        std::fs::write(
+            root.join("target/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("a/n.md"), "---\nid: n\n---\n").unwrap();
+        std::fs::write(
+            root.join("web/node_modules/pkg/README.md"),
+            "---\nid: dep\n---\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("target/doc/t.md"), "---\nid: built\n---\n").unwrap();
+        root
+    }
+
+    #[test]
+    fn overview_dirs_skips_node_modules_and_cache_dirs() {
+        let root = root_with_dependency_and_cache_dirs("dirs-skip");
+        let mut dirs = overview_dirs(&root, usize::MAX).unwrap();
+        dirs.sort();
+        assert_eq!(dirs, vec![root.clone(), root.join("a"), root.join("web")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn scan_root_skips_node_modules_and_cache_dirs() {
+        let root = root_with_dependency_and_cache_dirs("scan-skip");
+        let paths: Vec<PathBuf> = scan_root(&root).into_iter().map(|(p, _)| p).collect();
+        assert_eq!(paths, vec![root.join("a/n.md")]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overview_dirs_gives_up_past_the_limit() {
+        let root = tmp_dir("dirs-limit");
+        for name in ["a", "b", "c/d"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        // The root, a, b, c and c/d: five directories.
+        assert_eq!(overview_dirs(&root, 5).map(|dirs| dirs.len()), Some(5));
+        assert_eq!(overview_dirs(&root, 4), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn load_root_with_too_many_directories_is_the_error_state_naming_the_limit() {
+        let root = tmp_dir("load-limit");
+        for name in ["a", "b", "c/d"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        std::fs::write(root.join("a/n.md"), "---\nid: n\n---\n").unwrap();
+        let fits = load_root_capped(&root, 5);
+        assert_eq!(fits.error, None);
+        assert!(fits.graph.node("n").is_some());
+        assert_eq!(fits.dirs.len(), 5);
+        let too_many = load_root_capped(&root, 4);
+        let error = too_many.error.expect("an error state");
+        assert!(error.contains("more than 4 directories"), "{error}");
+        assert!(error.contains("node files"), "{error}");
+        assert!(too_many.graph.is_empty());
+        assert!(too_many.dirs.is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
