@@ -39,7 +39,9 @@ File and line references are to `main` at `00c33ea`.
   only the `Child`/pid goes to the worker).
 - **App exit.** `shutdown_all` sends SIGTERM to every browser at once, waits one
   shared deadline (`STOP_GRACE`) for all of them, then SIGKILLs the rest. Exit
-  is the one place that blocks, because the window is closing anyway.
+  is the one place that blocks, because the window is closing anyway; quitting
+  can therefore take up to `STOP_GRACE` (accepted, the price of a complete
+  cookie flush).
 - **Escalation as a pure decision.** `browsers::stop_step(elapsed, leader_exited)
   -> StopStep { Wait, Kill, Done }`, unit-tested; the worker only loops over it.
 - **Orphan detection.** Before spawning on a profile, read
@@ -173,9 +175,13 @@ browser's current one is dropped.
 
 ### User-visible behaviour
 
-On the existing per-group browser tab (and the header menu):
+In a context menu on the browser tab (right click) and in the existing header
+menu, both offering the same entries:
 
-- **Save baseline** (label "Update baseline" once one exists).
+- **Save baseline** — no confirmation the first time; once a baseline exists the
+  label is "Update baseline…" and it asks for confirmation, because the old
+  baseline is replaced and cannot be restored (no second, previous baseline is
+  kept).
 - **Reset to baseline…** — only with a baseline, with confirmation.
 - **Delete completely…** — with confirmation.
 - A lock icon on the browser tab of a persistent browser.
@@ -184,7 +190,7 @@ On the existing per-group browser tab (and the header menu):
 |---|---|---|
 | Close browser (tab close / menu) | stopped, profile deleted, entry removed | stopped, profile kept, `running = false`; `Alt-2` restarts it |
 | Chromium dies | profile deleted, entry removed | profile kept, `running = false` |
-| App exit | profile deleted at next start (sweep) | profile kept, `running` unchanged |
+| App exit | stopped, profile deleted during shutdown (see below) | profile kept, `running` unchanged |
 | App start | gone; a group whose browser was ephemeral and wanted open gets a fresh one | restarted if `running`, with its continuing profile |
 | Group removed (prune) | stopped, deleted | stopped, kept, `origin_group = None`, `group.browser` dropped with the group |
 | Save baseline | becomes persistent | baseline replaced |
@@ -200,6 +206,11 @@ On the existing per-group browser tab (and the header menu):
   ephemeral one on the next `Alt-2`.
 - A persistent browser whose group was pruned has no group to show it until
   sub-project 4 adds the `+` menu; it stays on disk, untouched by the sweep.
+  Accepted for the interim: phases 1–3 offer no UI to start or delete it.
+- On app exit, ephemeral profiles are deleted on worker threads after their
+  process has exited; `shutdown_all` joins those threads before returning, so
+  logins of an ephemeral browser do not stay on disk until the next start. The
+  start sweep remains the fallback for a crash or a killed app.
 - An ephemeral browser that dies loses its profile. This reverses the rule of
   `2026-07-24-browser-pane-design.md` that an unexpected exit keeps the profile
   (and the test at `src/app.rs:8165`).
@@ -331,7 +342,14 @@ Transition rules:
 - **One enum per match.** `step` matches on the event, and inside each arm on
   the lifecycle (or the other way round) — never on a tuple
   `(lifecycle, event)`, because clippy's wildcard lint does not see `_` inside
-  tuple patterns. Every `match` is then a plain enum match the lint covers.
+  tuple patterns (verified on 2026-12-03: `_` and `other =>` arms are rejected,
+  `(_, _)` and `(S::B, _)` pass). Every `match` is then a plain enum match the
+  lint covers.
+- **Tuple matches are rejected by a test**, since clippy cannot: a unit test in
+  `src/browsers.rs` reads its own source (`include_str!("browsers.rs")`) and
+  fails if it contains `match (`. The effect executor in `src/app.rs` lives in
+  its own function and is covered by the same check over that file section
+  (delimited by marker comments).
 - **Lints.** `src/browsers.rs` starts with
   `#![deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants, clippy::wildcard_in_or_patterns)]`;
   the effect executor in `src/app.rs` carries the same `#[deny(...)]` on its
@@ -383,9 +401,13 @@ is intact (on start, an existing `.old` without a target is renamed back).
 The copy keeps cookies in Chromium's encrypted form; they decrypt again because
 the binary and its keyring key are the same. `resolve_binary` can pick
 `chromium` or `google-chrome` (`src/browser.rs:850-870`), which use different
-keyring keys; a baseline made with one does not decrypt in the other. The
-binary in use is recorded on the browser and a mismatch at start is reported in
-a toast (logins will be missing), not repaired.
+keyring keys; a baseline made with one does not decrypt in the other.
+Therefore the binary is pinned per browser: the first spawn records the
+resolved binary in `SavedBrowser.binary`, and every later start uses that
+binary if it is still on `PATH`. Only if it is gone does the start fall back to
+`resolve_binary` (and records the new one), with a toast that logins will be
+missing. Migrated browsers record the binary on their first start after the
+migration.
 
 ### Stable CDP port
 
@@ -409,6 +431,11 @@ back to `0` and the env is rewritten as today.
 - `copy_profile` on a fixture with dangling `Singleton*` symlinks, a cache
   directory, nested files and modes.
 - Baseline swap: success, failure leaves the old target, `.old` recovery.
+- Source check: no `match (` in `src/browsers.rs` or the marked executor
+  section of `src/app.rs`.
+- Binary pinning: recorded binary present → used; absent → fallback and
+  notice; none recorded → resolved and recorded (pure over a fabricated `PATH`
+  lookup).
 - `state.rs`: round trip of `Persistence` (both variants, both baselines) and
   `binary`; a phase-2 entry without `persistence` loads as
   `Persistent { baseline: None, running: false }`.
