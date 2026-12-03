@@ -80,7 +80,7 @@ pub struct SavedBrowser {
     pub uuid: String,                // stable, names the profile directory
     pub name: String,                // display name; group name at creation
     pub origin_group: Option<String>,// group uuid; None = "no group"
-    // phase 3 adds: persistent, has_baseline, running, port
+    // phase 3 adds: persistence, binary
 }
 ```
 
@@ -206,20 +206,37 @@ On the existing per-group browser tab (and the header menu):
 
 ### State
 
-`SavedBrowser` gains:
+`SavedBrowser` gains `persistence: Persistence`:
 
-- `persistent: bool`
-- `has_baseline: bool` — set only after the baseline rename succeeded.
-- `running: bool` — the user's desired state: set by start, cleared by a close
-  or a death of a persistent browser, **not** touched by `shutdown_all`
-  (state is saved again after shutdown, `src/app.rs:2475`; recording the
-  shutdown would clear it for everything).
-- `binary: Option<String>` — the Chromium binary the profile was created
-  with (see copy rules).
-- `port: Option<u16>` — see below. Not persisted.
+```rust
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Persistence {
+    Ephemeral,
+    Persistent { baseline: Baseline, running: bool },
+}
+
+pub enum Baseline { None, Saved }
+```
+
+plus `binary: Option<String>` (the Chromium binary the profile was created
+with, see copy rules). Illegal combinations are not representable: an ephemeral
+browser has no baseline and no `running` flag, a baseline implies persistence.
+
+- `Baseline::Saved` is set only after the baseline rename succeeded.
+- `running` is the user's desired state: set by start, cleared by a close or a
+  death of a persistent browser, **not** touched by `shutdown_all` (state is
+  saved again after shutdown, `src/app.rs:2475`; recording the shutdown would
+  clear it for everything).
+- An entry without `persistence` was written by phase 2, where every profile
+  survived restarts. Its serde default is `Persistent { baseline: None,
+  running: false }`, and the start-up repair sets `running` from the owning
+  group's `browser_open`. This is how migrated browsers become persistent
+  without a baseline.
+- The CDP port lives in the runtime lifecycle, not in `SavedBrowser` (see
+  below), so it cannot be serialized by mistake.
 
 Ephemeral browsers are written to `state.json` too, so a crash leaves a
-consistent record: on start, every non-persistent entry is dropped before the
+consistent record: on start, every `Ephemeral` entry is dropped before the
 sweep plan, and the sweep removes its directory. Dangling `group.browser`
 references (to a dropped or deleted browser) are cleared in the same pure
 repair step, for every group, not only those with `browser_open`.
@@ -230,31 +247,111 @@ start", `src/app.rs:2781`, `:6366`); pane visibility stays the unsaved
 
 ### Lifecycle state machine
 
-Pure, in `src/browsers.rs`, one per browser:
+Pure, in `src/browsers.rs`, one per browser. **Illegal states are
+unrepresentable**: every piece of data exists only in the variants where it is
+valid.
+
+```rust
+pub enum Lifecycle {
+    Stopped,
+    Starting { token: Token },
+    Ready    { token: Token, endpoint: Endpoint },
+    Stopping { token: Token, then: AfterStop },
+    Copying  { op: CopyOp, then: AfterCopy },
+}
+
+pub enum CopyOp    { SaveBaseline, ResetToBaseline }
+pub enum AfterStop { Dispose, Copy(CopyOp), Quit }
+pub enum AfterCopy { Restart, Close, Delete, Quit }
+
+pub enum Event {
+    Start,
+    CdpReady { token: Token, endpoint: Endpoint },
+    Died     { token: Token },
+    Stopped  { token: Token },
+    Close, SaveBaseline, ResetToBaseline, Delete,
+    CopyDone { result: Result<(), CopyError> },
+    Quit,
+}
+
+pub struct BrowserModel { persistence: Persistence, lifecycle: Lifecycle, /* port, next token */ }
+
+impl BrowserModel {
+    pub fn step(self, event: Event) -> (BrowserModel, Vec<Effect>);
+}
+```
 
 ```
-Stopped ──start──▶ Starting(token) ──CdpReady(token)──▶ Ready(token, endpoint)
-   ▲                    │ died(token)                      │ died(token)
+Stopped ──Start──▶ Starting(token) ──CdpReady(token)──▶ Ready(token, endpoint)
+   ▲                    │ Died(token)                      │ Died(token)
    │                    ▼                                  ▼
    └──────────────── (dispose per table) ◀─────────────────┘
-Ready/Starting ──close|save|reset|delete──▶ Stopping(token, after)
-Stopping ──BrowserStopped(token)──▶ after ∈ { Dispose, Copy(op) }
-Copying(op) ──CopyDone(ok|err)──▶ Starting(new token)   (save/reset restart)
-                                ▶ Stopped               (app quitting)
+Ready/Starting ──Close|SaveBaseline|ResetToBaseline|Delete|Quit──▶ Stopping(token, then)
+Stopping ──Stopped(token)──▶ then: Dispose → Stopped | Copy(op) → Copying | Quit → Stopped
+Copying ──CopyDone──▶ then: Restart → Starting(new token) | Close/Delete/Quit → Stopped
 ```
 
-- `died(token)` is honoured only in `Starting`/`Ready` with the current token.
+Consequences of the types:
+
+- An endpoint exists only in `Ready`; `KABELSALAT_CDP` is read from there and
+  nowhere else.
+- `Token` has a private field and is minted only by `step` (on every transition
+  into `Starting`). `src/app.rs` can carry a token back in a message but never
+  fabricate one, so a stale `CdpReady`, `Died` or `Stopped` is recognised by
+  comparing with the token held in the current variant.
+- `ResetToBaseline` with `Baseline::None` and `SaveBaseline`/`ResetToBaseline`
+  while `Stopping`/`Copying` produce no effects; the UI disables those actions,
+  the machine still handles the input explicitly.
+- `Effect` is an enum too (`Spawn { token, port }`, `Signal { token }`,
+  `Copy(CopyOp)`, `RemoveProfile`, `SaveState`, `Toast(Notice)`,
+  `PublishEndpoint`, `UnpublishEndpoint`); `src/app.rs` executes effects and
+  feeds results back as events, nothing else changes a browser's state.
+
+Transition rules:
+
+- `Died(token)` is honoured only in `Starting`/`Ready` with the current token.
   A process that exits while `Stopping` is the expected outcome, not a death,
   so the 2 s death poll (`src/app.rs:4003-4040`) cannot turn a deliberate stop
   into "ephemeral profile deleted" in the middle of a save.
-- `start` in `Stopping`/`Copying` is a no-op: save and reset always restart
+- `Start` in `Stopping`/`Copying` is a no-op: save and reset always restart
   afterwards, close and delete end in `Stopped` and a later `Alt-2` starts
-  normally. `Alt-2`, the CLI's `OpenBrowser` and the restore path all go through
-  `start`, so none can spawn into a half-copied profile.
-- Close / delete requested while `Copying`: recorded as the follow-up and
-  applied when the copy finishes.
-- The state machine returns effects (spawn, signal, copy, delete, save state);
-  `src/app.rs` executes them.
+  normally. `Alt-2`, the CLI's `OpenBrowser` and the restore path all send
+  `Start`, so none can spawn into a half-copied profile.
+- `Close` / `Delete` / `Quit` while `Copying` replace `then`; they are applied
+  when the copy finishes. `Quit` wins over everything.
+
+#### Enforcing exhaustiveness
+
+- **No catch-all arms.** No `_` arm and no bare-binding arm (`other =>`) in any
+  match over `Lifecycle`, `Event`, `AfterStop`, `AfterCopy`, `CopyOp`,
+  `Persistence`, `Baseline` or `Effect` — in `src/browsers.rs` and in the code
+  of `src/app.rs` that executes effects. Or-patterns naming the variants
+  (`Lifecycle::Stopping { .. } | Lifecycle::Copying { .. } =>`) are allowed;
+  `..` for struct fields is allowed.
+- **One enum per match.** `step` matches on the event, and inside each arm on
+  the lifecycle (or the other way round) — never on a tuple
+  `(lifecycle, event)`, because clippy's wildcard lint does not see `_` inside
+  tuple patterns. Every `match` is then a plain enum match the lint covers.
+- **Lints.** `src/browsers.rs` starts with
+  `#![deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants, clippy::wildcard_in_or_patterns)]`;
+  the effect executor in `src/app.rs` carries the same `#[deny(...)]` on its
+  function. CI already runs `cargo clippy -D warnings`. Adding a variant then
+  fails to compile or lint at every match until it is handled.
+- **No `matches!` / `if let` for decisions** on these enums in `step`; they hide
+  the missing cases. Read-only accessors (e.g. `fn endpoint(&self) ->
+  Option<&Endpoint>`) are written as full matches too.
+- **Coverage test.** `fn lifecycle_index(&Lifecycle) -> usize` and
+  `fn event_index(&Event) -> usize` are exhaustive matches without wildcard; a
+  test builds one sample per variant, asserts the indices cover `0..N`, and runs
+  `step` on **every** (state, event) pair. A new variant fails to compile until
+  it has an index and fails the test until it has a sample. For every pair the
+  test checks invariants:
+  - `Spawn` is emitted only on a transition into `Starting`, with the new
+    token;
+  - `Copy` is emitted only on `Stopping` → `Copying`;
+  - `RemoveProfile` is never emitted for `Persistent` except on `Delete`;
+  - a stale token never changes the state or emits an effect;
+  - after `Quit`, no `Spawn` is ever emitted.
 
 ### Save baseline / reset
 
@@ -263,8 +360,8 @@ Both run in `Copying`, i.e. after a clean stop (phase 1), on a worker thread:
 1. Copy `profile` → `baseline.tmp` (reset: `baseline` → `profile.tmp`).
 2. Rename the old target to `<target>.old`, rename `.tmp` → target, delete
    `.old`.
-3. Report `CopyDone`. On success: save sets `persistent = true,
-   has_baseline = true`; state is written.
+3. Report `CopyDone`. On success: save sets `Persistence::Persistent {
+   baseline: Baseline::Saved, .. }`; state is written.
 4. Restart (new token), Chromium restores its pages (`--restore-last-session`
    is already passed on every launch, `src/browser.rs:309`).
 
@@ -303,15 +400,18 @@ back to `0` and the env is rewritten as today.
 
 ### Tests
 
-- State machine: every transition in the diagram, stale tokens dropped, death
-  while `Stopping` ignored, start while `Copying` a no-op, close during copy
-  applied afterwards, quit during copy.
+- State machine: the all-pairs coverage test with its invariants (see
+  "Enforcing exhaustiveness"), plus named tests for every transition in the
+  diagram, stale tokens dropped, death while `Stopping` ignored, start while
+  `Copying` a no-op, close during copy applied afterwards, quit during copy.
 - Disposition table for phase 3 (both kinds, every event).
 - Repair: non-persistent entries dropped, dangling group references cleared.
 - `copy_profile` on a fixture with dangling `Singleton*` symlinks, a cache
   directory, nested files and modes.
 - Baseline swap: success, failure leaves the old target, `.old` recovery.
-- `state.rs`: round trip of the new fields; `port` is not serialized.
+- `state.rs`: round trip of `Persistence` (both variants, both baselines) and
+  `binary`; a phase-2 entry without `persistence` loads as
+  `Persistent { baseline: None, running: false }`.
 
 ## Documentation (with phase 3)
 
