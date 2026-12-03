@@ -6,7 +6,19 @@ with save baseline / reset / delete. Each phase lands on its own and leaves
 `main` working. The one-browser-per-group model, the per-group pane host and the
 CLI stay as they are; sharing browsers between groups is sub-project 4.
 
-File and line references are to `main` at `00c33ea`.
+File and line references are to `main` at `00c33ea` (verified 2026-12-03).
+
+## Principles
+
+- **Nothing automatic ever deletes a persistent profile.** Only the user's
+  "Delete completely" does. Corrupt or missing `state.json`, a downgrade, a
+  crash mid-migration or mid-copy must leave every persistent profile on disk.
+- **The browser directory is its own source of truth.** Each browser directory
+  carries a `meta.json`; the sweep reads it, not `state.json`. `state.json` only
+  says which group shows which browser.
+- **Illegal states are unrepresentable**, and every match over the lifecycle
+  types is exhaustive without catch-all arms (phase 3, "Enforcing
+  exhaustiveness").
 
 ## Phase 1 — Clean stop
 
@@ -15,9 +27,12 @@ File and line references are to `main` at `00c33ea`.
 - Teardown sends SIGTERM to Chromium's process group, waits `TERM_GRACE`
   (300 ms, `src/browser.rs:64-69`), then SIGKILL. That is too short for Chromium
   to flush cookies, so a fresh login can be lost on app exit or close.
-- `terminate_child` sleep-polls on the caller's thread (`src/browser.rs:654-696`),
-  called from the GTK thread (`src/app.rs:3773`, `:2451`, `:5127`). Raising the
-  grace there would freeze the UI.
+- The wait sleep-polls on the caller's thread, and every caller is the GTK
+  thread: `terminate_child` (`src/browser.rs:654-696`) from a close
+  (`src/app.rs:3773`) and from `Drop` (`src/browser.rs:639-646` → `teardown`,
+  `:436-441`); `terminate_children` (`src/browser.rs:567`) via `shutdown_all`
+  from app exit (`src/app.rs:2451`) and from `prune_empty_groups`
+  (`src/app.rs:5127-5133`). Raising the grace there would freeze the UI.
 - Chromium runs in its own process group without a parent-death signal
   (`src/browser.rs:505-515`). After an app crash it survives and holds
   `SingletonLock`, so a later start on that profile hands off to the orphan
@@ -25,38 +40,52 @@ File and line references are to `main` at `00c33ea`.
 
 ### Design
 
-- **Grace.** `STOP_GRACE = 3 s` replaces `TERM_GRACE`. Sequence: SIGTERM to the
+- **Grace.** `BROWSER_STOP_GRACE = 3 s` replaces `TERM_GRACE` (`android.rs`
+  already has a `STOP_GRACE`, `src/android.rs:244`). Sequence: SIGTERM to the
   process group, wait until the group leader has exited or the grace has
-  elapsed, then SIGKILL the group. No CDP `Browser.close` (there is no
-  WebSocket client in the dependency tree; SIGTERM is Chromium's clean shutdown
-  path).
-- **Off the GTK thread.** A stop takes the `Browser` out of its slot first (the
-  existing `take()` that distinguishes a deliberate close from a death,
-  `src/app.rs:3756`), hands the child, the pane and the profile disposition to a
-  worker thread, and the worker reports `Msg::BrowserStopped { browser, token }`.
-  The pane widget is unparented on the GTK thread before the handoff and
-  dropped there when the message arrives (GTK objects stay on the GTK thread;
-  only the `Child`/pid goes to the worker).
-- **App exit.** `shutdown_all` sends SIGTERM to every browser at once, waits one
-  shared deadline (`STOP_GRACE`) for all of them, then SIGKILLs the rest. Exit
-  is the one place that blocks, because the window is closing anyway; quitting
-  can therefore take up to `STOP_GRACE` (accepted, the price of a complete
-  cookie flush).
-- **Escalation as a pure decision.** `browsers::stop_step(elapsed, leader_exited)
-  -> StopStep { Wait, Kill, Done }`, unit-tested; the worker only loops over it.
-- **Orphan detection.** Before spawning on a profile, read
-  `<profile>/SingletonLock` (a symlink to `<hostname>-<pid>`). If the hostname
-  is ours and `/proc/<pid>` is a live process whose cmdline contains
-  `--user-data-dir=<profile>`, SIGTERM its process group with the same grace,
-  then spawn. A pure `browsers::lock_owner(link_target, hostname, proc_root,
-  profile) -> Option<pid>` takes a fabricated `/proc` root in tests.
+  elapsed, then SIGKILL the group. No CDP `Browser.close`: there is no
+  WebSocket client in the dependency tree, and SIGTERM is Chromium's clean
+  shutdown path.
+- **Taking a browser apart.** `Browser` has a `Drop` impl, so fields cannot be
+  moved out of it. It gets `fn into_parts(self) -> BrowserParts { pane:
+  WaylandPane, child: Child, profile: PathBuf }` (implemented with
+  `ManuallyDrop`), the only way to stop a browser.
+- **Off the GTK thread.** Close and prune call `into_parts`, unparent the pane
+  and keep it in an app-side map keyed by `(browser uuid, token)`, and hand only
+  the `Child` to a stop worker. The worker reports `Msg::BrowserStopped { uuid,
+  token }` (both plain data, `Msg` stays `Send`); on arrival the pane is
+  `close()`d and dropped on the GTK thread. The pane's compositor runs on its
+  own thread (klamottenkiste v0.2.1), so keeping it alive unparented during the
+  stop is safe.
+- **`Drop` never blocks.** A `Browser` dropped without `into_parts` (a bug or a
+  panic path) SIGKILLs its process group and returns; debug builds assert that
+  this does not happen.
+- **Pid registry.** Every live Chromium pid (process group) is in an
+  `Arc<Mutex<…>>` registry shared with the stop workers; a worker removes its
+  entry when the leader has exited. App exit uses it to reach children a worker
+  is still waiting for.
+- **App exit.** `shutdown` sends SIGTERM to every pid in the registry, waits
+  one shared deadline (`BROWSER_STOP_GRACE`), then SIGKILLs the rest. Exit is
+  the one place that blocks (the window is closing anyway); quitting can take
+  up to the grace plus the bounded cleanup of phase 3.
+- **Escalation as a pure decision.** `browsers::stop_step(elapsed,
+  leader_exited) -> StopStep { Wait, Kill, Done }`; workers and exit loop over
+  it.
+- **Orphan detection.** Before spawning on a profile (and, in phase 2, before
+  migrating a directory), read `<profile>/SingletonLock`, a symlink to
+  `<hostname>-<pid>`. If the hostname is ours and `/proc/<pid>` is a live
+  process whose cmdline contains `--user-data-dir=<profile>` for this profile's
+  current or pre-migration path, SIGTERM its process group with the same grace,
+  then continue. Pure `browsers::lock_owner(link_target, hostname, proc_root,
+  profile_paths) -> Option<Pid>` over a fabricated `/proc` root in tests.
 
 ### Tests
 
-- `stop_step` table: before grace not exited → Wait; exited → Done; past grace
-  → Kill.
+- `stop_step`: before the grace and not exited → Wait; exited → Done; past the
+  grace → Kill.
 - `lock_owner`: other host, dead pid, live pid with a different profile, live
-  pid with our profile, malformed link.
+  pid with our current path, live pid with the pre-migration path, malformed
+  link.
 
 ## Phase 2 — Browser identity and disk layout
 
@@ -64,112 +93,122 @@ File and line references are to `main` at `00c33ea`.
 
 - Profiles live at `<state_dir>/browsers/<group-uuid>` (`src/browser.rs:780-782`)
   and the startup sweep deletes any entry whose name is not a live group uuid
-  (`src/browser.rs:887-937`). Keying a profile by anything else in that
-  directory would make an older binary delete it on a downgrade.
-- `prune_empty_groups` removes `profile_dir(group.uuid)` and tears down the
-  group's browser with `ProfileDisposition::Remove` (`src/app.rs:5114-5133`).
+  (`src/browser.rs:887-937`). A corrupt `state.json` (which loads as defaults,
+  `src/state.rs:372-395`) or a downgrade therefore deletes profiles.
+- `prune_empty_groups` removes `profile_dir(group.uuid)` and the group's browser
+  with `ProfileDisposition::Remove` (`src/app.rs:5114-5133`).
 - `CdpReady` is keyed by the reusable group id (`src/app.rs:914`); a late
   message from a previous incarnation can be installed on a new one.
 
 ### Design
 
-#### Registry
+#### Disk layout and `meta.json`
 
-New pure module `src/browsers.rs`. In this phase it holds:
+```
+<state_dir>/browser-profiles/<browser-uuid>/meta.json   identity, written first
+<state_dir>/browser-profiles/<browser-uuid>/profile/    Chromium --user-data-dir
+<state_dir>/browser-profiles/<browser-uuid>/baseline/   phase 3
+```
 
 ```rust
-pub struct SavedBrowser {
-    pub uuid: String,                // stable, names the profile directory
-    pub name: String,                // display name; group name at creation
-    pub origin_group: Option<String>,// group uuid; None = "no group"
-    // phase 3 adds: persistence, binary
+pub struct BrowserMeta {
+    pub uuid: String,
+    pub name: String,                  // group name at creation
+    pub origin_group: Option<String>,  // group uuid; None = "no group"
+    pub binary: Option<String>,        // phase 3
+    pub migrated_from: Option<String>, // old group uuid, for idempotent migration
+    #[serde(default)]
+    pub persistence: Option<PersistenceMeta>, // phase 3; None = written by phase 2
 }
 ```
 
-- `SavedState` gains `browsers: Vec<SavedBrowser>`, `SavedGroup` gains
-  `browser: Option<String>` (the browser uuid), both `#[serde(default)]`.
-  Uuids are `String`, like the rest of the codebase.
-- A group's browser is created on first `Alt-2` (as today) with a fresh uuid;
-  the group references it.
-
-#### Disk layout
-
-```
-<state_dir>/browser-profiles/<browser-uuid>/profile   Chromium --user-data-dir
-<state_dir>/browser-profiles/<browser-uuid>/baseline  phase 3
-```
-
-- New root, so an older binary's sweep over `browsers/` never sees it. A
-  downgrade loses access to migrated logins but does not delete them; upgrading
-  again finds them.
+- `meta.json` is written atomically (temp file + rename) **before** the
+  `profile/` directory is created, so a browser directory without a readable
+  `meta.json` was not created by this code; it is left alone and reported.
 - Directories are created with mode 0700 (today they end up 0755).
-- `Browser::spawn` takes the browser uuid and derives the profile from it.
+- A new root: an older binary never looks into `browser-profiles/`.
+- `SavedGroup` gains `browser: Option<String>` (browser uuid,
+  `#[serde(default)]`). `state.json` holds no browser list.
+- `Browser::spawn` takes the browser uuid and derives the profile from it;
   `start_cdp_poll` uses `Browser::profile()` instead of rebuilding the path from
-  the group uuid (`src/app.rs:3978-3979`).
-- Seeding and `default_url` still apply only to a freshly created `profile`.
+  the group uuid (`src/app.rs:3978-3979`). Seeding and `default_url` still apply
+  only to a freshly created `profile/`.
+- `mod browsers` is registered in `src/lib.rs`.
 
-#### Migration (state first, idempotent)
+#### Registry
 
-A pure planner `browsers::plan_migration(state, old_entries, new_entries) ->
-Vec<MigrationStep>` over the loaded state and directory listings of
-`browsers/` and `browser-profiles/`. Steps for each group that has a directory
-`browsers/<group-uuid>`:
+The pure module `src/browsers.rs` holds the registry built from the `meta.json`
+files (read at start-up next to `state.json`, small files) and the planners
+below. The app keeps it in memory and writes a browser's `meta.json` whenever
+its identity changes.
 
-1. If the group has no `browser`: create a `SavedBrowser` (fresh uuid, name =
-   group name, origin = group), set `group.browser`, **write `state.json`**.
-2. Create `browser-profiles/<browser-uuid>/` (0700) and rename
-   `browsers/<group-uuid>` → `browser-profiles/<browser-uuid>/profile`. A rename
-   within `state_dir`, no copy.
+#### Migration (meta first, idempotent, nothing deleted)
 
-Re-running after a crash between 1 and 2 finds the entry and the old directory
-and repeats step 2; after step 2 the old directory is gone and nothing is
-planned. Migration runs before the sweep and before any browser is spawned.
-Remaining entries under `browsers/` that belong to no group are left to the old
-sweep rule, which still runs over `browsers/` until it is empty.
+Pure planner `browsers::plan_migration(groups, old_entries, new_metas) ->
+Vec<MigrationStep>`. **Every** directory under `browsers/` (except
+`.trash-*`) is migrated, with or without a group: directories without a group
+become browsers with `origin_group = None` instead of being swept.
 
-#### Sweep (guarded)
+1. Orphan detection (phase 1) on the old path.
+2. If no `meta.json` has `migrated_from = <dir name>`: create
+   `browser-profiles/<new uuid>/` (0700) and write its `meta.json` (name = group
+   name or the directory name, origin = group if it exists).
+3. Set `group.browser` for every group that got a browser and write
+   `state.json` **once** for the whole batch. If the write fails, stop: no
+   rename happens, the next start re-plans from the metas.
+4. Rename `browsers/<dir>` → `browser-profiles/<uuid>/profile`. A rename within
+   `state_dir`; on `EXDEV` (the old root is a symlink to another filesystem) the
+   directory is left in place, the app shows a notice, and the next start
+   retries.
 
-`browsers::plan_sweep(load_outcome, browsers, entries) -> Vec<PathBuf>`:
+Replays after a crash at any point find the meta via `migrated_from` and
+continue with the missing steps. `browsers/.trash-*` entries are deleted as
+today. Once `browsers/` is empty the old sweep has nothing to do and is
+removed with this phase.
 
-- The listing of `browser-profiles/` is taken once, before any spawn, and only
-  that snapshot is swept (today the sweep races restore spawns,
-  `src/app.rs:4049-4075`).
-- An entry is removed if no `SavedBrowser` has its uuid. Leftover `*.tmp`
-  directories inside a browser directory (phase 3) are removed too.
-- **Stand-down.** If `state.json` was missing or corrupt (it then loads as
-  defaults, `src/state.rs:396-404`) and `browser-profiles/` is not empty,
-  nothing is swept. The load path reports which case occurred
-  (`LoadOutcome { Loaded, Missing, Corrupt }`).
-- **Never automatically:** an entry containing `baseline/` is not swept, even
-  without a state entry. Only "Delete completely" removes it.
-- Removal keeps today's mechanism (delete on a worker thread).
+**Downgrade.** An older binary never sees `browser-profiles/`; it starts fresh
+per-group profiles under `browsers/` and drops `group.browser` from
+`state.json`. Re-upgrading migrates those new directories as further browsers
+and re-links each group to its newest one; the earlier browsers stay on disk
+with their origin group in `meta.json`. Nothing is lost, the user may see
+duplicates (sub-project 4 lists them).
 
-#### Disposition
+#### Sweep
 
-`prune_empty_groups`, `CloseBrowser`, `BrowserDied` and `shutdown_all` no longer
-delete directories themselves; they ask
-`browsers::disposition(event, browser) -> Disposition { Keep, Remove }` and act
-on it. `reclaimable_profiles` goes away. In this phase the outcomes equal
-today's: close and group removal → Remove (directory and registry entry); death
-and app exit → Keep.
+`browsers::plan_sweep(entries_with_meta) -> Vec<PathBuf>` over a listing of
+`browser-profiles/` taken once, before any spawn:
+
+- removes `.trash-*` entries first (a trash entry may contain `baseline/`; the
+  trash rule wins);
+- removes `*.tmp` directories inside a browser directory and recovers `.old`
+  (see phase 3, "Save baseline / reset");
+- in phase 2 removes **no** browser directory. Close and prune delete their
+  browser's directory directly, as today, through the trash rename. A crash
+  between a close and its deletion leaves a directory with meta behind; that is
+  accepted (rare, and never data loss);
+- in phase 3 additionally removes a browser directory whose meta says
+  `Ephemeral`; nothing else.
+
+The sweep no longer depends on `state.json`, so a corrupt or missing state file
+cannot cause deletions. `profile_sweep_allowed` and `reclaimable_profiles` are
+removed.
 
 #### Incarnation token
 
-Every spawn gets a `token: u64`. `CdpReady`, `BrowserDied` and
-`BrowserStopped` carry `(browser uuid, token)`; a message whose token is not the
-browser's current one is dropped.
+Every spawn gets a `Token`. `CdpReady`, `BrowserDied` and `BrowserStopped`
+carry `(browser uuid, token)`; a message whose token is not the browser's
+current one is dropped. Phase 3 moves this check into the state machine.
 
 ### Tests
 
-- Migration planner: fresh install, old layout, crash after step 1, crash after
-  step 2, group without a directory, directory without a group, already
-  migrated.
-- Sweep planner: unknown entry removed, known kept, `*.tmp` removed, entry with
-  `baseline/` kept, stand-down on Missing/Corrupt with entries, no stand-down
-  when the directory is empty.
-- Disposition table for this phase.
-- `state.rs`: round trip with `browsers` and `group.browser`; an old
-  `state.json` without them loads.
+- Migration planner: fresh install, old layout with groups, directory without
+  group, crash after the meta write, crash after the state write, failed state
+  write, `EXDEV`, already migrated, `.trash-*` in the old root, downgrade
+  re-upgrade (old meta with `migrated_from`, new directory for the same group).
+- Sweep planner: trash with `baseline/` removed, `*.tmp` removed, directory
+  without meta kept, phase-2 directories kept.
+- `meta.json` round trip; `state.rs` round trip with `group.browser`; an old
+  `state.json` without it loads.
 
 ## Phase 3 — Persistence
 
@@ -178,216 +217,240 @@ browser's current one is dropped.
 In a context menu on the browser tab (right click) and in the existing header
 menu, both offering the same entries:
 
-- **Save baseline** — no confirmation the first time; once a baseline exists the
-  label is "Update baseline…" and it asks for confirmation, because the old
-  baseline is replaced and cannot be restored (no second, previous baseline is
-  kept).
+- **Save baseline** — no confirmation the first time; once a baseline exists
+  the label is "Update baseline…" and it asks for confirmation, because the old
+  baseline is replaced and cannot be restored (no previous baseline is kept).
 - **Reset to baseline…** — only with a baseline, with confirmation.
 - **Delete completely…** — with confirmation.
 - A lock icon on the browser tab of a persistent browser.
 
-| Event | Ephemeral | Persistent |
+All three work on a running and on a stopped persistent browser. On a running
+one they stop it, act, and (save, reset) start it again; on a stopped one it
+stays stopped.
+
+| Situation | Ephemeral | Persistent |
 |---|---|---|
-| Close browser (tab close / menu) | stopped, profile deleted, entry removed | stopped, profile kept, `running = false`; `Alt-2` restarts it |
-| Chromium dies | profile deleted, entry removed | profile kept, `running = false` |
-| App exit | stopped, profile deleted during shutdown (see below) | profile kept, `running` unchanged |
-| App start | gone; a group whose browser was ephemeral and wanted open gets a fresh one | restarted if `running`, with its continuing profile |
-| Group removed (prune) | stopped, deleted | stopped, kept, `origin_group = None`, `group.browser` dropped with the group |
+| Close browser | stopped, profile deleted | stopped, profile kept; `Alt-2` restarts it |
+| Chromium dies | profile deleted | profile kept, stopped |
+| App exit | profile deleted during shutdown (bounded, see below) | kept |
+| App start | gone; a group whose browser ran gets a fresh one | restarted if its group's browser ran, with its continuing profile |
+| Group removed (prune) | stopped, deleted | stopped, kept, `origin_group = None` |
 | Save baseline | becomes persistent | baseline replaced |
 | Reset to baseline | — | profile replaced by a copy of the baseline |
-| Delete completely | as close | stopped, profile + baseline + entry deleted |
+| Delete completely | as close | stopped, profile + baseline + meta deleted |
 
 - A persistent browser always restarts from its continuing profile (history,
   open pages, cookies refreshed since the baseline). Only Reset goes back.
-- Migrated browsers (phase 2) become **persistent without a baseline**: today
-  their profiles already survive restarts, and no startup copy is needed. Reset
-  is disabled until the user saves one.
-- A group whose persistent browser was removed by "Delete completely" gets a new
-  ephemeral one on the next `Alt-2`.
+- Browsers from phase 2 (`persistence: None` in their meta, including all
+  migrated ones) are **persistent without a baseline**: their profiles already
+  survive restarts today, and no startup copy is needed. Reset is disabled
+  until the user saves one.
+- A group whose browser was deleted gets a new ephemeral one on the next
+  `Alt-2`.
 - A persistent browser whose group was pruned has no group to show it until
-  sub-project 4 adds the `+` menu; it stays on disk, untouched by the sweep.
-  Accepted for the interim: phases 1–3 offer no UI to start or delete it.
-- On app exit, ephemeral profiles are deleted on worker threads after their
-  process has exited; `shutdown_all` joins those threads before returning, so
-  logins of an ephemeral browser do not stay on disk until the next start. The
-  start sweep remains the fallback for a crash or a killed app.
-- An ephemeral browser that dies loses its profile. This reverses the rule of
-  `2026-07-24-browser-pane-design.md` that an unexpected exit keeps the profile
-  (and the test at `src/app.rs:8165`).
+  sub-project 4 adds the `+` menu; it stays on disk. Accepted for the interim:
+  phases 1–3 offer no UI to start or delete it.
+- An ephemeral browser that dies loses its profile. This reverses today's rule
+  that an unexpected exit keeps the profile (`src/app.rs:1945-1947`).
+- **App exit cleanup is bounded.** After the processes have exited, every
+  ephemeral profile is renamed to `.trash-*` immediately (cheap, the profile is
+  gone from its path), then deleted on worker threads that `shutdown` joins
+  until a total exit budget of 5 s is used up. Whatever is left is removed by
+  the next start's sweep.
 
-### State
-
-`SavedBrowser` gains `persistence: Persistence`:
+### Persistence on disk
 
 ```rust
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Persistence {
+pub enum PersistenceMeta {
     Ephemeral,
-    Persistent { baseline: Baseline, running: bool },
+    Persistent { #[serde(default)] baseline: Baseline },
+    #[serde(other)]
+    Unknown,
 }
 
-pub enum Baseline { None, Saved }
+#[serde(rename_all = "snake_case")]
+pub enum Baseline { #[default] None, Saved }
 ```
 
-plus `binary: Option<String>` (the Chromium binary the profile was created
-with, see copy rules). Illegal combinations are not representable: an ephemeral
-browser has no baseline and no `running` flag, a baseline implies persistence.
+- In `BrowserMeta.persistence: Option<PersistenceMeta>`, `None` means "written
+  by phase 2" and is repaired explicitly to `Persistent { baseline: None }`
+  (no `Default` impl that could make new browsers persistent by mistake).
+- `Unknown` (a kind written by a later version) and an unreadable `meta.json`
+  are never swept, never started, and reported once in a notice.
+- Whether a group's browser should run at the next start is not stored on the
+  browser. `SavedGroup.browser_open` keeps that meaning and is **derived** at
+  save time from the model (`BrowserModel::wants_running`), so it no longer
+  flips to `false` while a browser is stopped for a save
+  (`src/app.rs:6366-6369`).
 
-- `Baseline::Saved` is set only after the baseline rename succeeded.
-- `running` is the user's desired state: set by start, cleared by a close or a
-  death of a persistent browser, **not** touched by `shutdown_all` (state is
-  saved again after shutdown, `src/app.rs:2475`; recording the shutdown would
-  clear it for everything).
-- An entry without `persistence` was written by phase 2, where every profile
-  survived restarts. Its serde default is `Persistent { baseline: None,
-  running: false }`, and the start-up repair sets `running` from the owning
-  group's `browser_open`. This is how migrated browsers become persistent
-  without a baseline.
-- The CDP port lives in the runtime lifecycle, not in `SavedBrowser` (see
-  below), so it cannot be serialized by mistake.
+### Runtime model
 
-Ephemeral browsers are written to `state.json` too, so a crash leaves a
-consistent record: on start, every `Ephemeral` entry is dropped before the
-sweep plan, and the sweep removes its directory. Dangling `group.browser`
-references (to a dropped or deleted browser) are cleared in the same pure
-repair step, for every group, not only those with `browser_open`.
-
-`browser_open` keeps its current meaning ("group has a browser or wants one at
-start", `src/app.rs:2781`, `:6366`); pane visibility stays the unsaved
-`panes_visible`.
-
-### Lifecycle state machine
-
-Pure, in `src/browsers.rs`, one per browser. **Illegal states are
-unrepresentable**: every piece of data exists only in the variants where it is
-valid.
+One `BrowserModel` per browser in `src/browsers.rs`; it is the only owner of a
+browser's runtime state. `meta.json` is written from it (effect `WriteMeta`),
+`browser_open` is derived from it, and the app's `Browser` handles and panes
+are keyed by its tokens.
 
 ```rust
-pub enum Lifecycle {
+pub enum BrowserModel {
+    Ephemeral  { id: Identity, life: EphemeralLife },
+    Persistent { id: Identity, baseline: Baseline, life: PersistentLife },
+}
+
+// An ephemeral browser has no Stopped state: stopping one ends it.
+pub enum EphemeralLife {
+    Starting { token: Token },
+    Ready    { token: Token, endpoint: Endpoint },
+    Stopping { token: Token, then: EphemeralAfterStop },
+    Saving   { then: AfterFirstSave },
+}
+pub enum EphemeralAfterStop { Dispose, SaveBaseline { then: AfterFirstSave } }
+pub enum AfterFirstSave     { Restart, Stop, Delete }
+
+pub enum PersistentLife {
     Stopped,
     Starting { token: Token },
     Ready    { token: Token, endpoint: Endpoint },
     Stopping { token: Token, then: AfterStop },
     Copying  { op: CopyOp, then: AfterCopy },
 }
-
 pub enum CopyOp    { SaveBaseline, ResetToBaseline }
-pub enum AfterStop { Dispose, Copy(CopyOp), Quit }
-pub enum AfterCopy { Restart, Close, Delete, Quit }
-
-pub enum Event {
-    Start,
-    CdpReady { token: Token, endpoint: Endpoint },
-    Died     { token: Token },
-    Stopped  { token: Token },
-    Close, SaveBaseline, ResetToBaseline, Delete,
-    CopyDone { result: Result<(), CopyError> },
-    Quit,
-}
-
-pub struct BrowserModel { persistence: Persistence, lifecycle: Lifecycle, /* port, next token */ }
+pub enum AfterStop { Stay, Restart, Delete, Copy { op: CopyOp, then: AfterCopy } }
+pub enum AfterCopy { Restart, Stay, Delete }
 
 impl BrowserModel {
-    pub fn step(self, event: Event) -> (BrowserModel, Vec<Effect>);
+    pub fn step(self, event: Event, tokens: &mut TokenSource)
+        -> (Option<BrowserModel>, Vec<Effect>); // None: the browser is gone
+    pub fn quit(&self) -> QuitPlan;              // synchronous exit path
+    pub fn wants_running(&self) -> bool;
 }
 ```
 
+`Identity` holds the `BrowserMeta` fields plus the session's CDP port (not
+serialized). `Token` has a private field; only `TokenSource` in
+`src/browsers.rs` creates tokens, so the app can carry a token back in a message
+but never fabricate one.
+
+What the types rule out: an endpoint outside `Ready`; a stopped ephemeral
+browser; resetting an ephemeral browser; a copy while Chromium runs; a token in
+`Stopped`. `ResetToBaseline` with `Baseline::None` is representable in
+`Copying { op }` and is prevented by `step` (and checked by the coverage
+test).
+
+### Events and effects
+
+```rust
+pub enum Event {
+    Start,
+    Spawned     { token: Token, binary: String },
+    SpawnFailed { token: Token, error: String },
+    CdpReady    { token: Token, endpoint: Endpoint },
+    CdpTimeout  { token: Token },
+    Died        { token: Token },
+    Stopped     { token: Token },
+    CopyDone    { result: Result<(), CopyError> },
+    Close, SaveBaseline, ResetToBaseline, Delete,
+    OriginRemoved,
+}
+
+pub enum Effect {
+    Spawn { token: Token, port: Option<u16>, binary: Option<String> },
+    Stop { token: Token },          // into_parts + stop worker (phase 1)
+    Copy(CopyOp),                   // worker thread
+    RemoveProfile,                  // trash rename + worker delete
+    RemoveAll,                      // profile + baseline + meta
+    WriteMeta,
+    PublishEndpoint, UnpublishEndpoint,
+    Notice(Notice),
+}
 ```
-Stopped ──Start──▶ Starting(token) ──CdpReady(token)──▶ Ready(token, endpoint)
-   ▲                    │ Died(token)                      │ Died(token)
-   │                    ▼                                  ▼
-   └──────────────── (dispose per table) ◀─────────────────┘
-Ready/Starting ──Close|SaveBaseline|ResetToBaseline|Delete|Quit──▶ Stopping(token, then)
-Stopping ──Stopped(token)──▶ then: Dispose → Stopped | Copy(op) → Copying | Quit → Stopped
-Copying ──CopyDone──▶ then: Restart → Starting(new token) | Close/Delete/Quit → Stopped
-```
 
-Consequences of the types:
+The app runs effects from a queue: executing a synchronous effect (`Spawn`
+returns `Spawned` or `SpawnFailed`) pushes the resulting event onto the queue,
+and the loop calls `step` until the queue is empty — no recursion. Browser
+messages are handled in one function that ends with the usual `save_state()`;
+there is no `SaveState` effect. `browsers::disposition` from phase 2 is
+replaced by `step`.
 
-- An endpoint exists only in `Ready`; `KABELSALAT_CDP` is read from there and
-  nowhere else.
-- `Token` has a private field and is minted only by `step` (on every transition
-  into `Starting`). `src/app.rs` can carry a token back in a message but never
-  fabricate one, so a stale `CdpReady`, `Died` or `Stopped` is recognised by
-  comparing with the token held in the current variant.
-- `ResetToBaseline` with `Baseline::None` and `SaveBaseline`/`ResetToBaseline`
-  while `Stopping`/`Copying` produce no effects; the UI disables those actions,
-  the machine still handles the input explicitly.
-- `Effect` is an enum too (`Spawn { token, port }`, `Signal { token }`,
-  `Copy(CopyOp)`, `RemoveProfile`, `SaveState`, `Toast(Notice)`,
-  `PublishEndpoint`, `UnpublishEndpoint`); `src/app.rs` executes effects and
-  feeds results back as events, nothing else changes a browser's state.
+### Transition table
 
-Transition rules:
+`—` = ignored: no state change, no effect. A token event "matches" when its
+token equals the one in the current variant; a non-matching token is always
+ignored. E = ephemeral, P = persistent. Effects in brackets.
 
-- `Died(token)` is honoured only in `Starting`/`Ready` with the current token.
-  A process that exits while `Stopping` is the expected outcome, not a death,
-  so the 2 s death poll (`src/app.rs:4003-4040`) cannot turn a deliberate stop
-  into "ephemeral profile deleted" in the middle of a save.
-- `Start` in `Stopping`/`Copying` is a no-op: save and reset always restart
-  afterwards, close and delete end in `Stopped` and a later `Alt-2` starts
-  normally. `Alt-2`, the CLI's `OpenBrowser` and the restore path all send
-  `Start`, so none can spawn into a half-copied profile.
-- `Close` / `Delete` / `Quit` while `Copying` replace `then`; they are applied
-  when the copy finishes. `Quit` wins over everything.
+| Event \ state | P `Stopped` | `Starting(t)` | `Ready(t)` | `Stopping(t, then)` | P `Copying` / E `Saving` |
+|---|---|---|---|---|---|
+| `Start` | `Starting(new)` [Spawn] | — | — | P: `Stay` → `Restart`, `Copy{then: Stay}` → `then=Restart`, else —; E: — | P: `then=Stay` → `Restart`, else —; E: — |
+| `Spawned(t)` | — | record binary; [WriteMeta, Notice if it changed] | — | — | — |
+| `SpawnFailed(t)` | — | P: `Stopped` [Notice]; E: gone [RemoveProfile, Notice] | — | — | — |
+| `CdpReady(t, ep)` | — | `Ready(t, ep)`, record port [PublishEndpoint] | — | — | — |
+| `CdpTimeout(t)` | — | forget port; P: `Stopping(t, Stay)`, E: `Stopping(t, Dispose)` [Stop, Notice] | — | — | — |
+| `Died(t)` | — | P: `Stopped` [UnpublishEndpoint]; E: gone [UnpublishEndpoint, RemoveProfile] | same as `Starting` | — (the stop worker reports `Stopped`) | — |
+| `Stopped(t)` | — | — | — | per `then` (below) | — |
+| `CopyDone(r)` | — | — | — | — | per `then` (below) |
+| `Close` | — | P: `Stopping(t, Stay)`, E: `Stopping(t, Dispose)` [Stop, UnpublishEndpoint] | same as `Starting` | P: `Restart` → `Stay`, `Copy{then}` → `then=Stay`, else —; E: `SaveBaseline{then}` → `then=Stop`, else — | P: `Restart` → `Stay`, else —; E: `Restart` → `Stop`, else — |
+| `SaveBaseline` | `Copying(Save, Stay)` [Copy] | P: `Stopping(t, Copy{Save, Restart})`; E: `Stopping(t, SaveBaseline{Restart})` [Stop, UnpublishEndpoint] | same as `Starting` | — | — |
+| `ResetToBaseline` | `baseline=Saved`: `Copying(Reset, Stay)` [Copy]; else — | P with `Saved`: `Stopping(t, Copy{Reset, Restart})` [Stop, UnpublishEndpoint]; else — | same as `Starting` | — | — |
+| `Delete` | gone [RemoveAll] | P: `Stopping(t, Delete)`; E: `Stopping(t, Dispose)` [Stop, UnpublishEndpoint] | same as `Starting` | P: `then=Delete`; E: `Dispose`, `SaveBaseline{then}` → `then=Delete` | `then=Delete` |
+| `OriginRemoved` | P: `origin=None` [WriteMeta] | P: `origin=None`, then as `Close` [WriteMeta]; E: as `Delete` | same as `Starting` | P: `origin=None`, then as `Close`; E: as `Delete` | P: `origin=None`, then as `Close`; E: as `Delete` |
 
-#### Enforcing exhaustiveness
+`Stopped(t)` in `Stopping(t, then)`:
 
-- **No catch-all arms.** No `_` arm and no bare-binding arm (`other =>`) in any
-  match over `Lifecycle`, `Event`, `AfterStop`, `AfterCopy`, `CopyOp`,
-  `Persistence`, `Baseline` or `Effect` — in `src/browsers.rs` and in the code
-  of `src/app.rs` that executes effects. Or-patterns naming the variants
-  (`Lifecycle::Stopping { .. } | Lifecycle::Copying { .. } =>`) are allowed;
-  `..` for struct fields is allowed.
-- **One enum per match.** `step` matches on the event, and inside each arm on
-  the lifecycle (or the other way round) — never on a tuple
-  `(lifecycle, event)`, because clippy's wildcard lint does not see `_` inside
-  tuple patterns (verified on 2026-12-03: `_` and `other =>` arms are rejected,
-  `(_, _)` and `(S::B, _)` pass). Every `match` is then a plain enum match the
-  lint covers.
-- **Tuple matches are rejected by a test**, since clippy cannot: a unit test in
-  `src/browsers.rs` reads its own source (`include_str!("browsers.rs")`) and
-  fails if it contains `match (`. The effect executor in `src/app.rs` lives in
-  its own function and is covered by the same check over that file section
-  (delimited by marker comments).
-- **Lints.** `src/browsers.rs` starts with
-  `#![deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants, clippy::wildcard_in_or_patterns)]`;
-  the effect executor in `src/app.rs` carries the same `#[deny(...)]` on its
-  function. CI already runs `cargo clippy -D warnings`. Adding a variant then
-  fails to compile or lint at every match until it is handled.
-- **No `matches!` / `if let` for decisions** on these enums in `step`; they hide
-  the missing cases. Read-only accessors (e.g. `fn endpoint(&self) ->
-  Option<&Endpoint>`) are written as full matches too.
-- **Coverage test.** `fn lifecycle_index(&Lifecycle) -> usize` and
-  `fn event_index(&Event) -> usize` are exhaustive matches without wildcard; a
-  test builds one sample per variant, asserts the indices cover `0..N`, and runs
-  `step` on **every** (state, event) pair. A new variant fails to compile until
-  it has an index and fails the test until it has a sample. For every pair the
-  test checks invariants:
-  - `Spawn` is emitted only on a transition into `Starting`, with the new
-    token;
-  - `Copy` is emitted only on `Stopping` → `Copying`;
-  - `RemoveProfile` is never emitted for `Persistent` except on `Delete`;
-  - a stale token never changes the state or emits an effect;
-  - after `Quit`, no `Spawn` is ever emitted.
+| `then` | Result |
+|---|---|
+| P `Stay` | `Stopped` |
+| P `Restart` | `Starting(new)` [Spawn] |
+| P `Delete` | gone [RemoveAll] |
+| P `Copy { op, then }` | `Copying(op, then)` [Copy(op)] |
+| E `Dispose` | gone [RemoveProfile] |
+| E `SaveBaseline { then }` | `Saving(then)` [Copy(SaveBaseline)] |
+
+`CopyDone(result)`:
+
+| State, `then` | `Ok` | `Err` |
+|---|---|---|
+| P `Copying(op, Restart)` | Save: `baseline=Saved` [WriteMeta]; → `Starting(new)` [Spawn] | [Notice]; → `Starting(new)` [Spawn] |
+| P `Copying(op, Stay)` | Save: `baseline=Saved` [WriteMeta]; → `Stopped` | [Notice]; → `Stopped` |
+| P `Copying(op, Delete)` | gone [RemoveAll] | gone [RemoveAll] |
+| E `Saving(Restart)` | becomes P `{Saved, Starting(new)}` [WriteMeta, Spawn] | [Notice]; E `Starting(new)` [Spawn] |
+| E `Saving(Stop)` | becomes P `{Saved, Stopped}` [WriteMeta] | [Notice]; gone [RemoveProfile] |
+| E `Saving(Delete)` | gone [RemoveAll] | gone [RemoveAll] |
+
+`wants_running` is true in `Starting`, `Ready`, `Stopping` with `then` =
+`Restart`, `Copy { then: Restart }` or `SaveBaseline { then: Restart }`, and
+`Copying`/`Saving` with `then = Restart`; false otherwise.
+
+### Exit path (`quit`)
+
+relm4 does not run `update()` on the way out (`src/app.rs:2473-2475`), so
+`Stopped` and `CopyDone` would never arrive. Exit therefore does not go through
+`step`. `BrowserModel::quit(&self) -> QuitPlan` (an exhaustive match) says per
+browser: keep or trash the profile (ephemeral → trash, persistent → keep), and
+whether a copy is being abandoned. `shutdown` then:
+
+1. SIGTERMs every pid in the registry (including those held by stop workers),
+   waits the shared grace, SIGKILLs the rest (phase 1).
+2. Abandons running copies: the worker threads die with the process. Because a
+   baseline or profile is only ever replaced by rename, either the old or the
+   new version is intact; leftover `.tmp`/`.old` are handled by the next
+   start's sweep.
+3. Trashes and deletes ephemeral profiles within the exit budget (see above).
 
 ### Save baseline / reset
 
-Both run in `Copying`, i.e. after a clean stop (phase 1), on a worker thread:
+Both run in `Copying`/`Saving`, i.e. after a clean stop, on a worker thread:
 
 1. Copy `profile` → `baseline.tmp` (reset: `baseline` → `profile.tmp`).
 2. Rename the old target to `<target>.old`, rename `.tmp` → target, delete
    `.old`.
-3. Report `CopyDone`. On success: save sets `Persistence::Persistent {
-   baseline: Baseline::Saved, .. }`; state is written.
-4. Restart (new token), Chromium restores its pages (`--restore-last-session`
-   is already passed on every launch, `src/browser.rs:309`).
+3. Report `CopyDone`.
+4. Restart if `then = Restart`; Chromium restores its pages
+   (`--restore-last-session` is already passed on every launch,
+   `src/browser.rs:309`).
 
-On failure (e.g. disk full) the `.tmp` is removed, the previous target is
-untouched, Chromium restarts anyway and a toast names the error. A quit while
-copying ends the process; the leftover `.tmp`/`.old` is cleaned by the sweep,
-and because the target is replaced by rename, either the old or the new version
-is intact (on start, an existing `.old` without a target is renamed back).
+On failure (e.g. disk full) the `.tmp` is removed and the previous target is
+untouched. On start, the sweep removes `*.tmp` and, where `<target>.old` exists
+without `<target>`, renames it back; where both exist, `.old` is deleted.
 
 **Copy rules** (`browsers::copy_profile(from, to)`, tested on a fixture):
 
@@ -401,13 +464,11 @@ is intact (on start, an existing `.old` without a target is renamed back).
 The copy keeps cookies in Chromium's encrypted form; they decrypt again because
 the binary and its keyring key are the same. `resolve_binary` can pick
 `chromium` or `google-chrome` (`src/browser.rs:850-870`), which use different
-keyring keys; a baseline made with one does not decrypt in the other.
-Therefore the binary is pinned per browser: the first spawn records the
-resolved binary in `SavedBrowser.binary`, and every later start uses that
-binary if it is still on `PATH`. Only if it is gone does the start fall back to
-`resolve_binary` (and records the new one), with a toast that logins will be
-missing. Migrated browsers record the binary on their first start after the
-migration.
+keyring keys. Therefore the binary is pinned per browser: `Spawn` carries the
+pinned binary, the app uses it if it is still on `PATH` and otherwise falls
+back to `resolve_binary`; `Spawned { binary }` records what was used, with a
+notice that logins will be missing when it changed. Browsers from phase 2 pin
+on their first start.
 
 ### Stable CDP port
 
@@ -415,43 +476,85 @@ Save and reset restart Chromium, and `--remote-debugging-port=0`
 (`src/browser.rs:322`) would give it a new port, breaking running agents whose
 `KABELSALAT_CDP` was set earlier (`tmux set-environment` only reaches later
 processes). So a browser keeps its port for the app session: the first start
-uses `0` and records the port read from `DevToolsActivePort`; later starts pass
-that port explicitly. If Chromium fails to bind it (it writes no
-`DevToolsActivePort` within the existing poll timeout), the next attempt falls
-back to `0` and the env is rewritten as today.
+uses `0` and `CdpReady` records the port; later `Spawn`s pass it explicitly.
+`CdpTimeout` forgets the port, so the next start falls back to `0` and the env
+is rewritten as today.
+
+Limits, documented: another local process can take the port while Chromium
+restarts, and the browser's WebSocket path changes on every launch
+(`src/browser.rs:793-797`). Agents connect through the HTTP endpoint (which
+rediscovers the WebSocket path) and re-resolve the endpoint with
+`kabelsalat browser` when a connection fails.
+
+### Enforcing exhaustiveness
+
+- **No catch-all arms.** No `_` arm and no bare-binding arm (`other =>`) in any
+  match over `BrowserModel`, `EphemeralLife`, `PersistentLife`, the `After*`
+  enums, `CopyOp`, `PersistenceMeta`, `Baseline`, `Event` or `Effect` — in
+  `src/browsers.rs` and in the effect executor of `src/app.rs`. Or-patterns
+  naming the variants are allowed; `..` for struct fields is allowed.
+- **One enum per match.** `step` matches on the event, and inside each arm on
+  the model and its life — never on a tuple. Clippy's wildcard lint does not
+  see `_` inside tuple patterns (checked 2026-12-03: `_` and `other =>` arms
+  are rejected, `(_, _)` and `(S::B, _)` pass).
+- **Lints.** `src/browsers.rs` starts with
+  `#![deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants, clippy::wildcard_in_or_patterns)]`;
+  the effect executor in `src/app.rs` carries the same `#[deny(...)]`. CI runs
+  `cargo clippy -D warnings`.
+- **Tuple matches are rejected by a test**, since clippy cannot: a unit test
+  reads `src/browsers.rs` and the executor section of `src/app.rs` (between
+  marker comments; the marker strings are defined outside the checked region)
+  and fails if it finds the needle, built at runtime as `concat!("match", " (")`
+  so the test does not match itself.
+- **No `matches!` / `if let` for decisions** on these enums; read-only accessors
+  are full matches too.
+- **Coverage test.** `fn state_index(&BrowserModel) -> usize` and
+  `fn event_index(&Event) -> usize` are exhaustive matches without wildcard
+  (state index over model kind × life variant × `then`). A test builds one
+  sample per index, asserts the samples cover every index, and runs `step` on
+  **every** (state, event) pair, with matching and with stale tokens. A new
+  variant fails to compile until it has an index and fails the test until it
+  has a sample. Invariants checked for every pair:
+  - the result equals the transition table (the table is encoded as the test's
+    expectation);
+  - `Spawn` only on a transition into `Starting`, with a new token;
+  - `Copy` only into `Copying`/`Saving`; never `ResetToBaseline` with
+    `Baseline::None`;
+  - `RemoveProfile` never for a persistent browser; `RemoveAll` only after
+    `Delete` (or `OriginRemoved` of an ephemeral browser);
+  - a stale token never changes the state or emits an effect.
 
 ### Tests
 
-- State machine: the all-pairs coverage test with its invariants (see
-  "Enforcing exhaustiveness"), plus named tests for every transition in the
-  diagram, stale tokens dropped, death while `Stopping` ignored, start while
-  `Copying` a no-op, close during copy applied afterwards, quit during copy.
-- Disposition table for phase 3 (both kinds, every event).
-- Repair: non-persistent entries dropped, dangling group references cleared.
+- The coverage test above, plus named tests for every row of the three tables.
+- `quit`: every variant → plan.
+- `wants_running` for every variant.
+- Repair: `persistence: None` → `Persistent { None }`; `Unknown` and an
+  unreadable meta → never swept, never started.
 - `copy_profile` on a fixture with dangling `Singleton*` symlinks, a cache
   directory, nested files and modes.
-- Baseline swap: success, failure leaves the old target, `.old` recovery.
-- Source check: no `match (` in `src/browsers.rs` or the marked executor
-  section of `src/app.rs`.
-- Binary pinning: recorded binary present → used; absent → fallback and
-  notice; none recorded → resolved and recorded (pure over a fabricated `PATH`
-  lookup).
-- `state.rs`: round trip of `Persistence` (both variants, both baselines) and
-  `binary`; a phase-2 entry without `persistence` loads as
-  `Persistent { baseline: None, running: false }`.
+- Baseline swap: success; failure leaves the old target; `.old` recovery with
+  and without the target.
+- Binary pinning: pinned present → used; absent → fallback and notice; none
+  pinned → resolved and recorded (pure over a fabricated `PATH` lookup).
+- Source check: no tuple match in the checked regions.
+- `meta.json` round trip of every `PersistenceMeta` variant, a missing
+  `baseline`, an unknown `kind`.
 
 ## Documentation (with phase 3)
 
 - `skills/kabelsalat/SKILL.md`, browser section: the browser is ephemeral unless
   the user saved a baseline; an agent cannot save one and asks the user to log
   in and choose "Save baseline" when a workflow needs a lasting login; the
-  endpoint is stable across save/reset within a session; a persistent,
+  endpoint is kept across save/reset within a session but can change, so
+  re-resolve with `kabelsalat browser` on connection errors; a persistent,
   logged-in profile is reachable by any local process through the
   unauthenticated CDP endpoint.
-- `README.md`: the three actions; "Close browser" deletes the profile only of an
-  ephemeral browser.
+- `README.md`: the three actions; "Close browser" deletes the profile only of
+  an ephemeral browser.
 - `CLAUDE.md`: `src/browsers.rs` in the lists of pure, unit-tested modules;
-  runtime fact for `browser-profiles/`.
+  runtime fact for `browser-profiles/` and `meta.json`; the rule that nothing
+  automatic deletes a persistent profile.
 - `2026-07-24-browser-pane-design.md`: note pointing here for the changed
   death rule and profile location.
 
