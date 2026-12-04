@@ -404,7 +404,7 @@ browser, not only while one runs.
 | App exit | profile deleted during shutdown (bounded, see below) | kept |
 | App start | gone; a group whose browser ran gets a fresh one | restarted if its group's browser ran, with its continuing profile |
 | Group removed (prune) | stopped, deleted | stopped, kept, `origin_group = None` |
-| Save baseline | becomes persistent once the copy succeeded | baseline replaced |
+| Save baseline | becomes persistent at once, then saves like a persistent one | baseline replaced |
 | Reset to baseline | — | profile replaced by a copy of the baseline |
 | Delete completely | as close | stopped, profile + baseline + meta deleted |
 
@@ -421,8 +421,16 @@ browser, not only while one runs.
   phases 1–3 offer no UI to start or delete it.
 - An ephemeral browser that dies loses its profile. This reverses today's rule
   that an unexpected exit keeps the profile (`src/app.rs:1945-1947`).
-- A browser that does not publish a CDP endpoint is stopped. Today it keeps
-  running without one (`src/app.rs:1976-1978`); see "Open decisions".
+- **"Save baseline" makes an ephemeral browser persistent the moment it is
+  chosen**, before the stop and the copy (decided 2026-12-04). A failed copy,
+  or quitting the app during it, leaves a persistent browser without a
+  baseline — the state migrated browsers are in — never a lost profile.
+- A browser that does not publish a CDP endpoint within 10 s is stopped, with
+  a notice and no automatic restart; an ephemeral one loses its profile
+  (decided 2026-12-04). Today it keeps running without an endpoint
+  (`src/app.rs:1976-1978`).
+- While a browser is saved or reset its tab is gone, without a placeholder
+  (decided 2026-12-04).
 - **App exit is bounded** by `EXIT_BUDGET = 5 s` in total, the stop grace
   included: after the processes have exited, every directory to remove is
   renamed to `.trash-*` (cheap, the browser is gone from its path), then
@@ -459,15 +467,13 @@ Checked 2026-12-04 against serde 1.0.229: `{"kind":"ephemeral"}`,
 missing or `null` `persistence` is `None`; `{}` and an unknown `baseline`
 value are errors, i.e. the meta is `Unreadable`.
 
-`BrowserModel::load(meta: BrowserMeta, has_baseline: bool) -> Load`
-(`has_baseline`: the scan saw a `baseline/` directory):
+`BrowserModel::load(meta: BrowserMeta) -> Load`:
 
 | `persistence` | `Load` | Then |
 |---|---|---|
 | `None` | `Model(Persistent { baseline: None, life: Stopped }), rewrite = true` | the app writes the meta once (`Persistent`), so later versions need not know the phase-2 form |
 | `Persistent { baseline }` | `Model(…Stopped), rewrite = false` | |
-| `Ephemeral`, `has_baseline` | `Model(Persistent { baseline: Saved, life: Stopped }), rewrite = true` | a crash hit between the first save's rename of `baseline.tmp` (its commit point) and `WriteMeta` |
-| `Ephemeral` otherwise | `Skip` | removed by the sweep |
+| `Ephemeral` | `Skip` | removed by the sweep |
 | `Unknown` | `Skip` | kept, see below |
 
 In phase 3 `plan_links` clears every link to a browser that yields no model.
@@ -478,7 +484,7 @@ In phase 3 `plan_links` clears every link to a browser that yields no model.
   are never swept, never started, never rewritten, and reported together in
   one notice at start-up. Their group is unlinked like any other without a
   model, so `Alt-2` gives it a new ephemeral browser; the directory stays on
-  disk.
+  disk (decided 2026-12-04).
 - Whether a group's browser should run at the next start is not stored on the
   browser. `SavedGroup.browser_open` keeps that meaning and is **derived** at
   save time: `browser_open_desired` (`src/app.rs:6366-6368`) takes
@@ -507,15 +513,13 @@ pub enum BrowserModel {
     Persistent { id: Identity, baseline: Baseline, life: PersistentLife },
 }
 
-// An ephemeral browser has no Stopped state: stopping one ends it.
+// An ephemeral browser has no Stopped state and never copies: stopping one
+// ends it, and "Save baseline" turns it into a persistent one first.
 pub enum EphemeralLife {
     Starting { token: Token },
     Ready    { token: Token, endpoint: CdpEndpoint },
-    Stopping { token: Token, then: EphemeralAfterStop },
-    Saving   { then: AfterFirstSave },
+    Stopping { token: Token },   // always disposes
 }
-pub enum EphemeralAfterStop { Dispose, SaveBaseline { then: AfterFirstSave } }
-pub enum AfterFirstSave     { Restart, Stop, Delete }
 
 pub enum PersistentLife {
     Stopped,
@@ -549,11 +553,12 @@ existing `browser::CdpEndpoint` (`src/browser.rs:793-797`). `Identity` holds no
 persistence, so it cannot disagree with the variant.
 
 What the types rule out: an endpoint outside `Ready`; a stopped ephemeral
-browser; resetting an ephemeral browser; a copy while Chromium runs; a token in
-`Stopped`. Representable but never produced by `step`, and asserted by the
-coverage test: `ResetToBaseline` with `Baseline::None`. `Copy { then: Delete }`
-and `SaveBaseline { then: Delete }` inside `Stopping` are not produced either
-(`Delete` replaces the whole `then`), but `step` handles them like any other.
+browser; an ephemeral browser that outlives its stop; copying or resetting an
+ephemeral browser; a copy while Chromium runs; a token in `Stopped`.
+Representable but never produced by `step`, and asserted by the coverage test:
+`ResetToBaseline` with `Baseline::None`. `Copy { then: Delete }` inside
+`Stopping` is not produced either (`Delete` replaces the whole `then`), but
+`step` handles it like any other.
 
 ### Events and effects
 
@@ -599,45 +604,46 @@ token equals the one in the current variant; otherwise it is ignored. E =
 ephemeral, P = persistent. Effects in brackets, in emission order. A cell
 without E/P applies to both.
 
-| Event \ state | P `Stopped` | `Starting(t)` | `Ready(t)` | `Stopping(t, then)` | P `Copying(op, then)` / E `Saving(then)` |
-|---|---|---|---|---|---|
-| `Start` | `Starting(new)` [Spawn] | — | — | P: `Stay` → `Restart`; `Copy{op, Stay}` → `Copy{op, Restart}`; else —. E: `SaveBaseline{Stop}` → `SaveBaseline{Restart}`; else — | `Stay`/`Stop` → `Restart`; else — |
-| `Spawned(t, b)` | — | `binary = b`; [WriteMeta] if it differs, plus [Notice(BinaryChanged)] if one was pinned | — | — | — |
-| `SpawnFailed(t)` | — | P: `Stopped` [Notice]; E: gone [RemoveDir, Notice] | — | — | — |
-| `CdpReady(t, ep)` | — | `Ready(t, ep)`, `port = ep.port` [PublishEndpoint] | — | — | — |
-| `CdpTimeout(t)` | — | `port = None`; P: `Stopping(t, Stay)`, E: `Stopping(t, Dispose)` [Stop, Notice] | — | — | — |
-| `Died(t)` | — | P: `Stopped` [UnpublishEndpoint]; E: gone [UnpublishEndpoint, RemoveDir] | as `Starting` | — (the stop worker reports `Stopped`) | — |
-| `Stopped(t)` | — | — | — | per `then`, below | — |
-| `CopyDone(r)` | — | — | — | — | per `then`, below |
-| `Close` | — | P: `Stopping(t, Stay)`, E: `Stopping(t, Dispose)` [UnpublishEndpoint, Stop] | as `Starting` | P: `Restart` → `Stay`; `Copy{op, Restart}` → `Copy{op, Stay}`; else —. E: `SaveBaseline{Restart}` → `SaveBaseline{Stop}`; else — | P: `Restart` → `Stay`; E: `Restart` → `Stop`; else — |
-| `SaveBaseline` | `Copying(Save, Stay)` [Copy(Save)] | P: `Stopping(t, Copy{Save, Restart})`; E: `Stopping(t, SaveBaseline{Restart})` [UnpublishEndpoint, Stop] | as `Starting` | — | — |
-| `ResetToBaseline` | `Saved`: `Copying(Reset, Stay)` [Copy(Reset)]; else — | P with `Saved`: `Stopping(t, Copy{Reset, Restart})` [UnpublishEndpoint, Stop]; else — | as `Starting` | — | — |
-| `Delete` | gone [RemoveDir] | P: `Stopping(t, Delete)`; E: `Stopping(t, Dispose)` [UnpublishEndpoint, Stop] | as `Starting` | P: `Stopping(t, Delete)`; E: `Stopping(t, Dispose)` | `then = Delete` |
-| `OriginRemoved` | `origin_group = None` [WriteMeta] | P: `origin_group = None` [WriteMeta], then as `Close`; E: as `Delete` | as `Starting` | as `Starting` | as `Starting` |
+| Event \ state | P `Stopped` | `Starting(t)` | `Ready(t)` | P `Stopping(t, then)` | E `Stopping(t)` | P `Copying(op, then)` |
+|---|---|---|---|---|---|---|
+| `Start` | `Starting(new)` [Spawn] | — | — | `Stay` → `Restart`; `Copy{op, Stay}` → `Copy{op, Restart}`; else — | — | `Stay` → `Restart`; else — |
+| `Spawned(t, b)` | — | `binary = b`; [WriteMeta] if it differs, plus [Notice(BinaryChanged)] if one was pinned | — | — | — | — |
+| `SpawnFailed(t)` | — | P: `Stopped` [Notice]; E: gone [RemoveDir, Notice] | — | — | — | — |
+| `CdpReady(t, ep)` | — | `Ready(t, ep)`, `port = ep.port` [PublishEndpoint] | — | — | — | — |
+| `CdpTimeout(t)` | — | `port = None`; P: `Stopping(t, Stay)`, E: `Stopping(t)` [Stop, Notice] | — | — | — | — |
+| `Died(t)` | — | P: `Stopped` [UnpublishEndpoint]; E: gone [UnpublishEndpoint, RemoveDir] | as `Starting` | — (the stop worker reports `Stopped`) | — (same) | — |
+| `Stopped(t)` | — | — | — | per `then`, below | gone [RemoveDir] | — |
+| `CopyDone(r)` | — | — | — | — | — | per `then`, below |
+| `Close` | — | P: `Stopping(t, Stay)`, E: `Stopping(t)` [UnpublishEndpoint, Stop] | as `Starting` | `Restart` → `Stay`; `Copy{op, Restart}` → `Copy{op, Stay}`; else — | — | `Restart` → `Stay`; else — |
+| `SaveBaseline` | `Copying(Save, Stay)` [Copy(Save)] | P: `Stopping(t, Copy{Save, Restart})` [UnpublishEndpoint, Stop]; E: becomes P `{ baseline: None, Stopping(t, Copy{Save, Restart}) }` [WriteMeta, UnpublishEndpoint, Stop] | as `Starting` | — | — | — |
+| `ResetToBaseline` | `Saved`: `Copying(Reset, Stay)` [Copy(Reset)]; else — | P with `Saved`: `Stopping(t, Copy{Reset, Restart})` [UnpublishEndpoint, Stop]; else — | as `Starting` | — | — | — |
+| `Delete` | gone [RemoveDir] | P: `Stopping(t, Delete)`, E: `Stopping(t)` [UnpublishEndpoint, Stop] | as `Starting` | `Stopping(t, Delete)` | — | `then = Delete` |
+| `OriginRemoved` | `origin_group = None` [WriteMeta] | P: `origin_group = None` [WriteMeta], then as `Close`; E: as `Delete` | as `Starting` | `origin_group = None` [WriteMeta], then as `Close` | — | as P `Stopping` |
+
+The E → P conversion keeps the identity (uuid, port, binary) and the token;
+`WriteMeta` comes first, so from then on no crash, failure or exit can sweep
+the profile.
 
 `UnpublishEndpoint` is idempotent, so it is also emitted from `Starting`.
 
-`Stopped(t)` in `Stopping(t, then)`:
+`Stopped(t)` in P `Stopping(t, then)`:
 
 | `then` | Result |
 |---|---|
-| P `Stay` | `Stopped` |
-| P `Restart` | `Starting(new)` [Spawn] |
-| P `Delete` | gone [RemoveDir] |
-| P `Copy { op, then }` | `Copying(op, then)` [Copy(op)] |
-| E `Dispose` | gone [RemoveDir] |
-| E `SaveBaseline { then }` | `Saving(then)` [Copy(SaveBaseline)] |
+| `Stay` | `Stopped` |
+| `Restart` | `Starting(new)` [Spawn] |
+| `Delete` | gone [RemoveDir] |
+| `Copy { op, then }` | `Copying(op, then)` [Copy(op)] |
 
-`CopyDone(result)`:
+`CopyDone(result)` in P `Copying(op, then)`:
 
-| State | `Ok` | `Err` |
+| `then` | `Ok` | `Err` |
 |---|---|---|
-| P `Copying(op, Restart)` | Save: `baseline = Saved` [WriteMeta]; → `Starting(new)` [Spawn] | → `Starting(new)` [Notice, Spawn] |
-| P `Copying(op, Stay)` | Save: `baseline = Saved` [WriteMeta]; → `Stopped` | → `Stopped` [Notice] |
-| P `Copying(op, Delete)` | gone [RemoveDir] | gone [RemoveDir] |
-| E `Saving(Restart)` | P `{Saved, Starting(new)}` [WriteMeta, Spawn] | E `Starting(new)` [Notice, Spawn] |
-| E `Saving(Stop)` | P `{Saved, Stopped}` [WriteMeta] | gone [Notice, RemoveDir] |
-| E `Saving(Delete)` | gone [RemoveDir] | gone [RemoveDir] |
+| `Restart` | Save: `baseline = Saved` [WriteMeta]; → `Starting(new)` [Spawn] | → `Starting(new)` [Notice, Spawn] |
+| `Stay` | Save: `baseline = Saved` [WriteMeta]; → `Stopped` | → `Stopped` [Notice] |
+| `Delete` | gone [RemoveDir] | gone [RemoveDir] |
+
+A failed save leaves `baseline` as it was — `None` after a failed first save.
 
 Every `Spawn` carries the new token, `id.port` and `id.binary`.
 
@@ -645,8 +651,8 @@ Derived, each an exhaustive match:
 
 | | true in |
 |---|---|
-| `wants_running` | `Starting`; `Ready`; `Stopping` with `Restart`, `Copy{_, Restart}` or `SaveBaseline{Restart}`; `Copying`/`Saving` with `Restart` |
-| `doomed` | E `Stopping(Dispose)`; E `Stopping(SaveBaseline{Delete})`; E `Saving(Delete)`; P `Stopping(Delete)`; P `Stopping(Copy{_, Delete})`; P `Copying(_, Delete)` |
+| `wants_running` | `Starting`; `Ready`; P `Stopping` with `Restart` or `Copy{_, Restart}`; `Copying` with `Restart` |
+| `doomed` | E `Stopping`; P `Stopping(Delete)`; P `Stopping(Copy{_, Delete})`; P `Copying(_, Delete)` |
 | `quit() == Remove` | every ephemeral state; every doomed persistent state |
 
 A doomed browser can only end: no event leads out of the doomed set, and none
@@ -659,7 +665,7 @@ lock: bool }`, `SaveEntry { Save, Update, Unavailable }`:
 |---|---|---|---|---|
 | P `Stopped` | by baseline | `Saved` | yes | no |
 | `Starting`, `Ready` | E: `Save`; P: by baseline | P with `Saved` | yes | yes |
-| `Stopping`, `Copying`, `Saving` | `Unavailable` | no | not doomed | `wants_running` |
+| `Stopping`, `Copying` | `Unavailable` | no | not doomed | `wants_running` |
 
 "By baseline": `None` → `Save`, `Saved` → `Update`. `lock` = persistent.
 `browsers::confirm(action: UserAction, menu: &Menu) -> Option<Confirm>`
@@ -745,14 +751,16 @@ relm4 does not run `update()` on the way out (`src/app.rs:2473-2475`), so
 3. Abandons running copies: the worker threads die with the process. A
    baseline or profile is only ever replaced by rename, so either the old or
    the new version is intact; leftovers are handled by the next start's sweep.
+   The browser is persistent by then (also during a first save) and is kept.
 4. Renames every `Remove` directory to trash and deletes within `EXIT_BUDGET`.
 
 `state.json` then still links groups to removed ephemeral browsers;
-`plan_links` clears that at the next start and the group, having `browser_open`, gets a fresh one.
+`plan_links` clears that at the next start and the group, having
+`browser_open`, gets a fresh one.
 
 ### Save baseline / reset
 
-Both run in `Copying`/`Saving`, i.e. after a clean stop, on a worker thread:
+Both run in `Copying`, i.e. after a clean stop, on a worker thread:
 `browsers::swap_copy(browser_dir, op) -> Result<(), CopyError>`.
 
 1. `copy_profile`: `profile` → `baseline.tmp` (reset: `baseline` →
@@ -771,12 +779,12 @@ untouched. The restart follows from `CopyDone`; Chromium restores its pages
 | `baseline.tmp`, `profile.tmp` | `RemoveTree` |
 | `<target>.old` without `<target>` | `Rename` back (a `.tmp` next to it is removed, the old version wins) |
 | `<target>.old` with `<target>` | `RemoveTree(.old)` |
-| meta `Ephemeral`, no `baseline/` | `RemoveTree` of the browser directory (after `reap_orphans`), instead of the rows above |
-| meta `Ephemeral` with `baseline/` | as persistent (`load` promotes it) |
+| meta `Ephemeral` | `RemoveTree` of the browser directory (after `reap_orphans`), instead of the rows above |
 | meta `Unknown` or unreadable | nothing at all |
 
-An ephemeral browser never has a `baseline.old` (its first save has no old
-target), so `load` and the sweep judge `baseline/` from the same scan.
+A crash between the first save's rename and its `WriteMeta` leaves a
+`baseline/` the meta does not record (`baseline: None`); it is harmless and is
+replaced by the next save.
 
 **Copy rules** (`browsers::copy_profile(from, to)`):
 
@@ -857,12 +865,14 @@ between marker comments (`// lifecycle:begin` / `// lifecycle:end`). Inside:
   - `Spawn` only on a transition into `Starting`, with a token not seen before,
     carrying `id.port` and `id.binary`;
   - `Stop` only on a transition into `Stopping`, with that state's token;
-  - `Copy` only into `Copying`/`Saving`, with the matching op; never
-    `ResetToBaseline` with `Baseline::None`;
+  - `Copy` only into `Copying`, with the matching op; never from an ephemeral
+    result; never `ResetToBaseline` with `Baseline::None`;
   - `RemoveDir` exactly when the result is gone; from a persistent state only
     when the event is `Delete` or the state was doomed;
-  - ephemeral never becomes persistent except by `CopyDone(Ok)` in `Saving`;
+  - ephemeral becomes persistent only by `SaveBaseline` in `Starting`/`Ready`,
+    keeping uuid, port, binary and token and emitting `WriteMeta` first;
     persistent never becomes ephemeral;
+  - `baseline` changes only to `Saved`, only by `CopyDone(Ok)` of a save;
   - `wants_running` and `doomed` are never both true; a doomed state steps only
     to doomed or gone and never emits `Spawn`;
   - a stale token changes nothing and emits nothing.
@@ -891,13 +901,15 @@ documentation.
 - Meta: round trip of every `PersistenceMeta` variant; missing `baseline`;
   unknown `kind`; `{}` and an unknown baseline value make the meta unreadable;
   a phase-2 meta (no `binary`, no `persistence`) loads.
-- `load`: the five rows of its table. `create`: `Ephemeral/Starting`,
+- `load`: the four rows of its table. `create`: `Ephemeral/Starting`,
   [WriteMeta, Spawn { port: None, binary: None }]; `meta()` of every model
   kind.
 - One named test per cell group of the three transition tables (e.g.
   `close_on_a_ready_ephemeral_browser_disposes_it`,
   `start_during_a_save_turns_stay_into_restart`,
-  `a_failed_first_save_restarts_the_ephemeral_browser`), then the coverage test.
+  `save_baseline_makes_an_ephemeral_browser_persistent_before_the_copy`,
+  `a_failed_first_save_leaves_a_persistent_browser_without_baseline`), then
+  the coverage test.
 - `wants_running`, `doomed`, `quit`, `menu` for every state index; `confirm`
   for each action × `SaveEntry`.
 - `copy_profile` on a fixture with dangling `Singleton*` symlinks, a symlink to
@@ -908,9 +920,8 @@ documentation.
   old target and no `.tmp`.
 - `plan_sweep`: every row of the "Sweep additions" table; `Unknown` and
   unreadable metas untouched even with `.tmp` inside.
-- `plan_links`: links to an `Unknown` browser and to an `Ephemeral` one
-  without baseline are cleared; a link to an `Ephemeral` one with `baseline/`
-  is kept.
+- `plan_links`: links to an `Unknown` and to an `Ephemeral` browser are
+  cleared.
 - Source check: no forbidden needle in the marked regions; both regions found.
 
 `src/browser.rs`:
@@ -950,34 +961,3 @@ the Android tab; `kabelsalat browser` during a save.
 Everything listed under sub-projects 4 and 5 in the overview: sharing browsers
 between groups, the global pane host, the `+` menu, naming beyond the group
 name, `kabelsalat browser <name>` / `list`, env fan-out across groups.
-
-## Open decisions
-
-The spec is implementable as written; these are the points where it fixes
-user-visible behaviour that was not explicitly agreed.
-
-1. **A failed or interrupted first save leaves the browser ephemeral** (as
-   specified so far): a copy error restarts it ephemeral, and quitting the app
-   during the first copy deletes the profile with the login the user just
-   asked to keep. Alternative: "Save baseline" makes the browser persistent
-   *at once* (`Persistent { baseline: None }`, meta written before the stop),
-   then saves like any persistent browser. A failure or a quit then leaves a
-   persistent browser without a baseline — the state migrated browsers are in
-   anyway — and `EphemeralLife::Saving`, `EphemeralAfterStop::SaveBaseline`,
-   `AfterFirstSave` and `load`'s promote rule disappear. **Recommended:
-   the alternative** (safer and a smaller state machine).
-2. **CDP timeout stops the browser.** Today a browser that publishes no
-   endpoint within 10 s keeps running without one; here it is stopped, and an
-   ephemeral one loses its profile. Needed so that a taken port is recovered by
-   a restart on a new one. **Recommended: keep as specified**; the alternative
-   (leave it running, without an endpoint, until the user closes it) needs a
-   `Ready`-without-endpoint state.
-3. **A group linked to a browser this version cannot read** (`Unknown` kind
-   or corrupt `meta.json`) is unlinked and gets a new ephemeral browser on
-   `Alt-2`; the unreadable one stays on disk without UI until sub-project 4.
-   Alternative: keep the link and refuse to start with a notice.
-   **Recommended: as specified** (never blocks the group, deletes nothing).
-4. **While a browser is saved or reset its tab disappears** and returns with
-   the restart (a few seconds); no placeholder page. **Recommended: as
-   specified** for phases 1–3; a "Saving baseline…" placeholder fits better
-   with the global pane host of sub-project 4.
