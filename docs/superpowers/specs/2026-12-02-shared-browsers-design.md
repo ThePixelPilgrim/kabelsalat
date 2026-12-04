@@ -52,7 +52,7 @@ Supersedes the ownership and lifecycle parts of
    detect and end orphaned Chromium holding a profile lock. No visible change.
 2. **Browser identity and disk layout.** A browser registry in a pure
    `src/browsers.rs`, profiles keyed by browser uuid under a new root
-   `browser-profiles/`, a state-first idempotent migration, a guarded sweep.
+   `browser-profiles/`, a meta-first idempotent migration, a guarded sweep.
    Still one browser per group, no visible change.
 3. **Persistence.** Ephemeral vs persistent, save baseline / reset / delete on
    the existing single browser tab, a per-browser lifecycle state machine, copy
