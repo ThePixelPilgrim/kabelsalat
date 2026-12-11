@@ -4162,11 +4162,12 @@ impl App {
         };
         let uuid = identity.uuid.clone();
         let (model, effects) = BrowserModel::create(identity, &mut self.tokens);
-        self.browsers.insert(uuid.clone(), model);
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
             group.browser_uuid = Some(uuid.clone());
         }
-        self.browser_run(&uuid, VecDeque::new(), effects);
+        let mut queue = VecDeque::new();
+        let effects = self.commit_browser(&uuid, None, model, effects, &mut queue);
+        self.browser_run(&uuid, queue, effects);
     }
 
     /// A menu action on the active group's browser: the confirmation
@@ -4259,30 +4260,12 @@ impl App {
             };
             let before = model.clone();
             let (next, step_effects) = model.step(event, &mut self.tokens);
-            effects = step_effects;
-            let Some(next) = next else {
-                continue;
+            effects = match next {
+                Some(next) => {
+                    self.commit_browser(uuid, Some(before), next, step_effects, &mut queue)
+                }
+                None => step_effects,
             };
-            // An ephemeral browser turning persistent (Save baseline): its
-            // meta must be on disk before anything else happens, or a later
-            // failure leaves an `Ephemeral` meta the next sweep removes the
-            // profile for. Without it the step does not happen.
-            if browsers::meta_first(&before.meta(), &next.meta())
-                && let Err(err) = browsers::write_meta(
-                    &browsers::browser_dir(&self.state_dir, uuid),
-                    &next.meta(),
-                )
-            {
-                eprintln!("kabelsalat: could not make browser {uuid} persistent: {err}");
-                self.show_notice(&format!(
-                    "The baseline could not be saved: the browser's settings could not be \
-                     written ({err}). The browser goes on as it was."
-                ));
-                self.browsers.insert(uuid.to_string(), before);
-                effects = Vec::new();
-                continue;
-            }
-            self.browsers.insert(uuid.to_string(), next);
         }
         self.retry_meta(uuid);
         let linked = self.browser_group(uuid);
@@ -4299,6 +4282,50 @@ impl App {
             self.settle_area(id, uuid);
         }
         self.refresh_browser_ui();
+    }
+
+    /// Install browser `uuid`'s `next` model as `browsers::commit` says,
+    /// coming from `before` (`None`: just created): an ephemeral browser
+    /// turning persistent (Save baseline) has its meta on disk first, or the
+    /// step does not happen (a later failure would leave an `Ephemeral`
+    /// meta the next sweep removes the profile for); a new browser whose
+    /// meta cannot be written fails its start instead of spawning. Returns
+    /// the effects to run; an event that follows goes to the front of
+    /// `queue`.
+    fn commit_browser(
+        &mut self,
+        uuid: &str,
+        before: Option<BrowserModel>,
+        next: BrowserModel,
+        effects: Vec<Effect>,
+        queue: &mut VecDeque<Event>,
+    ) -> Vec<Effect> {
+        let dir = browsers::browser_dir(&self.state_dir, uuid);
+        let commit = browsers::commit(before, next, effects, |meta| {
+            browsers::write_meta(&dir, meta).map_err(|err| err.to_string())
+        });
+        match commit {
+            browsers::Commit::Go {
+                model,
+                effects,
+                then,
+            } => {
+                self.browsers.insert(uuid.to_string(), model);
+                if let Some(then) = then {
+                    queue.push_front(then);
+                }
+                effects
+            }
+            browsers::Commit::Refused { model, error } => {
+                eprintln!("kabelsalat: could not make browser {uuid} persistent: {error}");
+                self.show_notice(&format!(
+                    "The baseline could not be saved: the browser's settings could not be \
+                     written ({error}). The browser goes on as it was."
+                ));
+                self.browsers.insert(uuid.to_string(), model);
+                Vec::new()
+            }
+        }
     }
 
     /// After browser `uuid` took its events: group `id`'s area, marked

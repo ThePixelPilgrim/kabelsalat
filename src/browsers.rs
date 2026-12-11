@@ -1738,6 +1738,69 @@ pub fn meta_first(before: &BrowserMeta, after: &BrowserMeta) -> bool {
     was_ephemeral && is_persistent
 }
 
+/// How a step's (or [`BrowserModel::create`]'s) result is committed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Commit {
+    /// Install `model`, run `effects`, then feed `then` first, if any.
+    Go {
+        model: BrowserModel,
+        effects: Vec<Effect>,
+        then: Option<Event>,
+    },
+    /// The meta of a browser turning persistent could not be written: put
+    /// `model` (the one before the step) back, run nothing, and tell the
+    /// user `error`.
+    Refused { model: BrowserModel, error: String },
+}
+
+/// Commit `next` and its `effects`, coming from `before` (`None`: a browser
+/// [`BrowserModel::create`] just made). Where the meta must be on disk
+/// first — a new browser, or [`meta_first`] — `write` writes `next`'s meta
+/// before anything is installed or run. Pure: `write` is the only I/O, and
+/// a test fabricates it.
+pub fn commit(
+    before: Option<BrowserModel>,
+    next: BrowserModel,
+    effects: Vec<Effect>,
+    write: impl FnOnce(&BrowserMeta) -> Result<(), String>,
+) -> Commit {
+    let first = before
+        .as_ref()
+        .is_none_or(|before| meta_first(&before.meta(), &next.meta()));
+    if !first {
+        return Commit::Go {
+            model: next,
+            effects,
+            then: None,
+        };
+    }
+    match (write(&next.meta()), before) {
+        (Ok(()), _) => Commit::Go {
+            model: next,
+            effects,
+            then: None,
+        },
+        (Err(error), Some(before)) => Commit::Refused {
+            model: before,
+            error,
+        },
+        // A new browser: its start fails as a failed spawn does (no spawn,
+        // its directory removed, the user told), so a crash can never leave
+        // a profile without a meta behind.
+        (Err(error), None) => {
+            let then = next.token().map(|token| Event::SpawnFailed {
+                token,
+                error: format!("The browser's settings could not be written: {error}"),
+            });
+            Commit::Go {
+                model: next,
+                effects: Vec::new(),
+                then,
+            }
+        }
+    }
+}
+
 impl Menu {
     /// The menu as offered while start-up maintenance is or is not done:
     /// until then Save, Reset and Delete are unavailable (an orphan of the
@@ -1900,8 +1963,9 @@ pub struct StartupModels {
     /// to be written once (a phase-2 meta).
     pub models: Vec<(BrowserModel, bool)>,
     /// One line per browser directory that is left alone and reported: an
-    /// unreadable meta, a meta of a later version (`Unknown`), or one that
-    /// names another uuid than its directory.
+    /// unreadable meta, a meta of a later version (`Unknown`), one that
+    /// names another uuid than its directory, or no meta in a directory
+    /// that holds more than a `write_meta` temp file.
     pub problems: Vec<String>,
 }
 
@@ -1913,7 +1977,10 @@ pub fn startup_models(scan: &Scan) -> StartupModels {
     for entry in scan.browsers.iter().filter(|e| !is_trash(&e.name)) {
         let name = &entry.name;
         match &entry.meta {
-            MetaRead::Missing => {}
+            // An empty directory, or one with only a `write_meta` temp file,
+            // is the sweep's; anything else without a meta is reported.
+            MetaRead::Missing if entry.children.is_empty() || entry.children == [META_TMP] => {}
+            MetaRead::Missing => found.problems.push(format!("{name}: no meta.json")),
             MetaRead::Unreadable(err) => {
                 found
                     .problems
@@ -5929,6 +5996,132 @@ mod tests {
         assert!(!meta_first(&saved, &none));
         assert!(!meta_first(&none, &none));
         assert!(!meta_first(&persistent_meta("u1", None), &none));
+    }
+
+    #[test]
+    fn a_new_browser_whose_meta_cannot_be_written_fails_its_start_without_spawning() {
+        let mut tokens = TokenSource { next: 7 };
+        let (model, effects) = BrowserModel::create(identity(), &mut tokens);
+        let got = commit(None, model.clone(), effects, |_| Err("disk full".into()));
+        let Commit::Go {
+            model: installed,
+            effects,
+            then: Some(then),
+        } = got
+        else {
+            panic!("{got:?}");
+        };
+        assert_eq!(installed, model);
+        assert_eq!(
+            effects,
+            Vec::new(),
+            "nothing may run, least of all the spawn"
+        );
+        let Event::SpawnFailed { token, error } = &then else {
+            panic!("{then:?}");
+        };
+        assert_eq!(Some(*token), model.token());
+        assert!(error.contains("disk full"), "{error}");
+        // The model's own answer: gone, its directory removed, the user told.
+        let (next, effects) = installed.step(then, &mut tokens);
+        assert_eq!(next, None);
+        assert_eq!(effects[0], Effect::RemoveDir);
+        assert!(matches!(effects[1], Effect::Notice(Notice::SpawnFailed(_))));
+    }
+
+    #[test]
+    fn a_new_browser_whose_meta_is_written_starts() {
+        let mut tokens = TokenSource { next: 7 };
+        let (model, effects) = BrowserModel::create(identity(), &mut tokens);
+        let mut written = None;
+        let got = commit(None, model.clone(), effects.clone(), |meta| {
+            written = Some(meta.clone());
+            Ok(())
+        });
+        assert_eq!(written, Some(model.meta()));
+        assert_eq!(
+            got,
+            Commit::Go {
+                model,
+                effects,
+                then: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_browser_turning_persistent_is_put_back_when_its_meta_cannot_be_written() {
+        let before = e_model(identity(), e_ready());
+        let (next, effects) = run(before.clone(), Event::SaveBaseline);
+        let next = next.unwrap();
+        let got = commit(Some(before.clone()), next, effects, |_| Err("EROFS".into()));
+        assert_eq!(
+            got,
+            Commit::Refused {
+                model: before,
+                error: "EROFS".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_browser_turning_persistent_goes_on_once_its_meta_is_written() {
+        let before = e_model(identity(), e_ready());
+        let (next, effects) = run(before.clone(), Event::SaveBaseline);
+        let next = next.unwrap();
+        let mut written = None;
+        let got = commit(Some(before), next.clone(), effects.clone(), |meta| {
+            written = Some(meta.clone());
+            Ok(())
+        });
+        assert_eq!(written, Some(next.meta()));
+        assert_eq!(
+            got,
+            Commit::Go {
+                model: next,
+                effects,
+                then: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_step_that_needs_no_meta_first_writes_nothing_first() {
+        let before = p_model(identity(), Baseline::Saved, ready());
+        let (next, effects) = run(before.clone(), Event::Close);
+        let next = next.unwrap();
+        let got = commit(Some(before), next.clone(), effects.clone(), |_| {
+            panic!("no write expected")
+        });
+        assert_eq!(
+            got,
+            Commit::Go {
+                model: next,
+                effects,
+                then: None
+            }
+        );
+    }
+
+    #[test]
+    fn a_browser_directory_with_content_but_no_meta_is_reported_at_start_up() {
+        let scan = Scan {
+            browsers: vec![
+                entry("bare", MetaRead::Missing, &["profile"]),
+                entry("empty", MetaRead::Missing, &[]),
+                entry("temp", MetaRead::Missing, &[".meta.json.tmp"]),
+                entry(".trash-x", MetaRead::Missing, &["profile"]),
+            ],
+            old: Vec::new(),
+        };
+        let found = startup_models(&scan);
+        assert_eq!(found.problems.len(), 1, "{:?}", found.problems);
+        assert!(found.problems[0].contains("bare"), "{:?}", found.problems);
+        assert!(
+            found.problems[0].contains("meta.json"),
+            "{:?}",
+            found.problems
+        );
     }
 
     #[test]
