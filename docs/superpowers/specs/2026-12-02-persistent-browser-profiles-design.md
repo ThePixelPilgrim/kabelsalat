@@ -97,8 +97,8 @@ No visible change except that closing a browser no longer freezes the window.
   pane. The profile is kept, as today.
 - **Stale messages.** `CdpReady(usize, Token, Option<CdpEndpoint>)` and
   `BrowserDied(usize, Token)`; a message whose token is not that of the group's
-  current browser is dropped (`browsers::token_current(current: Option<Token>,
-  got: Token) -> bool`).
+  current browser is dropped. (Since phase 3 the stale-token check is inside
+  `BrowserModel::step`; the phase-1 helper `token_current` is gone.)
 - **`Drop` never blocks.** A `Browser` dropped without `into_parts` (a bug or a
   panic path) runs `browser::kill_now(&mut child, &pids)`: SIGKILL the group,
   `try_wait`, remove the pid. It deletes nothing and logs to stderr.
@@ -137,7 +137,7 @@ No visible change except that closing a browser no longer freezes the window.
 | Where | Change |
 |---|---|
 | `src/lib.rs:7-20` | `pub mod browsers;` |
-| `src/browsers.rs` (new) | `Token`, `TokenSource`, `token_current`, `lock_owner`, `spawn_gate` |
+| `src/browsers.rs` (new) | `Token`, `TokenSource`, `lock_owner`, `spawn_gate` |
 | `src/browser.rs` | `BROWSER_STOP_GRACE` replaces `TERM_GRACE` (`:69`); `LivePids`; `Browser::spawn` gains `token: Token, pids: &LivePids`; `Browser::token()`; `BrowserParts`, `into_parts`; `stop_in_background`, `reap_dead`, `kill_now`, `stop_all_at_exit`, `reap_orphans`; `Drop` (`:639-646`) calls `kill_now`. Removed: `teardown` (`:436-449`), `detach` (`:455`), `shutdown_all` (`:471-497`), `ProfileDisposition` (`:79-88`), the fields `torn_down`, `disposition`, `profile_handled` (`:233-249`). `terminate_child`, `terminate_children`, `remove_profile_in_background` stay |
 | `src/app.rs` `Msg` | `CdpReady` (`:914`) and `BrowserDied` (`:903`) gain the token; new `BrowserStopped(Token)`, `BrowserMaintenanceDone` |
 | `src/app.rs` `App` | new fields `tokens: TokenSource`, `live_pids: LivePids`, `stopping_panes`, `browser_maintenance_done: bool` |
@@ -148,7 +148,7 @@ No visible change except that closing a browser no longer freezes the window.
 | `start_cdp_poll` (`:3971-4002`), `poll_browsers` (`:4006`) | send the browser's token |
 | `start_browser_maintenance` (`:4050-4088`) | reap, sweep, report; restores queued on `BrowserMaintenanceDone` |
 
-Order of work: (1) `browsers.rs` with token, `token_current`, `lock_owner`,
+Order of work: (1) `browsers.rs` with token, `lock_owner`,
 `spawn_gate`; (2) `LivePids`, `kill_now`, `reap_dead`, `stop_in_background`,
 `stop_all_at_exit`, `reap_orphans` next to the existing process tests; (3)
 `into_parts`, `Drop`, removal of `teardown`/`ProfileDisposition`, and the
@@ -158,8 +158,7 @@ Order of work: (1) `browsers.rs` with token, `token_current`, `lock_owner`,
 
 `src/browsers.rs`:
 
-- `tokens_never_repeat`; `token_current`: equal → true, different → false, no
-  current browser → false.
+- `tokens_never_repeat`.
 - `lock_owner`: other host; dead pid; live pid with a different profile; live
   pid with the current path; live pid with the pre-migration path; path that is
   only a prefix of the argument; malformed link (no `-`, non-numeric pid).
@@ -235,7 +234,7 @@ pub struct BrowserMeta {
 
 | Event | Today | Phase 2 |
 |---|---|---|
-| Start, group has no link | profile created on spawn | new uuid, `write_meta`, link, spawn; a failed spawn removes the directory and the link |
+| Start, group has no link | profile created on spawn | new uuid, `write_meta`, link, spawn; a failed spawn removes the directory and the link (since phase 3: an ephemeral browser's; a persistent one keeps both) |
 | Start, group linked | — | spawn on the linked profile |
 | Close | profile trashed | directory trashed, link cleared |
 | Death, app exit | profile kept | directory and link kept |
@@ -284,16 +283,19 @@ Execution, on the GTK thread at start-up (a few small files and renames), in
 before `prune_empty_groups` (`:2735`): all `CreateMeta`, then all `Link`s and
 **one** `state.json` write, then the `Rename`s. If the write fails, the links
 are undone in memory and no rename happens; the next start re-plans. A failed
-rename (e.g. `EXDEV`, the old root is a symlink to another filesystem) leaves
-the old directory, shows one notice, and is retried by the next start through
-rule 1.
+rename leaves the old directory, shows one notice, and is retried by the next
+start through rule 1. A rename that fails for good (`EXDEV`: the old root is a
+symlink to another filesystem) fails again at every start and at every start
+of that browser, which is then not started; the notice names the old
+directory and its target `…/browser-profiles/<uuid>/profile` and says that
+moving the directory there by hand fixes it. There is no copy fallback.
 
 | Crash / failure | Next start |
 |---|---|
 | after some `CreateMeta` | rule 1 reuses the metas |
 | after the state write | groups link metas without `profile/`; rule 1 finds them, `Rename` completes |
 | state write failed | same as the first row; a group that started a new browser meanwhile keeps it (rule 2) |
-| rename failed | retried |
+| rename failed | retried; a permanent failure (`EXDEV`) keeps the browser from starting until the user moves the directory by hand, and "Delete completely" of that browser also removes the owed old directory |
 
 A group linked to a browser without `profile/` whose old directory is gone
 simply starts with a fresh profile.
@@ -415,7 +417,9 @@ one they stop it, act, and (save, reset) start it again; on a stopped one it
 stays stopped. While a browser is stopped or being copied its tab is gone (the
 pane area hides if it holds nothing else, and comes back with the restart), so
 the header menu button is shown whenever the active group is linked to a
-browser, not only while one runs.
+browser, not only while one runs; the tab's context menu exists only while the
+browser runs. Both menus also offer "Close browser". Save, Reset and Delete
+are unavailable until start-up maintenance is done.
 
 | Situation | Ephemeral | Persistent |
 |---|---|---|
@@ -726,13 +730,13 @@ Effect executor (a single `match`, marked for the source check):
 
 | Effect | Does |
 |---|---|
-| `Spawn` | `Browser::spawn(profile, default_url of the linked group, token, pids, port, binary)`; `Ok` → handle into `browser_handles`, page added to the linked group's host without stealing focus (as `open_browser` does today), CDP poll started, push `Spawned`; `Err` → push `SpawnFailed`. Without a linked group the pane is created but not shown |
-| `Stop` | handle out of `browser_handles`, `into_parts`, page removed from the host (`panes_visible` and the front pane are left alone when the model still `wants_running`), pane into `stopping_panes`, `stop_in_background` with `trash = None` |
+| `Spawn` | `browser::spawn_existing` (its `start_step` first), then `Browser::spawn(profile, default_url of the linked group, pids, port, binary)`; `Ok` → handle into `browser_handles`, page added to the linked group's host without stealing focus (as `open_browser` does today), CDP poll started, push `Spawned`; `Err` → push `SpawnFailed`. Without a linked group the pane is created but not shown |
+| `Stop` | handle out of `browser_handles`, `into_parts`, page removed from the host (`panes_visible` and the front pane are left alone when the model still `wants_running`), pane into `stopping_panes`, `stop_in_background(child, pids, done)` (it deletes nothing) |
 | `Copy(op)` | worker thread running `browsers::swap_copy`, reports `BrowserCopyDone` |
-| `RemoveDir` | `remove_profile_in_background(browser_dir)` (trash rename now, delete on a thread) |
-| `WriteMeta` | `browsers::write_meta(dir, &model.meta())`; a failure is a toast, the model goes on |
+| `RemoveDir` | `remove_dir_in_background(browser_dir)` (trash rename now, delete on a thread). If the rename fails, a browser whose meta loads as persistent is reported with its directory (`delete_failure_notice`); otherwise quiet. Once it is moved aside, an old directory still owed its migration rename goes too (`owed_old_dir`) |
+| `WriteMeta` | `browsers::write_meta(dir, &model.meta())`; a failure is a toast, the model goes on and the write is retried (`meta_unwritten`, `meta_to_retry`). A meta that must be on disk first is written by `commit` before the step is installed (see Implementation notes) |
 | `PublishEndpoint` / `UnpublishEndpoint` | `cdp_env_set` / `cdp_env_unset` (`:3842`) for the linked group; nothing without one |
-| `Notice` | `show_notice` (`:4601`) for `SpawnFailed` (once per start-up batch, as `browser_restore_error_shown` does), `CopyFailed`, `BinaryChanged`; `show_toast` (`:3558`) for `CdpTimeout` |
+| `Notice` | `show_notice` for `SpawnFailed` (once per start-up batch, as `browser_restore_error_shown` does; a start the user queued is no part of the batch), `CopyFailed`, `BinaryChanged` (within the start-up batch held and shown as one dialog when it is done); `show_toast` for `CdpTimeout` |
 
 Before feeding `Died`, the handler takes the handle for that token out of
 `browser_handles` (if it is still there), `reap_dead`s it, removes the page and
@@ -859,8 +863,8 @@ between marker comments (`// lifecycle:begin` / `// lifecycle:end`). Inside:
   Or-patterns naming the variants and `..` for struct fields are allowed.
 - **One enum per match.** `step` matches on the event, and inside each arm on
   the model and its life — never on a tuple.
-- **Only `match` decides.** No `matches!`, `if let`, `while let` or `let …
-  else`, on any type.
+- **Only `match` decides.** No plain `if`/`else`, `matches!`, `if let`,
+  `while let`, let-chains or `let … else`, on any type (also on a bool).
 - **Lints.** `src/browsers.rs` starts with
   `#![deny(clippy::wildcard_enum_match_arm, clippy::match_wildcard_for_single_variants, clippy::wildcard_in_or_patterns)]`;
   the executor function in `src/app.rs` carries the same list as `#[deny(…)]`.
@@ -868,19 +872,29 @@ between marker comments (`// lifecycle:begin` / `// lifecycle:end`). Inside:
   `_ =>`, `other =>` and `A | _ =>` are rejected, also under a function-level
   attribute; `(_, _)` in a tuple match, `matches!` and `if let` are **not**.
 - **What clippy misses is rejected by a test.** A unit test reads both marked
-  regions (`include_str!`) and fails when a marker is missing or when a region
-  contains one of the needles `match (`, `matches!(`, `if let `, `while let `,
-  or a line that (trimmed) starts with `let ` and ends with `else {`. The
-  needles are assembled with `concat!` from halves and the test lives outside
-  the regions, so it does not match itself.
+  regions (`include_str!`) and fails when a marker is missing or unbalanced,
+  when a region line contains one of the needles `match (`, `match(`,
+  `matches!(`, `if let `, `while let ` or `&& let `, or when a region line that
+  is not a `//` comment holds the keyword `if` or `else` as a whole word (plain
+  `if`/`else`, every `let … else`, also rustfmt's split one). Each line is one
+  violation, naming every needle it holds. The needles are assembled with
+  `concat!` from halves and the test lives outside the regions, so it does not
+  match itself. It is a line-based tripwire, not a proof: a keyword inside a
+  string literal or after a trailing `//` counts as well.
 - **Coverage test.** `fn state_index(&BrowserModel) -> usize` and
   `fn event_index(&Event) -> usize` are exhaustive matches without wildcard
   (state index over model kind × baseline × life variant × every `then`
   nesting). A test builds one sample per index, asserts the samples cover every
   index, and runs `step` on **every** (state, event) pair — token events once
   with the matching and once with a stale token, `CopyDone` with `Ok` and
-  `Err`. A new variant fails to compile until it has an index and fails the
-  test until it has a sample. Checked for every pair:
+  `Err`. A new variant fails to compile until it has an index. The per-enum
+  counts are named constants beside the index functions; the samples must hit
+  every index below each count exactly once, and every state `create`, `load`
+  or a `step` from a sample produces must have a sample of its shape (tokens,
+  endpoint and identity aside). So a new reachable state without a sample
+  fails, whatever index or count it got. Not caught: a variant nothing
+  produces, and a new `Event` left out of the test's event list while its
+  count is not bumped. Checked for every pair:
   - the result equals the transition tables, encoded independently as the
     test's expectation function;
   - `Spawn` only on a transition into `Starting`, with a token not seen before,
@@ -976,6 +990,83 @@ the Android tab; `kabelsalat browser` during a save.
   rules.
 - `2026-07-24-browser-pane-design.md`: note pointing here for the changed
   death rule and profile location.
+
+## Implementation notes (2026-12-11)
+
+What the implementation settled, where it differs from or adds to the text
+above:
+
+1. File and line references (`src/app.rs:2540` and the like) are to commit
+   65fa776 and are stale; find the code by name.
+2. `token_current` is removed. The stale-token check is inside `step`;
+   `BrowserModel::token()` is `pub`.
+3. `CdpEndpoint` lives in `src/browsers.rs` and is re-exported from
+   `src/browser.rs`.
+4. `Load` is `enum { Model { model, rewrite }, Skip }`.
+5. `StartStep { Spawn, RestoreOld, RenameFirst { old } }`, decided by
+   `start_step(migrated_from, StartFacts)` and executed by
+   `browser::spawn_existing`; its errors are `BrowserError::Restore` and
+   `BrowserError::Migration { old, target, error }`.
+6. Sweep: `SweepStep::RemoveEphemeral`, whose executor re-reads the meta and
+   requires `Ephemeral` and uuid == directory name. A directory holding only a
+   `.meta.json.tmp` is cleaned. A directory whose meta names another uuid is
+   left alone and reported, and the steps for copy leftovers re-check the meta,
+   also that it names the directory's uuid.
+7. Links: `plan_links` also clears duplicate links (the first group keeps the
+   browser). `effective_links` runs before `plan_migration` and drops the same
+   links. Both go by one rule, `yields_model`: not trash, a readable meta
+   naming the directory's uuid, and `load` makes a model.
+8. The fresh-start branch of `restore_or_fresh` sends `OriginRemoved` to the
+   browsers of the saved groups it drops.
+9. The source check's needles are listed under "Enforcing exhaustiveness";
+   plain `if` and every `else` are banned in the regions.
+10. Meta before persistence: an ephemeral browser turning persistent has its
+    meta written before the step is installed (`meta_first`). If that write
+    fails, the step is undone and the user told. A new browser whose first
+    meta cannot be written fails its start (`SpawnFailed`: no spawn, its
+    directory removed). Both are decided by the pure `commit`. A failed
+    `WriteMeta` is retried (`meta_unwritten`), except for a browser that is
+    gone or doomed (`meta_to_retry`).
+11. Save, Reset and Delete are held until start-up maintenance is done
+    (`Menu::gated`, `action_allowed`).
+12. New pure helpers: `MenuEntry`, `save_entry`, `action_event`,
+    `NoticeChannel`/`notice_show`, `startup_models` (it also reports a
+    directory with content but no meta), `profile_old_path`,
+    `valid_old_name`, `owed_old_dir`, `delete_failure_notice`,
+    `migration_failure_text`, `commit`, `meta_to_retry`;
+    `state::browser_key_step` with `BrowserKeyStep::Show`, `state::PageFacts`
+    (one reading of "a page is there or coming" for Alt-2, the restore and
+    `kabelsalat browser`), and `settled_area`, `queued_start_plan` and
+    `hold_dialog` in `src/app.rs`.
+13. `confirm` returns `None` for `Unavailable`; every `Confirm` is
+    destructive.
+14. Copy rules: symlinks are recreated as links, never followed; sockets and
+    fifos are skipped. A copy is synced to disk (`sync_tree`) before the
+    version it replaces is deleted.
+15. `swap_copy` first renames a lone `<target>.old` back (and does nothing
+    else if that fails). If the new target cannot be put in place, it renames
+    `.old` back; should that fail too, nothing is removed and the error says
+    so.
+16. The CDP timeout is `CDP_POLL_TRIES × CDP_POLL_MS`, at least 10 s.
+17. Migration failure: a rename that fails for good (`EXDEV`) leaves the
+    browser unstarted, and the notice tells the user to move the directory by
+    hand. "Delete completely" on such a browser also removes the owed old
+    directory. `migrated_from` read from a meta is used as a path only if it
+    is one plain directory name (`valid_old_name`).
+18. Lifetime table (phase 2): "a failed spawn removes the directory and the
+    link" holds for ephemeral browsers only.
+19. The phase-1 tests list no longer has `token_current`.
+20. Phase-1 names that changed later: `Browser::spawn` takes no token any
+    more, and `Browser::token()` and `BrowserParts.profile`/`.token` are gone
+    (nothing read them). `stop_in_background` has no `trash` parameter: a
+    browser directory is removed only by its model's `RemoveDir`, through
+    `remove_dir_in_background` (formerly `remove_profile_in_background`),
+    which reports whether the directory was moved aside. `kill_now` signals
+    the group with `killpg` only.
+21. A start queued before maintenance by Alt-2 or `kabelsalat browser` is no
+    part of the start-up restore batch: its failure always shows, and for
+    Alt-2 focus follows if the group is still the active one (never for the
+    CLI). The once-per-batch notice resets when the queue is drained.
 
 ## Out of scope here
 
