@@ -1247,7 +1247,7 @@ pub fn run_migration(
 /// `Rename` must be `<target>.old` -> `<target>` within one browser
 /// directory, onto a missing target. A copy's `.tmp` or `.old`, removed or
 /// renamed, is touched only while the browser directory's `meta.json`,
-/// re-read here, loads and is not `Unknown`. A `.meta.json.tmp` (the
+/// re-read here, loads, is not `Unknown` and names that directory's uuid. A `.meta.json.tmp` (the
 /// `write_meta` temp file) is removed without a meta check, also in a
 /// directory with no `meta.json`: `write_meta` renames it onto `meta.json`
 /// once it is complete, so one found by the start-up scan is a write that
@@ -1396,12 +1396,13 @@ fn removable_leftover(state_dir: &Path, rel: &Path) -> bool {
 }
 
 /// Whether the sweep may touch the copy leftovers of the browser directory
-/// `dir`: its `meta.json`, re-read here, loads and is of a kind this binary
-/// knows. A missing, unreadable or `Unknown` meta (a newer binary's browser)
-/// gets no step at all.
+/// `dir`: its `meta.json`, re-read here, names `dir`'s own uuid and is of a
+/// kind this binary knows. A missing, unreadable or `Unknown` meta (a newer
+/// binary's browser), or one naming another uuid, gets no step at all.
 fn copy_leftovers_allowed(dir: &Path) -> bool {
     use crate::browsers::PersistenceMeta;
     match read_meta(dir) {
+        MetaRead::Ok(meta) if dir.file_name() != Some(std::ffi::OsStr::new(&meta.uuid)) => false,
         MetaRead::Ok(meta) => match meta.persistence {
             None | Some(PersistenceMeta::Persistent { .. }) | Some(PersistenceMeta::Ephemeral) => {
                 true
@@ -2897,6 +2898,32 @@ mod tests {
                 "{uuid}: baseline.old not renamed back"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_leaves_the_copy_leftovers_of_a_browser_whose_meta_names_another_uuid() {
+        let dir = tmp_dir("run-sweep-leftovers-other-uuid");
+        write_meta(&browser_dir(&dir, "b1"), &bmeta("someone-else", None)).unwrap();
+        full_dir(&dir, &format!("{ROOT}/b1/baseline.tmp"));
+        full_dir(&dir, &format!("{ROOT}/b1/profile"));
+        full_dir(&dir, &format!("{ROOT}/b1/profile.old"));
+        full_dir(&dir, &format!("{ROOT}/b1/baseline.old"));
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(in_browser("b1", "baseline.tmp")),
+                SweepStep::RemoveTree(in_browser("b1", "profile.old")),
+                SweepStep::Rename {
+                    from: in_browser("b1", "baseline.old"),
+                    to: in_browser("b1", "baseline"),
+                },
+            ],
+        );
+        let root = dir.join(ROOT).join("b1");
+        assert!(root.join("baseline.tmp/f").exists(), ".tmp removed");
+        assert!(root.join("profile.old/f").exists(), ".old removed");
+        assert!(root.join("baseline.old/f").exists(), ".old renamed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
