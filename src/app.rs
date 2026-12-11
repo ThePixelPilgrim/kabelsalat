@@ -7,7 +7,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use relm4::adw;
 use relm4::adw::prelude::{AdwDialogExt, AlertDialogExt, PreferencesGroupExt};
 use relm4::gtk;
-use relm4::gtk::gdk::RGBA;
+use relm4::gtk::gdk::{self, RGBA};
 use relm4::gtk::gio;
 use relm4::gtk::prelude::*;
 use relm4::{ComponentParts, ComponentSender, RelmWidgetExt, SimpleComponent};
@@ -42,6 +42,44 @@ use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl,
 pub const GROUP_PALETTE: [&str; 6] = [
     "group-c0", "group-c1", "group-c2", "group-c3", "group-c4", "group-c5",
 ];
+
+/// The colour of each `GROUP_PALETTE` class, as the CSS in `src/lib.rs`
+/// paints it: the origin dot of a browser tab.
+pub const GROUP_PALETTE_RGB: [[u8; 3]; 6] = [
+    [0x35, 0x84, 0xe4],
+    [0x33, 0xd1, 0x7a],
+    [0xff, 0x78, 0x00],
+    [0x91, 0x41, 0xac],
+    [0x21, 0x90, 0xa4],
+    [0x98, 0x6a, 0x44],
+];
+
+/// The origin dot of a browser without a current origin group: Adwaita's
+/// light grey `#9a9996`.
+const NO_GROUP_RGB: [u8; 3] = [0x9a, 0x99, 0x96];
+
+/// A browser tab's tooltip: the active group's home tab says what it is for
+/// that group's terminals (a remote group's do not get the endpoint); every
+/// other tab has none.
+fn tab_tooltip(home: bool, remote: bool) -> Option<&'static str> {
+    match (home, remote) {
+        (false, _) => None,
+        (true, false) => Some("This group's browser: its terminals' KABELSALAT_CDP points here"),
+        (true, true) => Some(
+            "This group's browser: its terminals run on another host and do not get KABELSALAT_CDP",
+        ),
+    }
+}
+
+/// The origin dot's colour: the palette colour of the group whose uuid is
+/// `origin` (`groups` = `(uuid, palette class)`), grey without an origin or
+/// for one that is not a current group.
+fn origin_rgb(origin: Option<&str>, groups: &[(&str, &str)]) -> [u8; 3] {
+    origin
+        .and_then(|origin| groups.iter().find(|(uuid, _)| *uuid == origin))
+        .and_then(|(_, class)| GROUP_PALETTE.iter().position(|c| c == class))
+        .map_or(NO_GROUP_RGB, |index| GROUP_PALETTE_RGB[index])
+}
 
 const SHORTCUTS: &[(&str, &str, Msg)] = &[
     ("<Control><Shift>t", "New tab in active group", Msg::NewTab),
@@ -194,7 +232,11 @@ const CDP_POLL_TRIES: u32 = 100;
 
 /// The action group of a pane host's tab context menu.
 const TAB_ACTIONS: &str = "browser";
-/// The icon on the Browser tab of a persistent browser.
+/// The action group of the pane strip's `+` menu.
+const PLUS_ACTIONS: &str = "browsers";
+/// The side of a tab's origin dot, in pixels.
+const DOT_SIZE: u32 = 32;
+/// The indicator on a persistent browser's tab.
 const LOCK_ICON: &str = "changes-prevent-symbolic";
 
 /// Environment keys published into each tab's tmux session (see
@@ -501,10 +543,16 @@ struct PaneHost {
     /// Set while the app adds, removes or selects pages itself, so the view's
     /// signals do not echo those changes back as messages.
     syncing: Rc<Cell<bool>>,
-    /// The active group's home browser and what its menu offers now
-    /// (`None`: no linked browser); the tab context menu enables its actions
-    /// from it, on that browser's tab only.
-    home_menu: Rc<RefCell<Option<(String, browsers::Menu)>>>,
+    /// What every browser's menu offers now, gated by start-up maintenance,
+    /// by uuid (`mark_pages`).
+    menus: Rc<RefCell<HashMap<String, browsers::Menu>>>,
+    /// The `+` menu's stopped persistent browsers (`browsers::start_menu`).
+    start_sections: Rc<RefCell<Vec<browsers::StartSection>>>,
+    /// The `+` menu's "New browser…" and Start: enabled once browsers may
+    /// spawn.
+    spawn_actions: [gio::SimpleAction; 2],
+    /// The origin dots, by colour.
+    dots: RefCell<HashMap<[u8; 3], gdk::Texture>>,
 }
 
 impl PaneHost {
@@ -564,34 +612,28 @@ impl PaneHost {
             }
         });
 
-        // The home browser's tab context menu: its actions live on the host
-        // and are enabled, on opening, only for the active group's home
-        // browser's page and only as far as its menu allows; a disabled
-        // entry is hidden.
-        let home_menu: Rc<RefCell<Option<(String, browsers::Menu)>>> = Rc::new(RefCell::new(None));
+        // The tab context menu follows the clicked tab: `setup-menu` records
+        // its browser in `menu_target` (only the menu's actions hold it) and
+        // enables the actions that
+        // browser's menu offers (`menus`, filled by `mark_pages`); a disabled
+        // entry is hidden, and an Android page gets none.
+        let menu_target: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+        let menus: Rc<RefCell<HashMap<String, browsers::Menu>>> =
+            Rc::new(RefCell::new(HashMap::new()));
         let actions = gio::SimpleActionGroup::new();
         let menu = gio::Menu::new();
         let mut entries = Vec::new();
-        // "Rename…" has no dialog yet; its `None` action is not "Close".
-        for entry in MenuEntry::ALL
-            .into_iter()
-            .filter(|entry| *entry != MenuEntry::Rename)
-        {
+        for entry in MenuEntry::ALL {
             let simple = gio::SimpleAction::new(entry.name(), None);
             simple.set_enabled(false);
             simple.connect_activate({
                 let input = input.clone();
-                let home_menu = home_menu.clone();
-                // "Close browser" has its own message, as on the header menu.
+                let menu_target = menu_target.clone();
                 move |_, _| {
-                    let Some(uuid) = home_menu.borrow().as_ref().map(|(uuid, _)| uuid.clone())
-                    else {
+                    let Some(uuid) = menu_target.borrow().clone() else {
                         return;
                     };
-                    let _ = input.send(match entry.action() {
-                        Some(action) => Msg::BrowserAction(action),
-                        None => Msg::CloseBrowser { uuid },
-                    });
+                    let _ = input.send(browser_menu_msg(entry, uuid));
                 }
             });
             actions.add_action(&simple);
@@ -606,42 +648,152 @@ impl PaneHost {
         root.insert_action_group(TAB_ACTIONS, Some(&actions));
         view.set_menu_model(Some(&menu));
         view.connect_setup_menu({
-            let home_menu = home_menu.clone();
+            let menu_target = menu_target.clone();
+            let menus = menus.clone();
             move |_, page| {
-                let kind = page.and_then(|page| {
-                    PaneKind::from_widget_name(page.child().widget_name().as_str())
-                });
-                let offered = home_menu.borrow().as_ref().and_then(|(uuid, menu)| {
-                    (kind.as_ref() == Some(&PaneKind::Browser(uuid.clone()))).then_some(*menu)
-                });
+                // `None` comes once the menu is closed, after its action ran:
+                // the target is simply kept until the next opening.
+                let Some(page) = page else {
+                    return;
+                };
+                let uuid = match PaneKind::from_widget_name(page.child().widget_name().as_str()) {
+                    Some(PaneKind::Browser(uuid)) => Some(uuid),
+                    Some(PaneKind::Android) | None => None,
+                };
+                let offered = uuid
+                    .as_ref()
+                    .and_then(|uuid| menus.borrow().get(uuid).copied());
                 for (entry, action) in &entries {
                     action.set_enabled(offered.is_some_and(|menu| entry.enabled(&menu)));
                 }
+                *menu_target.borrow_mut() = uuid;
             }
         });
+
+        // The `+` at the end of the strip: "New browser…", then the stopped
+        // persistent browsers by origin group, each a submenu of Start and
+        // what its menu offers. Rebuilt from `start_sections` and `menus`
+        // each time it opens.
+        let start_sections: Rc<RefCell<Vec<browsers::StartSection>>> =
+            Rc::new(RefCell::new(Vec::new()));
+        let plus_actions = gio::SimpleActionGroup::new();
+        let new_browser = gio::SimpleAction::new("new", None);
+        new_browser.connect_activate({
+            let input = input.clone();
+            move |_, _| {
+                let _ = input.send(Msg::NewBrowserDialog);
+            }
+        });
+        plus_actions.add_action(&new_browser);
+        let start = gio::SimpleAction::new("start", Some(gtk::glib::VariantTy::STRING));
+        start.connect_activate({
+            let input = input.clone();
+            move |_, uuid| {
+                if let Some(uuid) = uuid.and_then(|uuid| uuid.get::<String>()) {
+                    let _ = input.send(Msg::StartBrowser { uuid });
+                }
+            }
+        });
+        plus_actions.add_action(&start);
+        for entry in MenuEntry::ALL {
+            let simple = gio::SimpleAction::new(entry.name(), Some(gtk::glib::VariantTy::STRING));
+            simple.connect_activate({
+                let input = input.clone();
+                move |_, uuid| {
+                    if let Some(uuid) = uuid.and_then(|uuid| uuid.get::<String>()) {
+                        let _ = input.send(browser_menu_msg(entry, uuid));
+                    }
+                }
+            });
+            plus_actions.add_action(&simple);
+        }
+        root.insert_action_group(PLUS_ACTIONS, Some(&plus_actions));
+        let plus = gtk::MenuButton::builder()
+            .icon_name("list-add-symbolic")
+            .tooltip_text("Browsers")
+            .build();
+        plus.add_css_class("flat");
+        plus.set_create_popup_func({
+            let start_sections = start_sections.clone();
+            let menus = menus.clone();
+            move |button| {
+                let model = plus_menu(&start_sections.borrow(), &menus.borrow());
+                button.set_menu_model(Some(&model));
+            }
+        });
+        bar.set_end_action_widget(Some(&plus));
 
         Self {
             root,
             view,
             pages: RefCell::new(Vec::new()),
             syncing,
-            home_menu,
+            menus,
+            start_sections,
+            spawn_actions: [new_browser, start],
+            dots: RefCell::new(HashMap::new()),
         }
     }
 
-    /// Record the active group's home browser and what its menu offers.
-    fn set_home_menu(&self, home: Option<(String, browsers::Menu)>) {
-        *self.home_menu.borrow_mut() = home;
+    /// Record what every browser's menu offers now (gated by start-up
+    /// maintenance), the `+` menu's stopped browsers, and whether browsers
+    /// may spawn yet ("New browser…" and Start wait for maintenance).
+    fn set_menus(
+        &self,
+        menus: HashMap<String, browsers::Menu>,
+        sections: Vec<browsers::StartSection>,
+        may_spawn: bool,
+    ) {
+        *self.menus.borrow_mut() = menus;
+        *self.start_sections.borrow_mut() = sections;
+        for action in &self.spawn_actions {
+            action.set_enabled(may_spawn);
+        }
     }
 
-    /// Show the lock on browser `uuid`'s tab while it is persistent, and
-    /// title the tab.
-    fn set_page_markers(&self, uuid: &str, title: &str, lock: bool) {
-        if let Some(page) = self.page(&PaneKind::Browser(uuid.to_string())) {
-            let icon = lock.then(|| gio::ThemedIcon::new(LOCK_ICON));
-            page.set_icon(icon.as_ref());
-            page.set_title(title);
-        }
+    /// Mark browser `uuid`'s tab: its title and tooltip, its origin dot as
+    /// the icon, and the lock as the indicator while it is persistent.
+    fn set_page_markers(
+        &self,
+        uuid: &str,
+        title: &str,
+        tooltip: Option<&str>,
+        dot: [u8; 3],
+        lock: bool,
+    ) {
+        let Some(page) = self.page(&PaneKind::Browser(uuid.to_string())) else {
+            return;
+        };
+        page.set_title(title);
+        page.set_tooltip(tooltip.unwrap_or_default());
+        page.set_icon(Some(&self.dot(dot)));
+        let indicator = lock.then(|| gio::ThemedIcon::new(LOCK_ICON));
+        page.set_indicator_icon(indicator.as_ref());
+        page.set_indicator_tooltip(match lock {
+            true => "Persistent: logins are kept",
+            false => "",
+        });
+        page.set_indicator_activatable(false);
+    }
+
+    /// The origin dot in colour `rgb` (`state::dot_rgba`), made once per
+    /// colour.
+    fn dot(&self, rgb: [u8; 3]) -> gdk::Texture {
+        self.dots
+            .borrow_mut()
+            .entry(rgb)
+            .or_insert_with(|| {
+                let bytes = gtk::glib::Bytes::from_owned(state::dot_rgba(rgb, DOT_SIZE));
+                gdk::MemoryTexture::new(
+                    DOT_SIZE as i32,
+                    DOT_SIZE as i32,
+                    gdk::MemoryFormat::R8g8b8a8,
+                    &bytes,
+                    DOT_SIZE as usize * 4,
+                )
+                .upcast()
+            })
+            .clone()
     }
 
     /// Add a page for `kind` holding `widget`: at `position` (clamped to the
@@ -726,6 +878,68 @@ impl PaneHost {
     fn is_empty(&self) -> bool {
         self.pages.borrow().is_empty()
     }
+}
+
+/// The message of browser menu `entry` (the tab menu, a `+` submenu) for
+/// browser `uuid`: Rename and Close have their own, the rest are actions.
+fn browser_menu_msg(entry: MenuEntry, uuid: String) -> Msg {
+    match entry {
+        MenuEntry::Rename => Msg::RenameBrowserDialog { uuid },
+        MenuEntry::Close => Msg::CloseBrowser { uuid },
+        MenuEntry::SaveBaseline | MenuEntry::UpdateBaseline => Msg::BrowserAction {
+            uuid,
+            action: UserAction::SaveBaseline,
+        },
+        MenuEntry::Reset => Msg::BrowserAction {
+            uuid,
+            action: UserAction::ResetToBaseline,
+        },
+        MenuEntry::Delete => Msg::BrowserAction {
+            uuid,
+            action: UserAction::Delete,
+        },
+    }
+}
+
+/// The `+` menu's model: "New browser…", then a section per
+/// `browsers::start_menu` section with a submenu per stopped browser — Start,
+/// then what its menu (`menus`) offers (`browsers::submenu_entries`).
+fn plus_menu(
+    sections: &[browsers::StartSection],
+    menus: &HashMap<String, browsers::Menu>,
+) -> gio::Menu {
+    let menu = gio::Menu::new();
+    let first = gio::Menu::new();
+    first.append(Some("New browser…"), Some(&format!("{PLUS_ACTIONS}.new")));
+    menu.append_section(None, &first);
+    for section in sections {
+        let items = gio::Menu::new();
+        for entry in &section.entries {
+            let target = entry.uuid.to_variant();
+            let submenu = gio::Menu::new();
+            let start = gio::MenuItem::new(Some("Start"), None);
+            start
+                .set_action_and_target_value(Some(&format!("{PLUS_ACTIONS}.start")), Some(&target));
+            submenu.append_item(&start);
+            let offered = menus
+                .get(&entry.uuid)
+                .map(browsers::submenu_entries)
+                .unwrap_or_default();
+            for offered in offered {
+                let item = gio::MenuItem::new(Some(offered.label()), None);
+                item.set_action_and_target_value(
+                    Some(&format!("{PLUS_ACTIONS}.{}", offered.name())),
+                    Some(&target),
+                );
+                submenu.append_item(&item);
+            }
+            // Menu labels take `_` as a mnemonic marker.
+            let label = browsers::display_name(&entry.name, &entry.uuid).replace('_', "__");
+            items.append_submenu(Some(&label), &submenu);
+        }
+        menu.append_section(Some(&section.label), &items);
+    }
+    menu
 }
 
 pub struct App {
@@ -1033,11 +1247,6 @@ pub enum Msg {
     /// flight), and otherwise start the group's browser (`Event::Start`, or
     /// a new one).
     ToggleBrowser,
-    /// The header menu's "Close browser": close the active group's home
-    /// browser (`Event::Close`): an ephemeral one ends with its profile, a
-    /// persistent one stops and is kept. A browser only queued for a spawn
-    /// is taken out of the queue instead.
-    CloseHomeBrowser,
     /// A browser tab's close button or "Close browser" entry: `Event::Close`
     /// to browser `uuid`, whichever group's home it is.
     CloseBrowser {
@@ -1061,10 +1270,34 @@ pub enum Msg {
         uuid: String,
         result: Result<(), browsers::CopyError>,
     },
-    /// A browser menu action on the active group's browser, from the header
-    /// popover or the tab menu: asks for confirmation where `confirm` says
-    /// so, else goes on.
-    BrowserAction(UserAction),
+    /// A browser menu action on browser `uuid`, from its tab menu or its
+    /// `+` submenu: asks for confirmation where `confirm` says so, else goes
+    /// on.
+    BrowserAction {
+        uuid: String,
+        action: UserAction,
+    },
+    /// The `+` menu's "New browser…": ask for the new browser's name.
+    NewBrowserDialog,
+    /// Create a new ephemeral browser named `name` with the active group as
+    /// its origin, shown in the active group; no group's home changes.
+    NewBrowser {
+        name: String,
+    },
+    /// The `+` menu's Start: start stopped browser `uuid`, shown in the
+    /// active group; no group's home changes.
+    StartBrowser {
+        uuid: String,
+    },
+    /// "Rename…" in a browser's menu: ask for browser `uuid`'s new name.
+    RenameBrowserDialog {
+        uuid: String,
+    },
+    /// Rename browser `uuid` to `name` (`Event::Rename`).
+    RenameBrowser {
+        uuid: String,
+        name: String,
+    },
     /// The user confirmed `action` on browser `uuid`.
     BrowserActionConfirmed {
         uuid: String,
@@ -1478,11 +1711,11 @@ impl SimpleComponent for App {
 
                 pack_end = &gtk::MenuButton {
                     set_icon_name: "view-more-symbolic",
-                    set_tooltip_text: Some("Browser options"),
-                    // Also while the browser is stopped or copying: its tab
-                    // is gone then, and this menu still offers its Save,
-                    // Reset and Delete. Alt-2 restarts it; there is no
-                    // Start entry.
+                    set_tooltip_text: Some("This group's browser"),
+                    // The active group's home's CDP endpoint, also while it
+                    // is stopped ("unavailable"). The browser actions live
+                    // in the tab menu and, for a stopped browser, in the
+                    // `+` menu.
                     #[watch]
                     set_visible: model.active_group_linked(),
 
@@ -1493,58 +1726,17 @@ impl SimpleComponent for App {
                             set_orientation: gtk::Orientation::Vertical,
                             set_spacing: 6,
 
+                            gtk::Label {
+                                set_label: "This group's browser (KABELSALAT_CDP)",
+                                set_xalign: 0.0,
+                                add_css_class: "heading",
+                            },
+
                             gtk::Box {
                                 set_orientation: gtk::Orientation::Horizontal,
                                 set_spacing: 6,
                                 append: &cdp_label.clone(),
                                 append: &cdp_copy.clone(),
-                            },
-
-                            gtk::Button {
-                                set_label: MenuEntry::Close.label(),
-                                add_css_class: "flat",
-                                #[watch]
-                                set_sensitive: model.active_browser_offers(MenuEntry::Close),
-                                connect_clicked[sender, browser_menu] => move |_| {
-                                    browser_menu.popdown();
-                                    sender.input(Msg::CloseHomeBrowser);
-                                },
-                            },
-
-                            // "Save baseline", or "Update baseline…" once
-                            // there is one.
-                            gtk::Button {
-                                #[watch]
-                                set_label: model.active_save_entry().label(),
-                                add_css_class: "flat",
-                                #[watch]
-                                set_sensitive: model.active_browser_offers(model.active_save_entry()),
-                                connect_clicked[sender, browser_menu] => move |_| {
-                                    browser_menu.popdown();
-                                    sender.input(Msg::BrowserAction(UserAction::SaveBaseline));
-                                },
-                            },
-
-                            gtk::Button {
-                                set_label: MenuEntry::Reset.label(),
-                                add_css_class: "flat",
-                                #[watch]
-                                set_sensitive: model.active_browser_offers(MenuEntry::Reset),
-                                connect_clicked[sender, browser_menu] => move |_| {
-                                    browser_menu.popdown();
-                                    sender.input(Msg::BrowserAction(UserAction::ResetToBaseline));
-                                },
-                            },
-
-                            gtk::Button {
-                                set_label: MenuEntry::Delete.label(),
-                                add_css_class: "flat",
-                                #[watch]
-                                set_sensitive: model.active_browser_offers(MenuEntry::Delete),
-                                connect_clicked[sender, browser_menu] => move |_| {
-                                    browser_menu.popdown();
-                                    sender.input(Msg::BrowserAction(UserAction::Delete));
-                                },
                             },
                         },
                     },
@@ -2167,11 +2359,6 @@ impl SimpleComponent for App {
                 return;
             }
             Msg::ToggleBrowser => self.toggle_browser(),
-            Msg::CloseHomeBrowser => {
-                if let Some(group) = self.active_group() {
-                    self.close_browser(group);
-                }
-            }
             Msg::CloseBrowser { uuid } => self.browser_event(&uuid, Event::Close),
             Msg::BrowserDied { uuid, token } => self.browser_died(&uuid, token),
             Msg::BrowserStopped { uuid, token } => {
@@ -2185,7 +2372,18 @@ impl SimpleComponent for App {
             }
             // Either the event now, or a dialog whose answer comes back as
             // `BrowserActionConfirmed`.
-            Msg::BrowserAction(action) => self.browser_action(action),
+            Msg::BrowserAction { uuid, action } => self.browser_action(&uuid, action),
+            Msg::NewBrowserDialog => {
+                self.new_browser_dialog();
+                return;
+            }
+            Msg::NewBrowser { name } => self.new_browser(&name),
+            Msg::StartBrowser { uuid } => self.start_browser(&uuid),
+            Msg::RenameBrowserDialog { uuid } => {
+                self.rename_browser_dialog(&uuid);
+                return;
+            }
+            Msg::RenameBrowser { uuid, name } => self.rename_browser(&uuid, &name),
             Msg::BrowserActionConfirmed { uuid, action } => {
                 if self.browser_action_allowed(action) {
                     self.browser_event(&uuid, browsers::action_event(action));
@@ -3795,16 +3993,6 @@ impl App {
             .map(browsers::CdpEndpoint::url)
     }
 
-    /// The active group's browser: its uuid and model.
-    fn active_browser(&self) -> Option<(String, &BrowserModel)> {
-        let group = self
-            .active_group()
-            .and_then(|id| self.groups.iter().find(|g| g.id == id))?;
-        let uuid = group.browser_uuid.clone()?;
-        let model = self.browsers.get(&uuid)?;
-        Some((uuid, model))
-    }
-
     /// Whether `group`'s browser page is there or on its way
     /// (`state::PageFacts::coming`): the one reading of it Alt-2, the
     /// start-up restore and `kabelsalat browser` share.
@@ -3816,28 +4004,12 @@ impl App {
         }
     }
 
-    /// Is the active group linked to a browser, running or not? Drives the
-    /// header's browser menu button.
+    /// Does the active group have a home, running or not? Drives the
+    /// header's CDP popover button.
     fn active_group_linked(&self) -> bool {
-        self.active_browser().is_some()
-    }
-
-    /// Does the active group's browser menu offer `entry` now? Save, Reset
-    /// and Delete wait for start-up maintenance (`Menu::gated`).
-    fn active_browser_offers(&self, entry: MenuEntry) -> bool {
-        self.active_browser().is_some_and(|(_, model)| {
-            entry.enabled(&model.menu().gated(self.browser_maintenance_done))
-        })
-    }
-
-    /// The header's save entry: "Update baseline…" once there is a baseline,
-    /// also while a save, a reset or maintenance keeps it insensitive
-    /// (`browsers::save_entry`).
-    fn active_save_entry(&self) -> MenuEntry {
-        self.active_browser()
-            .map_or(MenuEntry::SaveBaseline, |(_, model)| {
-                browsers::save_entry(model)
-            })
+        self.active_group()
+            .and_then(|id| self.groups.iter().find(|g| g.id == id))
+            .is_some_and(|g| self.linked_model(g).is_some())
     }
 
     /// Does the active group have panes that are currently hidden? Drives
@@ -4043,15 +4215,22 @@ impl App {
         self.sync_overview();
     }
 
-    /// Title every browser tab by its browser's name, the active group's
-    /// home marked (`browsers::tab_title`), and show the lock on a
-    /// persistent one's; the tab menu acts on that home only.
+    /// Mark every browser tab (`PaneHost::set_page_markers`): its name as
+    /// the title, the active group's home marked (`browsers::tab_title`,
+    /// `tab_tooltip`), its origin group's colour as the dot (`origin_rgb`),
+    /// the lock on a persistent one. Then hand the tab and `+` menus what
+    /// every browser's menu offers now and the stopped browsers.
     fn mark_pages(&self) {
-        let home = self
+        let active = self
             .active_group()
-            .and_then(|id| self.groups.iter().find(|g| g.id == id))
-            .and_then(|g| g.browser_uuid.clone());
-        let done = self.browser_maintenance_done;
+            .and_then(|id| self.groups.iter().find(|g| g.id == id));
+        let home = active.and_then(|g| g.browser_uuid.as_deref());
+        let remote = active.is_some_and(|g| g.host.is_some());
+        let palette: Vec<(&str, &str)> = self
+            .groups
+            .iter()
+            .map(|g| (g.uuid.as_str(), g.css))
+            .collect();
         for kind in self.panes.kinds() {
             let PaneKind::Browser(uuid) = kind else {
                 continue;
@@ -4059,15 +4238,32 @@ impl App {
             let Some(model) = self.browsers.get(&uuid) else {
                 continue;
             };
-            let is_home = home.as_deref() == Some(uuid.as_str());
-            let title = browsers::tab_title(&model.meta().name, &uuid, is_home);
-            self.panes
-                .set_page_markers(&uuid, &title, model.menu().lock);
+            let is_home = home == Some(uuid.as_str());
+            self.panes.set_page_markers(
+                &uuid,
+                &browsers::tab_title(&model.id().name, &uuid, is_home),
+                tab_tooltip(is_home, remote),
+                origin_rgb(model.id().origin_group.as_deref(), &palette),
+                model.menu().lock,
+            );
         }
-        self.panes.set_home_menu(home.and_then(|uuid| {
-            let menu = self.browsers.get(&uuid)?.menu().gated(done);
-            Some((uuid, menu))
-        }));
+        let done = self.browser_maintenance_done;
+        let menus = self
+            .browsers
+            .iter()
+            .map(|(uuid, model)| (uuid.clone(), model.menu().gated(done)))
+            .collect();
+        let groups: Vec<(String, String)> = self
+            .groups
+            .iter()
+            .map(|g| (g.uuid.clone(), g.name.clone()))
+            .collect();
+        let sections = browsers::start_menu(browsers::start_entries(&self.browsers), &groups);
+        self.panes.set_menus(
+            menus,
+            sections,
+            matches!(browsers::spawn_gate(done), SpawnGate::Now),
+        );
     }
 
     /// Restore a split, waiting for an allocation that can actually hold it.
@@ -4203,32 +4399,6 @@ impl App {
         }
         self.sync_pane_host();
         self.focus_panes_or_terminal();
-    }
-
-    /// The user closed a group's browser: `Event::Close` to it (an ephemeral
-    /// one ends with its profile, a persistent one stops and is kept). A
-    /// browser only queued for a spawn is taken out of the queue instead,
-    /// and the area closes if nothing else is in it.
-    fn close_browser(&mut self, id: usize) {
-        if self.cancel_queued(id) {
-            let has_panes = !self.panes.is_empty();
-            if let Some(group) = self.groups.iter_mut().find(|g| g.id == id)
-                && !has_panes
-            {
-                group.panes_visible = false;
-            }
-            self.sync_pane_host();
-            return;
-        }
-        let Some(uuid) = self
-            .groups
-            .iter()
-            .find(|g| g.id == id)
-            .and_then(|g| g.browser_uuid.clone())
-        else {
-            return;
-        };
-        self.browser_event(&uuid, Event::Close);
     }
 
     /// Incarnation `token` of browser `uuid` exited on its own: reap what is
@@ -4379,18 +4549,225 @@ impl App {
         self.browser_run(&uuid, queue, effects);
     }
 
-    /// A menu action on the active group's browser: the confirmation
-    /// `browsers::confirm` asks for, or the event at once.
-    fn browser_action(&mut self, action: UserAction) {
+    /// A menu action on browser `uuid`: the confirmation `browsers::confirm`
+    /// asks for, or the event at once.
+    fn browser_action(&mut self, uuid: &str, action: UserAction) {
         if !self.browser_action_allowed(action) {
             return;
         }
-        let Some((uuid, model)) = self.active_browser() else {
+        let Some(model) = self.browsers.get(uuid) else {
             return;
         };
         match browsers::confirm(action, &model.menu()) {
-            None => self.browser_event(&uuid, browsers::action_event(action)),
-            Some(confirm) => self.confirm_browser_action(uuid, action, confirm),
+            None => self.browser_event(uuid, browsers::action_event(action)),
+            Some(confirm) => self.confirm_browser_action(uuid.to_string(), action, confirm),
+        }
+    }
+
+    /// The `+` menu's "New browser…": a name dialog pre-filled with the
+    /// active group's next free name (`browsers::auto_name`).
+    fn new_browser_dialog(&self) {
+        let group_name = self
+            .active_group()
+            .and_then(|id| self.groups.iter().find(|g| g.id == id))
+            .map(|g| g.name.clone())
+            .unwrap_or_default();
+        let taken: Vec<String> = browsers::taken_names(&self.browsers, None)
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+        let name = browsers::auto_name(&browsers::name_base(&group_name), &refs);
+        self.name_dialog("New Browser", "Create", &name, taken, |name| {
+            Msg::NewBrowser { name }
+        });
+    }
+
+    /// "Rename…": a name dialog pre-filled with browser `uuid`'s name.
+    fn rename_browser_dialog(&self, uuid: &str) {
+        let Some(model) = self.browsers.get(uuid) else {
+            return;
+        };
+        let taken: Vec<String> = browsers::taken_names(&self.browsers, Some(uuid))
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let uuid = uuid.to_string();
+        self.name_dialog(
+            "Rename Browser",
+            "Rename",
+            &model.id().name,
+            taken,
+            move |name| Msg::RenameBrowser {
+                uuid: uuid.clone(),
+                name,
+            },
+        );
+    }
+
+    /// A dialog asking for a browser name, pre-filled with `name` and
+    /// checked live (`browsers::check_name` against `taken`): the problem
+    /// shows under the entry and `confirm` stays disabled while there is
+    /// one. Confirming sends `on_name` of the entry's text.
+    fn name_dialog(
+        &self,
+        heading: &str,
+        confirm: &str,
+        name: &str,
+        taken: Vec<String>,
+        on_name: impl Fn(String) -> Msg + 'static,
+    ) {
+        let entry = gtk::Entry::builder()
+            .text(name)
+            .activates_default(true)
+            .build();
+        // Stock Adwaita style class, as in the group settings dialog.
+        let error = gtk::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .visible(false)
+            .build();
+        error.add_css_class("error");
+        let content = gtk::Box::new(gtk::Orientation::Vertical, 6);
+        content.append(&entry);
+        content.append(&error);
+
+        let dialog = adw::AlertDialog::new(Some(heading), None);
+        dialog.set_extra_child(Some(&content));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("ok", confirm);
+        dialog.set_response_appearance("ok", adw::ResponseAppearance::Suggested);
+        dialog.set_default_response(Some("ok"));
+        dialog.set_close_response("cancel");
+
+        // Held weakly: the closure lives on a widget inside the dialog.
+        let validate = {
+            let dialog = dialog.downgrade();
+            let error = error.downgrade();
+            move |text: &str| {
+                let (Some(dialog), Some(error)) = (dialog.upgrade(), error.upgrade()) else {
+                    return;
+                };
+                let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
+                let problem = browsers::check_name(text, &refs).err();
+                dialog.set_response_enabled("ok", problem.is_none());
+                error.set_label(problem.map_or("", browsers::NameError::message));
+                error.set_visible(problem.is_some());
+            }
+        };
+        validate(name);
+        entry.connect_changed(move |entry| validate(&entry.text()));
+
+        let input = self.input.clone();
+        let entry_weak = entry.downgrade();
+        dialog.connect_response(Some("ok"), move |_, _| {
+            if let Some(entry) = entry_weak.upgrade() {
+                let _ = input.send(on_name(entry.text().to_string()));
+            }
+        });
+        dialog.present(Some(&self.window));
+        entry.grab_focus();
+    }
+
+    /// The names every other browser has (`browsers::taken_names`).
+    fn taken_names(&self, except: Option<&str>) -> Vec<&str> {
+        browsers::taken_names(&self.browsers, except)
+    }
+
+    /// Show the active group's area with `kind` selected, as a page the user
+    /// asked for (`+` menu): it opens there, focused.
+    fn show_in_active(&mut self, kind: PaneKind) {
+        let Some(id) = self.active_group() else {
+            return;
+        };
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.selected = Some(kind);
+            group.panes_visible = true;
+        }
+    }
+
+    /// Whether a browser may spawn now (`browsers::spawn_gate`); the `+`
+    /// menu offers no spawn before start-up maintenance is done, so one that
+    /// arrives anyway is dropped with a toast.
+    fn may_spawn(&self) -> bool {
+        match browsers::spawn_gate(self.browser_maintenance_done) {
+            SpawnGate::Now => true,
+            SpawnGate::Queue => {
+                self.show_toast(
+                    "The browsers are still being checked after the start; try again in a moment.",
+                );
+                false
+            }
+        }
+    }
+
+    /// "New browser…" confirmed: a new ephemeral browser named `name`, with
+    /// the active group as its origin (`BrowserModel::create`), shown in the
+    /// active group. It is no group's home. The name is checked again: other
+    /// browsers may have taken it while the dialog was open.
+    fn new_browser(&mut self, name: &str) {
+        let Some(id) = self.active_group() else {
+            return;
+        };
+        let name = match browsers::check_name(name, &self.taken_names(None)) {
+            Ok(name) => name,
+            Err(err) => {
+                self.show_toast(err.message());
+                return;
+            }
+        };
+        if !self.may_spawn() {
+            return;
+        }
+        let Some(origin) = self
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.uuid.clone())
+        else {
+            return;
+        };
+        let identity = browsers::Identity {
+            uuid: state::new_uuid(),
+            name,
+            origin_group: Some(origin),
+            migrated_from: None,
+            binary: None,
+            port: None,
+        };
+        let uuid = identity.uuid.clone();
+        // A failed spawn hides the empty area again (`settle_area`).
+        self.show_in_active(PaneKind::Browser(uuid.clone()));
+        let (model, effects) = BrowserModel::create(identity, &mut self.tokens);
+        let mut queue = VecDeque::new();
+        let effects = self.commit_browser(&uuid, None, model, effects, &mut queue);
+        self.browser_run(&uuid, queue, effects);
+        self.sync_pane_host();
+        self.focus_panes_or_terminal();
+    }
+
+    /// The `+` menu's Start: `Event::Start` to stopped browser `uuid`, shown
+    /// in the active group. It is no group's home unless it was one.
+    fn start_browser(&mut self, uuid: &str) {
+        let stopped = self
+            .browsers
+            .get(uuid)
+            .is_some_and(|model| model.run_state() == RunState::Stopped);
+        if !stopped || !self.may_spawn() {
+            return;
+        }
+        self.show_in_active(PaneKind::Browser(uuid.to_string()));
+        self.browser_event(uuid, Event::Start);
+        self.sync_pane_host();
+        self.focus_panes_or_terminal();
+    }
+
+    /// "Rename…" confirmed: `Event::Rename` to browser `uuid`, the name
+    /// checked again against the others' names.
+    fn rename_browser(&mut self, uuid: &str, name: &str) {
+        match browsers::check_name(name, &self.taken_names(Some(uuid))) {
+            Ok(name) => self.browser_event(uuid, Event::Rename { name }),
+            Err(err) => self.show_toast(err.message()),
         }
     }
 
@@ -9167,6 +9544,69 @@ fn run_tagger_within(argv: &[String], prompt: &str, timeout: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // --- browser tab markers ------------------------------------------------
+
+    /// The `#rrggbb` after `prefix` in `css`.
+    fn css_colour(css: &str, prefix: &str) -> Option<[u8; 3]> {
+        let at = css.find(prefix)? + prefix.len();
+        let hex = css.get(at..at + 6)?;
+        let byte = |i: usize| u8::from_str_radix(&hex[i..i + 2], 16).ok();
+        Some([byte(0)?, byte(2)?, byte(4)?])
+    }
+
+    #[test]
+    fn group_palette_rgb_matches_the_css() {
+        for (index, class) in GROUP_PALETTE.iter().enumerate() {
+            let rgb = GROUP_PALETTE_RGB[index];
+            assert_eq!(
+                css_colour(
+                    crate::APP_CSS,
+                    &format!(".{class} {{ border-left: 4px solid #")
+                ),
+                Some(rgb),
+                "{class} in the sidebar"
+            );
+            assert_eq!(
+                css_colour(
+                    crate::APP_CSS,
+                    &format!("button.{class} {{ border-bottom-color: #")
+                ),
+                Some(rgb),
+                "{class} in the tab bar"
+            );
+        }
+    }
+
+    #[test]
+    fn origin_rgb_is_the_origin_groups_palette_colour() {
+        let groups = [("g1", "group-c2"), ("g2", "group-c5")];
+        assert_eq!(origin_rgb(Some("g1"), &groups), GROUP_PALETTE_RGB[2]);
+        assert_eq!(origin_rgb(Some("g2"), &groups), GROUP_PALETTE_RGB[5]);
+    }
+
+    #[test]
+    fn origin_rgb_is_grey_without_a_current_origin() {
+        let groups = [("g1", "group-c2")];
+        assert_eq!(origin_rgb(None, &groups), [0x9a, 0x99, 0x96]);
+        assert_eq!(origin_rgb(Some("gone"), &groups), [0x9a, 0x99, 0x96]);
+    }
+
+    #[test]
+    fn only_the_home_tab_has_a_tooltip() {
+        assert_eq!(tab_tooltip(false, false), None);
+        assert_eq!(tab_tooltip(false, true), None);
+        assert_eq!(
+            tab_tooltip(true, false),
+            Some("This group's browser: its terminals' KABELSALAT_CDP points here")
+        );
+        assert_eq!(
+            tab_tooltip(true, true),
+            Some(
+                "This group's browser: its terminals run on another host and do not get KABELSALAT_CDP"
+            )
+        );
+    }
 
     // --- overview mode ------------------------------------------------------
 

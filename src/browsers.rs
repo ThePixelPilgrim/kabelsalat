@@ -1578,7 +1578,7 @@ pub enum SaveEntry {
     Unavailable,
 }
 
-/// What the header and tab menus of a browser offer.
+/// What the tab and `+` menus of a browser offer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Menu {
     pub save: SaveEntry,
@@ -1969,9 +1969,9 @@ pub fn action_event(action: UserAction) -> Event {
     }
 }
 
-/// One entry of the browser menus (header popover, tab context menu).
-/// "Save baseline" and "Update baseline…" are two entries, at most one of
-/// them enabled.
+/// One entry of the browser menus (tab context menu, a stopped browser's
+/// `+` submenu). "Save baseline" and "Update baseline…" are two entries, at
+/// most one of them enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuEntry {
     Rename,
@@ -2540,6 +2540,59 @@ pub fn start_menu(entries: Vec<StartEntry>, groups: &[(String, String)]) -> Vec<
     by_group
         .chain(std::iter::once(no_group))
         .filter(|section| !section.entries.is_empty())
+        .collect()
+}
+
+impl NameError {
+    /// The line the name dialogs show under the entry.
+    pub fn message(self) -> &'static str {
+        match self {
+            NameError::Empty => "Enter a name.",
+            NameError::ControlChar => {
+                "A name cannot hold tabs, line breaks or other control characters."
+            }
+            NameError::LeadingDash => "A name cannot start with \"-\".",
+            NameError::Reserved => "\"list\" is reserved for `kabelsalat browser list`.",
+            NameError::Taken => "Another browser already has this name.",
+        }
+    }
+}
+
+/// Every model's name but browser `except`'s: the `taken` of [`check_name`]
+/// and [`auto_name`] (a rename passes the renamed browser's uuid). Pure.
+pub fn taken_names<'a>(
+    models: impl IntoIterator<Item = (&'a String, &'a BrowserModel)>,
+    except: Option<&str>,
+) -> Vec<&'a str> {
+    models
+        .into_iter()
+        .filter(|(uuid, _)| Some(uuid.as_str()) != except)
+        .map(|(_, model)| model.id().name.as_str())
+        .collect()
+}
+
+/// The `+` menu's browsers: every model whose [`RunState`] is `Stopped`
+/// (a stopped persistent browser), for [`start_menu`]. Pure.
+pub fn start_entries<'a>(
+    models: impl IntoIterator<Item = (&'a String, &'a BrowserModel)>,
+) -> Vec<StartEntry> {
+    models
+        .into_iter()
+        .filter(|(_, model)| model.run_state() == RunState::Stopped)
+        .map(|(uuid, model)| StartEntry {
+            uuid: uuid.clone(),
+            name: model.id().name.clone(),
+            origin: model.id().origin_group.clone(),
+        })
+        .collect()
+}
+
+/// The entries of a stopped browser's `+` submenu after "Start": what the
+/// tab menu would offer for `menu`, without "Close browser". Pure.
+pub fn submenu_entries(menu: &Menu) -> Vec<MenuEntry> {
+    MenuEntry::ALL
+        .into_iter()
+        .filter(|entry| *entry != MenuEntry::Close && entry.enabled(menu))
         .collect()
 }
 
@@ -7298,6 +7351,122 @@ mod tests {
         assert_eq!(
             start_menu(entries, &groups),
             vec![section("Unnamed group", vec![start("b1", "a", Some("g1"))])]
+        );
+    }
+
+    #[test]
+    fn name_error_messages_say_what_is_wrong() {
+        assert_eq!(NameError::Empty.message(), "Enter a name.");
+        assert_eq!(
+            NameError::ControlChar.message(),
+            "A name cannot hold tabs, line breaks or other control characters."
+        );
+        assert_eq!(
+            NameError::LeadingDash.message(),
+            "A name cannot start with \"-\"."
+        );
+        assert_eq!(
+            NameError::Reserved.message(),
+            "\"list\" is reserved for `kabelsalat browser list`."
+        );
+        assert_eq!(
+            NameError::Taken.message(),
+            "Another browser already has this name."
+        );
+    }
+
+    fn models_of(models: Vec<BrowserModel>) -> std::collections::HashMap<String, BrowserModel> {
+        models
+            .into_iter()
+            .map(|model| (model.id().uuid.clone(), model))
+            .collect()
+    }
+
+    fn with_uuid(uuid: &str, name: &str, origin: Option<&str>) -> Identity {
+        Identity {
+            uuid: uuid.into(),
+            origin_group: origin.map(Into::into),
+            ..named(name)
+        }
+    }
+
+    #[test]
+    fn taken_names_are_every_models_name_but_the_excepted_one() {
+        let models = models_of(vec![
+            p_model(with_uuid("a", "web", None), Baseline::None, ready()),
+            e_model(with_uuid("b", "doc", None), e_ready()),
+            p_model(
+                with_uuid("c", "old", None),
+                Baseline::None,
+                stopping(AfterStop::Delete),
+            ),
+        ]);
+        let mut all = taken_names(&models, None);
+        all.sort_unstable();
+        assert_eq!(all, vec!["doc", "old", "web"]);
+        let mut renamed = taken_names(&models, Some("a"));
+        renamed.sort_unstable();
+        assert_eq!(renamed, vec!["doc", "old"]);
+    }
+
+    #[test]
+    fn start_entries_are_the_stopped_persistent_browsers() {
+        let models = models_of(vec![
+            p_model(
+                with_uuid("a", "web", Some("g1")),
+                Baseline::None,
+                PersistentLife::Stopped,
+            ),
+            p_model(
+                with_uuid("b", "stay", None),
+                Baseline::Saved,
+                stopping(AfterStop::Stay),
+            ),
+            p_model(with_uuid("c", "up", None), Baseline::None, ready()),
+            p_model(
+                with_uuid("d", "gone", None),
+                Baseline::None,
+                stopping(AfterStop::Delete),
+            ),
+            e_model(with_uuid("e", "eph", None), e_ready()),
+        ]);
+        let mut entries = start_entries(&models);
+        entries.sort_by(|x, y| x.uuid.cmp(&y.uuid));
+        assert_eq!(
+            entries,
+            vec![start("a", "web", Some("g1")), start("b", "stay", None)]
+        );
+    }
+
+    #[test]
+    fn submenu_entries_are_the_offered_tab_menu_entries_without_close() {
+        let full = Menu {
+            save: SaveEntry::Update,
+            reset: true,
+            delete: true,
+            close: true,
+            lock: true,
+            rename: true,
+        };
+        assert_eq!(
+            submenu_entries(&full),
+            vec![
+                MenuEntry::Rename,
+                MenuEntry::UpdateBaseline,
+                MenuEntry::Reset,
+                MenuEntry::Delete,
+            ]
+        );
+        let gated = full.gated(false);
+        assert_eq!(submenu_entries(&gated), vec![MenuEntry::Rename]);
+        let stopped = p_model(named("web"), Baseline::None, PersistentLife::Stopped).menu();
+        assert_eq!(
+            submenu_entries(&stopped),
+            vec![
+                MenuEntry::Rename,
+                MenuEntry::SaveBaseline,
+                MenuEntry::Delete
+            ]
         );
     }
 }
