@@ -139,6 +139,11 @@ pub fn profile_path(dir: &Path) -> PathBuf {
     dir.join(PROFILE_DIR)
 }
 
+/// Where [`swap_copy`] and the sweep set a browser directory's profile aside.
+pub fn profile_old_path(dir: &Path) -> PathBuf {
+    dir.join(format!("{PROFILE_DIR}{OLD_SUFFIX}"))
+}
+
 /// Write `meta` to `dir/meta.json` atomically (temp file, `sync_all`,
 /// rename, like `state::save`), creating `dir` with mode 0700 first.
 pub fn write_meta(dir: &Path, meta: &BrowserMeta) -> io::Result<()> {
@@ -481,18 +486,46 @@ pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
 pub enum StartStep {
     /// Spawn on the browser's `profile/` (fresh if there is none).
     Spawn,
+    /// `profile.old` is there without `profile/`: a copy set the profile
+    /// aside and could not put it back. Rename `profile.old` back to
+    /// `profile/` first, and spawn only if that works; a fresh `profile/`
+    /// next to it would make the sweep or a reset delete the only real copy.
+    RestoreOld,
     /// A migration rename that failed at start-up is still owed: move
     /// `browsers/<old>` into the browser first, and spawn only if that works.
     RenameFirst { old: String },
 }
 
-/// Decide [`StartStep`] for the browser `meta`, given whether its directory
-/// has a `profile/` and whether `<state_dir>/browsers/<migrated_from>` still
-/// exists. Spawning fresh while the old profile waits would cut it off from
-/// its group for good, so the rename comes first.
-pub fn start_step(meta: &BrowserMeta, has_profile: bool, old_exists: bool) -> StartStep {
-    match &meta.migrated_from {
-        Some(old) if !has_profile && old_exists => StartStep::RenameFirst { old: old.clone() },
+/// What a start finds on disk, for [`start_step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartFacts {
+    /// `<browser>/profile` exists.
+    pub profile: bool,
+    /// `<browser>/profile.old` exists.
+    pub profile_old: bool,
+    /// `<state_dir>/browsers/<migrated_from>` exists.
+    pub old_dir: bool,
+}
+
+/// Decide [`StartStep`] for a browser migrated from `migrated_from` (its
+/// meta's field; `None` also for a missing or unreadable meta), given what
+/// is on disk. With `profile/` present it spawns. Without it, a
+/// `profile.old` is restored first; that wins over an owed migration rename,
+/// whose old directory then stays where it is (the restored profile is the
+/// browser's own, and restoring deletes nothing). Otherwise an owed
+/// migration rename comes first, since spawning fresh while the old profile
+/// waits would cut it off from its group for good.
+pub fn start_step(migrated_from: Option<&str>, facts: StartFacts) -> StartStep {
+    if facts.profile {
+        return StartStep::Spawn;
+    }
+    if facts.profile_old {
+        return StartStep::RestoreOld;
+    }
+    match migrated_from {
+        Some(old) if facts.old_dir => StartStep::RenameFirst {
+            old: old.to_string(),
+        },
         Some(_) | None => StartStep::Spawn,
     }
 }
@@ -1680,27 +1713,55 @@ fn copy_dirs(op: CopyOp) -> (&'static str, &'static str) {
 
 /// Save baseline / reset inside `browser_dir`, with Chromium stopped:
 /// [`copy_profile`] the source to `<target>.tmp`, rename the old target to
-/// `<target>.old`, the `.tmp` to the target, and delete the `.old`. On failure
-/// the `.tmp` is removed and the previous target is untouched. A leftover
-/// `.tmp`, or a `.old` next to a target, is stale and replaced. Runs on the
-/// caller's thread.
+/// `<target>.old`, the `.tmp` to the target, and delete the `.old`.
+///
+/// A `<target>.old` without `<target>` is the previous version a failed
+/// rename could not put back: it is renamed back first (the old version
+/// wins, as in the sweep), and if that fails nothing else happens. A
+/// leftover `.tmp`, or a `.old` next to its target, is stale and replaced.
+/// On a failed copy the `.tmp` is removed and the target is untouched. If
+/// the `.tmp` cannot be renamed to the target, the `.old` is renamed back;
+/// should that fail too, the error says so and nothing is removed (the
+/// target is missing, the `.old` holds the previous version, and the next
+/// start renames it back). Runs on the caller's thread.
 pub fn swap_copy(browser_dir: &Path, op: CopyOp) -> Result<(), CopyError> {
+    swap_copy_by(browser_dir, op, |from, to| fs::rename(from, to))
+}
+
+/// [`swap_copy`] with its renames injected, so a test can make one fail.
+fn swap_copy_by(
+    browser_dir: &Path,
+    op: CopyOp,
+    rename: impl Fn(&Path, &Path) -> io::Result<()>,
+) -> Result<(), CopyError> {
     let (source, target) = copy_dirs(op);
     let source = browser_dir.join(source);
     let tmp = browser_dir.join(format!("{target}{TMP_SUFFIX}"));
     let old = browser_dir.join(format!("{target}{OLD_SUFFIX}"));
     let target = browser_dir.join(target);
+    let present = |path: &Path| fs::symlink_metadata(path).is_ok();
+    if present(&old)
+        && !present(&target)
+        && let Err(err) = rename(&old, &target)
+    {
+        return Err(CopyError(format!(
+            "{} could not be renamed back to {}: {err}",
+            old.display(),
+            target.display()
+        )));
+    }
+    let mut restore_failed = None;
     let swapped = remove_if_present(&tmp)
         .and_then(|()| copy_profile(&source, &tmp))
         .and_then(|()| {
-            let had_target = fs::symlink_metadata(&target).is_ok();
+            let had_target = present(&target);
             if had_target {
                 remove_if_present(&old)?;
-                fs::rename(&target, &old)?;
+                rename(&target, &old)?;
             }
-            if let Err(err) = fs::rename(&tmp, &target) {
-                if had_target {
-                    let _ = fs::rename(&old, &target);
+            if let Err(err) = rename(&tmp, &target) {
+                if had_target && let Err(restore) = rename(&old, &target) {
+                    restore_failed = Some(restore);
                 }
                 return Err(err);
             }
@@ -1715,14 +1776,25 @@ pub fn swap_copy(browser_dir: &Path, op: CopyOp) -> Result<(), CopyError> {
             }
             Ok(())
         }
-        Err(err) => {
-            let _ = remove_if_present(&tmp);
-            Err(CopyError(format!(
-                "copying {} to {}: {err}",
+        Err(err) => match restore_failed {
+            None => {
+                let _ = remove_if_present(&tmp);
+                Err(CopyError(format!(
+                    "copying {} to {}: {err}",
+                    source.display(),
+                    target.display()
+                )))
+            }
+            Some(restore) => Err(CopyError(format!(
+                "copying {} to {}: {err}; putting the previous version back \
+                 failed too ({restore}): {} is missing and {} holds the previous \
+                 version, nothing was removed",
                 source.display(),
-                target.display()
-            )))
-        }
+                target.display(),
+                target.display(),
+                old.display()
+            ))),
+        },
     }
 }
 
@@ -2826,23 +2898,37 @@ mod tests {
         );
     }
 
+    fn facts(profile: bool, profile_old: bool, old_dir: bool) -> StartFacts {
+        StartFacts {
+            profile,
+            profile_old,
+            old_dir,
+        }
+    }
+
     #[test]
     fn start_step_with_a_profile_spawns() {
-        let m = meta("u", "n", Some("g"), Some("g"));
-        assert_eq!(start_step(&m, true, true), StartStep::Spawn);
+        for profile_old in [false, true] {
+            for old_dir in [false, true] {
+                let f = facts(true, profile_old, old_dir);
+                assert_eq!(start_step(Some("g"), f), StartStep::Spawn, "{f:?}");
+                assert_eq!(start_step(None, f), StartStep::Spawn, "{f:?}");
+            }
+        }
     }
 
     #[test]
     fn start_step_without_profile_and_old_dir_gone_spawns_fresh() {
-        let m = meta("u", "n", Some("g"), Some("g"));
-        assert_eq!(start_step(&m, false, false), StartStep::Spawn);
+        assert_eq!(
+            start_step(Some("g"), facts(false, false, false)),
+            StartStep::Spawn
+        );
     }
 
     #[test]
     fn start_step_without_profile_and_old_dir_present_renames_first() {
-        let m = meta("u", "n", Some("g"), Some("g"));
         assert_eq!(
-            start_step(&m, false, true),
+            start_step(Some("g"), facts(false, false, true)),
             StartStep::RenameFirst {
                 old: "g".to_string()
             }
@@ -2851,8 +2937,29 @@ mod tests {
 
     #[test]
     fn start_step_of_a_browser_never_migrated_spawns() {
-        let m = meta("u", "n", Some("g"), None);
-        assert_eq!(start_step(&m, false, true), StartStep::Spawn);
+        assert_eq!(
+            start_step(None, facts(false, false, true)),
+            StartStep::Spawn
+        );
+    }
+
+    #[test]
+    fn start_step_with_a_set_aside_profile_and_no_profile_restores_it() {
+        for migrated_from in [None, Some("g")] {
+            assert_eq!(
+                start_step(migrated_from, facts(false, true, false)),
+                StartStep::RestoreOld,
+                "{migrated_from:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn start_step_prefers_restoring_profile_old_over_an_owed_migration_rename() {
+        assert_eq!(
+            start_step(Some("g"), facts(false, true, true)),
+            StartStep::RestoreOld
+        );
     }
 
     // --- phase 3: model ----------------------------------------------------
@@ -4861,6 +4968,82 @@ mod tests {
         assert!(swap_copy(&dir, CopyOp::SaveBaseline).is_err());
         assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
         assert_eq!(read(&dir, "baseline/f"), "b");
+    }
+
+    #[test]
+    fn an_old_target_without_its_target_is_renamed_back_before_a_save() {
+        let dir = temp_dir("swap-old-without-target-save");
+        write_file(&dir.join("profile/f"), "p");
+        write_file(&dir.join("baseline.old/f"), "older");
+        swap_copy(&dir, CopyOp::SaveBaseline).unwrap();
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(read(&dir, "baseline/f"), "p");
+    }
+
+    #[test]
+    fn an_old_profile_without_a_profile_is_renamed_back_even_if_the_reset_fails() {
+        // A regular file where `baseline/` should be: the copy fails, for
+        // root too. The set-aside profile must be back in place.
+        let dir = temp_dir("swap-old-without-target-reset");
+        write_file(&dir.join("profile.old/f"), "the only real copy");
+        write_file(&dir.join("baseline"), "not a directory");
+        assert!(swap_copy(&dir, CopyOp::ResetToBaseline).is_err());
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(read(&dir, "profile/f"), "the only real copy");
+    }
+
+    #[test]
+    fn a_failing_rename_back_of_the_old_target_stops_the_copy_and_deletes_nothing() {
+        let dir = temp_dir("swap-old-rename-back-fails");
+        write_file(&dir.join("baseline/f"), "b");
+        write_file(&dir.join("profile.old/f"), "the only real copy");
+        write_file(&dir.join("profile.tmp/half"), "h");
+        let err = swap_copy_by(&dir, CopyOp::ResetToBaseline, |_, _| {
+            Err(io::Error::other("EXDEV"))
+        })
+        .unwrap_err();
+        assert!(err.0.contains("profile.old"), "{err:?}");
+        assert_eq!(
+            names_in(&dir),
+            vec!["baseline", "profile.old", "profile.tmp"]
+        );
+        assert_eq!(read(&dir, "profile.old/f"), "the only real copy");
+    }
+
+    #[test]
+    fn a_failing_swap_rename_puts_the_old_target_back() {
+        let dir = browser_with("swap-rollback", "p", Some("b"));
+        let err = swap_copy_by(&dir, CopyOp::SaveBaseline, |from, to| {
+            if from.ends_with("baseline.tmp") {
+                Err(io::Error::other("EIO"))
+            } else {
+                fs::rename(from, to)
+            }
+        })
+        .unwrap_err();
+        assert!(err.0.contains("EIO"), "{err:?}");
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(read(&dir, "baseline/f"), "b");
+    }
+
+    #[test]
+    fn a_failing_rollback_says_where_the_old_target_is_and_removes_nothing() {
+        let dir = browser_with("swap-rollback-fails", "p", Some("b"));
+        let err = swap_copy_by(&dir, CopyOp::SaveBaseline, |from, to| {
+            if from.ends_with("baseline") {
+                fs::rename(from, to)
+            } else {
+                Err(io::Error::other("EIO"))
+            }
+        })
+        .unwrap_err();
+        assert!(err.0.contains("baseline.old"), "{err:?}");
+        assert!(err.0.contains("missing"), "{err:?}");
+        assert_eq!(
+            names_in(&dir),
+            vec!["baseline.old", "baseline.tmp", "profile"]
+        );
+        assert_eq!(read(&dir, "baseline.old/f"), "b");
     }
 
     #[test]
