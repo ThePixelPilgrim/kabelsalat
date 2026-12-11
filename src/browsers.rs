@@ -4457,8 +4457,12 @@ mod tests {
     // Each count below changes together with the index function beside it;
     // the offsets of the index functions are built from the counts, and the
     // coverage test asserts that the samples hit every index below each
-    // count exactly once. A new variant therefore needs its index, a bumped
-    // count and a sample, or the test fails.
+    // count exactly once. It also asserts that every state `create`, `load`
+    // or a `step` from a sample can produce has a sample of its shape
+    // (`shape`: tokens, endpoint and identity aside), so a new reachable
+    // state without a sample fails whatever index and counts it was given.
+    // A variant nothing produces is not seen; nor is a new `Event` missing
+    // from `events` while `EVENTS` is not bumped.
 
     /// The variants of `CopyOp`, as `op_index` numbers them.
     const OP_COUNT: usize = 2;
@@ -4622,6 +4626,41 @@ mod tests {
             }
         }
         all
+    }
+
+    /// `model` with its tokens, endpoint and identity replaced by fixed
+    /// ones: what makes it a state of the tables, and nothing else.
+    fn shape(model: &BrowserModel) -> BrowserModel {
+        let token = Token(0);
+        match model.clone() {
+            BrowserModel::Ephemeral { life, .. } => BrowserModel::Ephemeral {
+                id: pinned(),
+                life: match life {
+                    EphemeralLife::Starting { .. } => EphemeralLife::Starting { token },
+                    EphemeralLife::Ready { .. } => EphemeralLife::Ready {
+                        token,
+                        endpoint: endpoint(0),
+                    },
+                    EphemeralLife::Stopping { .. } => EphemeralLife::Stopping { token },
+                },
+            },
+            BrowserModel::Persistent { baseline, life, .. } => BrowserModel::Persistent {
+                id: pinned(),
+                baseline,
+                life: match life {
+                    PersistentLife::Stopped => PersistentLife::Stopped,
+                    PersistentLife::Starting { .. } => PersistentLife::Starting { token },
+                    PersistentLife::Ready { .. } => PersistentLife::Ready {
+                        token,
+                        endpoint: endpoint(0),
+                    },
+                    PersistentLife::Stopping { then, .. } => {
+                        PersistentLife::Stopping { token, then }
+                    }
+                    PersistentLife::Copying { op, then } => PersistentLife::Copying { op, then },
+                },
+            },
+        }
     }
 
     /// Every event, with `token` in the token events.
@@ -5267,15 +5306,15 @@ mod tests {
             .into_iter()
             .map(|model| {
                 let index = state_index(&model);
-                let split = if index < 3 {
+                let split = if index < E_LIFE_COUNT {
                     Ok(index)
                 } else {
-                    let baseline = if index < 3 + 18 {
+                    let baseline = if index < E_LIFE_COUNT + P_LIFE_COUNT {
                         Baseline::None
                     } else {
                         Baseline::Saved
                     };
-                    Err((baseline, (index - 3) % 18))
+                    Err((baseline, (index - E_LIFE_COUNT) % P_LIFE_COUNT))
                 };
                 (model, split)
             })
@@ -5427,6 +5466,30 @@ mod tests {
         ];
         let mut tokens = TokenSource::new();
         let mut seen = std::collections::HashSet::new();
+        let sampled: Vec<BrowserModel> = samples(&pinned(), &mut TokenSource::new())
+            .iter()
+            .map(shape)
+            .collect();
+        let has_sample = |model: &BrowserModel| sampled.contains(&shape(model));
+        let (created, _) = BrowserModel::create(identity(), &mut TokenSource::new());
+        assert!(has_sample(&created), "no sample for {created:?}");
+        for persistence in [
+            None,
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::None,
+            }),
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::Saved,
+            }),
+        ] {
+            let Load::Model { model, .. } = BrowserModel::load(BrowserMeta {
+                persistence,
+                ..meta("u1", "n", None, None)
+            }) else {
+                panic!("no model");
+            };
+            assert!(has_sample(&model), "no sample for {model:?}");
+        }
         for id in &identities {
             let states = samples(id, &mut tokens);
             let mut ops: Vec<usize> = OPS.into_iter().map(op_index).collect();
@@ -5456,6 +5519,9 @@ mod tests {
                     let want = expected(state, &event, fresh);
                     let got = state.clone().step(event.clone(), &mut tokens);
                     assert_eq!(got, want, "{state:?} + {event:?}");
+                    if let Some(next) = &got.0 {
+                        assert!(has_sample(next), "no sample for {next:?}");
+                    }
                     check_step(state, &event, &got.0, &got.1, &mut seen);
                     if event_token(&event) == Some(stale) {
                         assert_eq!(got, (Some(state.clone()), vec![]), "stale {event:?}");
