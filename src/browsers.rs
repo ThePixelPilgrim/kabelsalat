@@ -276,6 +276,92 @@ pub fn plan_sweep(scan: &Scan) -> Vec<SweepStep> {
     steps
 }
 
+/// A group as the migration and the link check see it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRef {
+    pub uuid: String,
+    pub name: String,
+    /// The browser uuid the group links, if any.
+    pub browser: Option<String>,
+}
+
+/// One step of moving `browsers/<group-uuid>` into `browser-profiles/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MigrationStep {
+    /// Create the browser directory and its `meta.json`.
+    CreateMeta(BrowserMeta),
+    /// Link the group to the browser (one `state.json` write for all links).
+    Link {
+        group_uuid: String,
+        browser_uuid: String,
+    },
+    /// `browsers/<old>` -> `browser-profiles/<browser_uuid>/profile`.
+    Rename { old: String, browser_uuid: String },
+}
+
+/// Plan the migration of every non-trash directory of the old root, with or
+/// without a group. Per old directory `d`: reuse the browser whose meta has
+/// `migrated_from = d` and no `profile/` yet (a replay), else create one;
+/// link `d`'s group if it exists and links no browser yet; rename. Steps come
+/// in execution order: all `CreateMeta`, then all `Link`s, then all
+/// `Rename`s. Nothing is deleted.
+///
+/// A replay target is a non-trash browser directory named after its meta's
+/// uuid, so the `Rename` lands in the directory that holds that meta.
+pub fn plan_migration(
+    groups: &[GroupRef],
+    scan: &Scan,
+    new_uuid: &mut dyn FnMut() -> String,
+) -> Vec<MigrationStep> {
+    let mut metas = Vec::new();
+    let mut links = Vec::new();
+    let mut renames = Vec::new();
+    for old in scan.old.iter().filter(|name| !is_trash(name)) {
+        let group = groups.iter().find(|g| &g.uuid == old);
+        let browser_uuid = match replay_target(scan, old) {
+            Some(uuid) => uuid,
+            None => {
+                let uuid = new_uuid();
+                metas.push(MigrationStep::CreateMeta(BrowserMeta {
+                    uuid: uuid.clone(),
+                    name: group.map_or_else(|| old.clone(), |g| g.name.clone()),
+                    origin_group: group.map(|g| g.uuid.clone()),
+                    migrated_from: Some(old.clone()),
+                }));
+                uuid
+            }
+        };
+        if let Some(group) = group.filter(|g| g.browser.is_none()) {
+            links.push(MigrationStep::Link {
+                group_uuid: group.uuid.clone(),
+                browser_uuid: browser_uuid.clone(),
+            });
+        }
+        renames.push(MigrationStep::Rename {
+            old: old.clone(),
+            browser_uuid,
+        });
+    }
+    metas.extend(links);
+    metas.extend(renames);
+    metas
+}
+
+/// The uuid of the browser a crashed migration of `old` left behind: its
+/// meta says `migrated_from = old` and it has no `profile/` yet.
+fn replay_target(scan: &Scan, old: &str) -> Option<String> {
+    scan.browsers.iter().find_map(|entry| {
+        let MetaRead::Ok(meta) = &entry.meta else {
+            return None;
+        };
+        let replay = !is_trash(&entry.name)
+            && entry.name == meta.uuid
+            && meta.migrated_from.as_deref() == Some(old)
+            && !entry.children.iter().any(|c| c == PROFILE_DIR);
+        replay.then(|| meta.uuid.clone())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,5 +716,211 @@ mod tests {
             old: vec![],
         };
         assert_eq!(plan_sweep(&scan), vec![old_root_rmdir()]);
+    }
+
+    fn group(uuid: &str, name: &str, browser: Option<&str>) -> GroupRef {
+        GroupRef {
+            uuid: uuid.into(),
+            name: name.into(),
+            browser: browser.map(Into::into),
+        }
+    }
+
+    /// Plans with a uuid source handing out `n1`, `n2`, ...
+    fn migrate(groups: &[GroupRef], scan: &Scan) -> Vec<MigrationStep> {
+        let mut n = 0;
+        let mut next = || {
+            n += 1;
+            format!("n{n}")
+        };
+        plan_migration(groups, scan, &mut next)
+    }
+
+    fn link(group_uuid: &str, browser_uuid: &str) -> MigrationStep {
+        MigrationStep::Link {
+            group_uuid: group_uuid.into(),
+            browser_uuid: browser_uuid.into(),
+        }
+    }
+
+    fn rename(old: &str, browser_uuid: &str) -> MigrationStep {
+        MigrationStep::Rename {
+            old: old.into(),
+            browser_uuid: browser_uuid.into(),
+        }
+    }
+
+    #[test]
+    fn migration_fresh_install_has_no_steps() {
+        let groups = [group("g1", "work", None)];
+        assert_eq!(migrate(&groups, &Scan::default()), vec![]);
+    }
+
+    #[test]
+    fn migration_old_dir_with_its_group() {
+        let groups = [group("g1", "work", None)];
+        let scan = Scan {
+            browsers: vec![],
+            old: vec!["g1".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "work", Some("g1"), Some("g1"))),
+                link("g1", "n1"),
+                rename("g1", "n1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_old_dir_without_group() {
+        let groups = [group("g1", "work", None)];
+        let scan = Scan {
+            browsers: vec![],
+            old: vec!["x9".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "x9", None, Some("x9"))),
+                rename("x9", "n1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_ignores_trash_in_old_root() {
+        let groups = [group("g1", "work", None)];
+        let scan = Scan {
+            browsers: vec![],
+            old: vec![".trash-g1-1-0".into()],
+        };
+        assert_eq!(migrate(&groups, &scan), vec![]);
+    }
+
+    #[test]
+    fn migration_replay_after_create_meta_reuses_the_meta() {
+        let groups = [group("g1", "work", None)];
+        let scan = Scan {
+            browsers: vec![entry(
+                "n0",
+                MetaRead::Ok(meta("n0", "work", Some("g1"), Some("g1"))),
+                &["meta.json"],
+            )],
+            old: vec!["g1".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![link("g1", "n0"), rename("g1", "n0")]
+        );
+    }
+
+    #[test]
+    fn migration_replay_after_state_write_only_renames() {
+        let groups = [group("g1", "work", Some("n0"))];
+        let scan = Scan {
+            browsers: vec![entry(
+                "n0",
+                MetaRead::Ok(meta("n0", "work", Some("g1"), Some("g1"))),
+                &["meta.json"],
+            )],
+            old: vec!["g1".into()],
+        };
+        assert_eq!(migrate(&groups, &scan), vec![rename("g1", "n0")]);
+    }
+
+    #[test]
+    fn migration_already_migrated_has_no_steps() {
+        let groups = [group("g1", "work", Some("n0"))];
+        let scan = Scan {
+            browsers: vec![entry(
+                "n0",
+                MetaRead::Ok(meta("n0", "work", Some("g1"), Some("g1"))),
+                &["meta.json", "profile"],
+            )],
+            old: vec![],
+        };
+        assert_eq!(migrate(&groups, &scan), vec![]);
+    }
+
+    #[test]
+    fn migration_group_linked_elsewhere_is_not_relinked() {
+        let groups = [group("g1", "work", Some("other"))];
+        let scan = Scan {
+            browsers: vec![],
+            old: vec!["g1".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "work", Some("g1"), Some("g1"))),
+                rename("g1", "n1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_after_downgrade_creates_a_further_browser() {
+        // The earlier migration's browser already has its profile/; the older
+        // binary started a fresh browsers/g1 and dropped the link.
+        let groups = [group("g1", "work", None)];
+        let scan = Scan {
+            browsers: vec![entry(
+                "n0",
+                MetaRead::Ok(meta("n0", "work", Some("g1"), Some("g1"))),
+                &["meta.json", "profile"],
+            )],
+            old: vec!["g1".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "work", Some("g1"), Some("g1"))),
+                link("g1", "n1"),
+                rename("g1", "n1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_never_targets_trash_in_the_new_root() {
+        let groups = [group("g1", "work", None)];
+        let scan = Scan {
+            browsers: vec![entry(
+                ".trash-n0-1-0",
+                MetaRead::Ok(meta("n0", "work", Some("g1"), Some("g1"))),
+                &["meta.json"],
+            )],
+            old: vec!["g1".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "work", Some("g1"), Some("g1"))),
+                link("g1", "n1"),
+                rename("g1", "n1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn migration_orders_steps_for_execution() {
+        let groups = [group("g1", "a", None), group("g2", "b", None)];
+        let scan = Scan {
+            browsers: vec![],
+            old: vec!["g1".into(), "g2".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "a", Some("g1"), Some("g1"))),
+                MigrationStep::CreateMeta(meta("n2", "b", Some("g2"), Some("g2"))),
+                link("g1", "n1"),
+                link("g2", "n2"),
+                rename("g1", "n1"),
+                rename("g2", "n2"),
+            ]
+        );
     }
 }
