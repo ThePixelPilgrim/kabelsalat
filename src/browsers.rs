@@ -445,10 +445,15 @@ fn replay_target(scan: &Scan, old: &str) -> Option<String> {
     })
 }
 
-/// The uuids of groups whose `browser` names a browser directory that is
-/// missing or has no readable meta; the app clears those links. Nothing is
+/// The uuids of groups whose `browser` names a browser that yields no model:
+/// its directory is missing, its meta unreadable, or [`BrowserModel::load`]
+/// skips it (`Ephemeral`, `Unknown`). The app clears those links. Nothing is
 /// deleted.
 pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
+    let has_model = |entry: &ScanEntry| match &entry.meta {
+        MetaRead::Ok(meta) => matches!(BrowserModel::load(meta.clone()), Load::Model { .. }),
+        MetaRead::Missing | MetaRead::Unreadable(_) => false,
+    };
     groups
         .iter()
         .filter(|group| {
@@ -456,7 +461,7 @@ pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
                 !scan
                     .browsers
                     .iter()
-                    .any(|e| &e.name == browser && matches!(e.meta, MetaRead::Ok(_)))
+                    .any(|e| &e.name == browser && has_model(e))
             })
         })
         .map(|group| group.uuid.clone())
@@ -1715,6 +1720,39 @@ mod tests {
             old: vec![],
         };
         assert_eq!(plan_links(&groups, &scan), Vec::<String>::new());
+    }
+
+    #[test]
+    fn links_to_browsers_without_a_model_are_cleared() {
+        let browser = |name: &str, persistence| {
+            let mut m = meta_with(persistence);
+            m.uuid = name.into();
+            entry(name, MetaRead::Ok(m), &["meta.json", "profile"])
+        };
+        let groups = [
+            group("g1", "a", Some("eph")),
+            group("g2", "b", Some("unknown")),
+            group("g3", "c", Some("persistent")),
+            group("g4", "d", Some("phase2")),
+        ];
+        let scan = Scan {
+            browsers: vec![
+                browser("eph", Some(PersistenceMeta::Ephemeral)),
+                browser("unknown", Some(PersistenceMeta::Unknown)),
+                browser(
+                    "persistent",
+                    Some(PersistenceMeta::Persistent {
+                        baseline: Baseline::Saved,
+                    }),
+                ),
+                browser("phase2", None),
+            ],
+            old: vec![],
+        };
+        assert_eq!(
+            plan_links(&groups, &scan),
+            vec!["g1".to_string(), "g2".to_string()]
+        );
     }
 
     #[test]
