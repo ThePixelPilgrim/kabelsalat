@@ -33,7 +33,7 @@ use crate::overview::tagger::{self, ENV_LINKS, ENV_TAG_MARK, NodeSummary, Tags, 
 use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
 use crate::state::{
-    self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, SavedGroup, SavedState, SavedTab,
+    self, AgentKind, AgentSession, BrowserKeyStep, PaneSlot, SavedGroup, SavedState, SavedTab,
     SidebarOrder,
 };
 use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl, TmuxError};
@@ -440,7 +440,7 @@ pub struct Group {
     panes_visible: bool,
     /// Which pane the area shows on top when it holds more than one. Runtime
     /// only: a restart brings the browser back in front.
-    front_pane: PaneKind,
+    front_pane: PaneSlot,
     /// The tab bar and tab view holding this group's panes; parented into
     /// `browser_paned` only while this is the active group and shows a pane.
     panes: PaneHost,
@@ -505,7 +505,7 @@ impl Group {
     /// when no other pane is open (see `state::front_after_open`). Leaves
     /// the area's visibility to the caller; returns whether another pane
     /// was already open, which that decision needs.
-    fn add_pane(&mut self, kind: PaneKind, widget: &gtk::Widget, quiet: bool) -> bool {
+    fn add_pane(&mut self, kind: PaneSlot, widget: &gtk::Widget, quiet: bool) -> bool {
         let other_open = self.has_panes();
         self.panes.add(kind, widget);
         self.front_pane = state::front_after_open(self.front_pane, kind, other_open, quiet);
@@ -520,7 +520,7 @@ struct PaneHost {
     root: gtk::Box,
     view: adw::TabView,
     /// The open pages by kind; the view itself has no notion of kinds.
-    pages: RefCell<Vec<(PaneKind, adw::TabPage)>>,
+    pages: RefCell<Vec<(PaneSlot, adw::TabPage)>>,
     /// Set while the app adds, removes or selects pages itself, so the view's
     /// signals do not echo those changes back as messages.
     syncing: Rc<Cell<bool>>,
@@ -561,11 +561,11 @@ impl PaneHost {
                 // A click on a tab's close button. Refuse it here; the close
                 // path tears the pane down and removes the page itself.
                 view.close_page_finish(page, false);
-                match PaneKind::from_widget_name(page.child().widget_name().as_str()) {
-                    Some(PaneKind::Browser) => {
+                match PaneSlot::from_widget_name(page.child().widget_name().as_str()) {
+                    Some(PaneSlot::Browser) => {
                         let _ = input.send(Msg::CloseBrowser);
                     }
-                    Some(PaneKind::Android) => {
+                    Some(PaneSlot::Android) => {
                         let _ = input.send(Msg::StopAndroid);
                     }
                     None => {}
@@ -581,7 +581,7 @@ impl PaneHost {
                     return;
                 }
                 if let Some(kind) = view.selected_page().and_then(|page| {
-                    PaneKind::from_widget_name(page.child().widget_name().as_str())
+                    PaneSlot::from_widget_name(page.child().widget_name().as_str())
                 }) {
                     let _ = input.send(Msg::PaneSelected(group, kind));
                 }
@@ -627,8 +627,8 @@ impl PaneHost {
             let browser_menu = browser_menu.clone();
             move |_, page| {
                 let is_browser = page.is_some_and(|page| {
-                    PaneKind::from_widget_name(page.child().widget_name().as_str())
-                        == Some(PaneKind::Browser)
+                    PaneSlot::from_widget_name(page.child().widget_name().as_str())
+                        == Some(PaneSlot::Browser)
                 });
                 let offered = browser_menu.get().filter(|_| is_browser);
                 for (entry, action) in &entries {
@@ -650,7 +650,7 @@ impl PaneHost {
     /// the Browser tab of a persistent browser.
     fn set_browser_menu(&self, menu: Option<browsers::Menu>) {
         self.browser_menu.set(menu);
-        if let Some(page) = self.page(PaneKind::Browser) {
+        if let Some(page) = self.page(PaneSlot::Browser) {
             let lock = menu.is_some_and(|menu| menu.lock);
             let icon = lock.then(|| gio::ThemedIcon::new(LOCK_ICON));
             page.set_icon(icon.as_ref());
@@ -659,7 +659,7 @@ impl PaneHost {
 
     /// Add a page for `kind` holding `widget`. A kind that already has a page
     /// is left alone.
-    fn add(&self, kind: PaneKind, widget: &gtk::Widget) {
+    fn add(&self, kind: PaneSlot, widget: &gtk::Widget) {
         if self.page(kind).is_some() {
             return;
         }
@@ -673,7 +673,7 @@ impl PaneHost {
 
     /// Remove `kind`'s page; its widget is unparented, not destroyed — the
     /// pane that owns it decides that.
-    fn remove(&self, kind: PaneKind) {
+    fn remove(&self, kind: PaneSlot) {
         let page = {
             let mut pages = self.pages.borrow_mut();
             let Some(index) = pages.iter().position(|(k, _)| *k == kind) else {
@@ -687,7 +687,7 @@ impl PaneHost {
     }
 
     /// Show `kind`'s page, if there is one.
-    fn select(&self, kind: PaneKind) {
+    fn select(&self, kind: PaneSlot) {
         let Some(page) = self.page(kind) else {
             return;
         };
@@ -696,7 +696,7 @@ impl PaneHost {
         self.syncing.set(false);
     }
 
-    fn page(&self, kind: PaneKind) -> Option<adw::TabPage> {
+    fn page(&self, kind: PaneSlot) -> Option<adw::TabPage> {
         self.pages
             .borrow()
             .iter()
@@ -1058,7 +1058,7 @@ pub enum Msg {
     /// The user picked a tab in a group's pane area: group id, pane. Acted
     /// on only while that group's host is the attached one, so a notify from
     /// a host being disposed (a pruned group) cannot touch another group.
-    PaneSelected(usize, PaneKind),
+    PaneSelected(usize, PaneSlot),
     /// Show the active group's hidden pane area (the header-bar indicator).
     ShowPanes,
     /// Alt+3 / primary menu: open Android in the active group, or bring it to
@@ -2723,7 +2723,7 @@ impl App {
             browser_uuid: None,
             android: None,
             panes_visible: false,
-            front_pane: PaneKind::Browser,
+            front_pane: PaneSlot::Browser,
             panes: PaneHost::new(&self.input, id),
             browser_split: state::DEFAULT_BROWSER_SPLIT,
             default_url: None,
@@ -2862,7 +2862,7 @@ impl App {
                 // Restored as "wanted"; the actual pane comes up later, one
                 // group at a time, in start_browser_maintenance().
                 panes_visible: group.browser_open,
-                front_pane: PaneKind::Browser,
+                front_pane: PaneSlot::Browser,
                 panes: PaneHost::new(&self.input, group.id),
                 browser_split: group.browser_split,
                 default_url: group.default_url.clone(),
@@ -3126,6 +3126,9 @@ impl App {
             sidebar_order: self.sidebar_order,
             pending_kills: self.pending_kills.clone(),
             android_owner: state::android_owner_desired(live_owner, pending_owner),
+            // Per group until the app has one global host and split.
+            browser_split: None,
+            open_browsers: None,
         };
         self.persist(&state);
         // Same choke point as the save, so the CLI always sees what was last
@@ -3814,8 +3817,8 @@ impl App {
         self.active_group()
             .and_then(|id| self.groups.iter().find(|g| g.id == id))
             .is_some_and(|g| match g.front_pane {
-                PaneKind::Browser => self.group_handle(g).is_some_and(Browser::is_running),
-                PaneKind::Android => g.android.as_ref().is_some_and(Android::is_running),
+                PaneSlot::Browser => self.group_handle(g).is_some_and(Browser::is_running),
+                PaneSlot::Android => g.android.as_ref().is_some_and(Android::is_running),
             })
     }
 
@@ -3844,8 +3847,8 @@ impl App {
             ));
         };
         match (group.front_pane, self.group_handle(group), &group.android) {
-            (PaneKind::Browser, Some(browser), _) => browser.capture_frame(callback),
-            (PaneKind::Android, _, Some(android)) => android.capture_frame(callback),
+            (PaneSlot::Browser, Some(browser), _) => browser.capture_frame(callback),
+            (PaneSlot::Android, _, Some(android)) => android.capture_frame(callback),
             _ => {}
         }
     }
@@ -4060,21 +4063,21 @@ impl App {
                     group.panes_visible = false;
                 }
             }
-            BrowserKeyStep::Front | BrowserKeyStep::Show => {
+            BrowserKeyStep::Select | BrowserKeyStep::Show => {
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
                     // The browser is open, or its page comes with the
                     // restart of a save or reset: the key brings it to the
                     // front.
-                    group.front_pane = PaneKind::Browser;
+                    group.front_pane = PaneSlot::Browser;
                     group.panes_visible = true;
                 }
             }
-            BrowserKeyStep::Spawn => {
+            BrowserKeyStep::Start | BrowserKeyStep::Create => {
                 // The area opens now with the browser in front; its page
                 // comes with the spawn — now, or when a queued start, a stop
                 // or a copy is done.
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                    group.front_pane = PaneKind::Browser;
+                    group.front_pane = PaneSlot::Browser;
                     group.panes_visible = true;
                 }
                 match browsers::spawn_gate(self.browser_maintenance_done) {
@@ -4143,18 +4146,18 @@ impl App {
         let had_focus = pane_has_focus(widget);
         let Some(group) = self.groups.iter_mut().find(|g| {
             g.panes
-                .page(PaneKind::Browser)
+                .page(PaneSlot::Browser)
                 .is_some_and(|page| &page.child() == widget)
         }) else {
             return;
         };
         let id = group.id;
         // Unparent first, so the compositor is torn down outside the layout.
-        group.panes.remove(PaneKind::Browser);
+        group.panes.remove(PaneSlot::Browser);
         if !keep_area {
             let other_open = group.has_panes();
             group.front_pane =
-                state::front_after_close(group.front_pane, PaneKind::Browser, other_open);
+                state::front_after_close(group.front_pane, PaneSlot::Browser, other_open);
             if !other_open {
                 group.panes_visible = false;
             }
@@ -4457,7 +4460,7 @@ impl App {
                 if let Some(group) =
                     group_id.and_then(|id| self.groups.iter_mut().find(|g| g.id == id))
                 {
-                    group.add_pane(PaneKind::Browser, browser.widget().upcast_ref(), true);
+                    group.add_pane(PaneSlot::Browser, browser.widget().upcast_ref(), true);
                 }
                 self.browser_handles.insert(token, browser);
                 self.start_browser_poll();
@@ -5367,7 +5370,7 @@ impl App {
         })
         .map_err(|err| err.to_string())?;
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            group.add_pane(PaneKind::Android, android.widget().upcast_ref(), true);
+            group.add_pane(PaneSlot::Android, android.widget().upcast_ref(), true);
             group.android = Some(android);
         }
         // The exit poll reaps Android's session too.
@@ -5387,7 +5390,7 @@ impl App {
         }
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
             // Open now, freshly or already: the key brings it to the front.
-            group.front_pane = PaneKind::Android;
+            group.front_pane = PaneSlot::Android;
             group.panes_visible = true;
         }
         self.sync_pane_host();
@@ -5456,10 +5459,10 @@ impl App {
             return;
         };
         let had_focus = pane_has_focus(android.widget().upcast_ref());
-        group.panes.remove(PaneKind::Android);
+        group.panes.remove(PaneSlot::Android);
         let other_open = group.has_panes();
         group.front_pane =
-            state::front_after_close(group.front_pane, PaneKind::Android, other_open);
+            state::front_after_close(group.front_pane, PaneSlot::Android, other_open);
         if !other_open {
             group.panes_visible = false;
         }

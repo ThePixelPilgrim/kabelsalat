@@ -272,6 +272,18 @@ pub struct SavedState {
     /// `serde(default)` so older state files load with none.
     #[serde(default)]
     pub android_owner: Option<String>,
+    /// Divider position of the terminal/pane split, in pixels, one for the
+    /// whole app. `None` = a file written before the split was global: the
+    /// saved active group's `SavedGroup::browser_split` stands in.
+    /// `serde(default)` so older state files load with `None`.
+    #[serde(default)]
+    pub browser_split: Option<f64>,
+    /// The uuids of the browsers that wanted to run at the save, in tab-strip
+    /// order (see [`restore_starts`]). `None` = a file written before
+    /// browsers were shared: only the groups' homes are restored.
+    /// `serde(default)` so older state files load with `None`.
+    #[serde(default)]
+    pub open_browsers: Option<Vec<String>>,
 }
 
 /// Sidebar ordering of a group's tabs.
@@ -298,6 +310,8 @@ impl Default for SavedState {
             sidebar_order: SidebarOrder::default(),
             pending_kills: Vec::new(),
             android_owner: None,
+            browser_split: None,
+            open_browsers: None,
         }
     }
 }
@@ -700,14 +714,46 @@ pub fn android_owner_desired(live: Option<&str>, pending: Option<&str>) -> Optio
 
 // ---- pane area ----------------------------------------------------------
 
-/// One kind of pane a group's pane area can hold; at most one of each.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A page of the global pane host: a running browser, by its uuid (a
+/// directory under `browser-profiles/`), or the Android pane.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum PaneKind {
-    Browser,
+    Browser(String),
     Android,
 }
 
 impl PaneKind {
+    /// The GTK widget name a pane carries, so a tab-view page can be mapped
+    /// back to its kind from its child widget: `pane-browser:<uuid>` or
+    /// `pane-android`.
+    pub fn widget_name(&self) -> String {
+        match self {
+            Self::Browser(uuid) => format!("pane-browser:{uuid}"),
+            Self::Android => "pane-android".to_string(),
+        }
+    }
+
+    /// Inverse of [`PaneKind::widget_name`]; `None` for any other name,
+    /// `pane-browser:` without a uuid included. Pure.
+    pub fn from_widget_name(name: &str) -> Option<Self> {
+        match name.strip_prefix("pane-browser:") {
+            Some("") => None,
+            Some(uuid) => Some(Self::Browser(uuid.to_string())),
+            None => (name == "pane-android").then_some(Self::Android),
+        }
+    }
+}
+
+/// Transitional: the per-group pane slots `src/app.rs` still keys its
+/// per-group hosts by, one page of each at most. Goes with those hosts when
+/// the app moves to one global host keyed by [`PaneKind`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaneSlot {
+    Browser,
+    Android,
+}
+
+impl PaneSlot {
     /// The tab title in the pane area.
     pub fn title(self) -> &'static str {
         match self {
@@ -717,7 +763,7 @@ impl PaneKind {
     }
 
     /// The GTK widget name a pane carries, so a tab-view page can be mapped
-    /// back to its kind from its child widget.
+    /// back to its slot from its child widget.
     pub fn widget_name(self) -> &'static str {
         match self {
             Self::Browser => "pane-browser",
@@ -725,14 +771,14 @@ impl PaneKind {
         }
     }
 
-    /// Inverse of [`PaneKind::widget_name`]. Pure.
+    /// Inverse of [`PaneSlot::widget_name`]. Pure.
     pub fn from_widget_name(name: &str) -> Option<Self> {
         [Self::Browser, Self::Android]
             .into_iter()
-            .find(|kind| kind.widget_name() == name)
+            .find(|slot| slot.widget_name() == name)
     }
 
-    /// The other kind.
+    /// The other slot.
     pub fn other(self) -> Self {
         match self {
             Self::Browser => Self::Android,
@@ -741,19 +787,58 @@ impl PaneKind {
     }
 }
 
-/// What Alt+2 does to the active group's pane area.
+/// The page a group shows: its selection if open, else its home if open,
+/// else the first page; `None` for an empty host. Pure.
+pub fn resolve_selection(
+    selected: Option<&PaneKind>,
+    home: Option<&str>,
+    pages: &[PaneKind],
+) -> Option<PaneKind> {
+    let home = home.map(|uuid| PaneKind::Browser(uuid.to_string()));
+    selected
+        .filter(|kind| pages.contains(kind))
+        .cloned()
+        .or(home.filter(|kind| pages.contains(kind)))
+        .or_else(|| pages.first().cloned())
+}
+
+/// A group's selection after `opened` joined the host. The acting group of
+/// an interactive open (`+`, Alt-2, Alt-3, a tab click) selects it. Every
+/// other group, and any quiet open (CLI, restore, a restart after save or
+/// reset), keeps its selection, or takes `opened` when it had none. Pure.
+pub fn selection_after_open(
+    selected: Option<PaneKind>,
+    opened: &PaneKind,
+    interactive: bool,
+) -> Option<PaneKind> {
+    match (interactive, selected) {
+        (false, Some(kept)) => Some(kept),
+        _ => Some(opened.clone()),
+    }
+}
+
+/// A group's selection after `closed` left the host. A selection of
+/// `closed` is dropped, unless the page comes back (its model still wants
+/// to run: a save or reset restart). Pure.
+pub fn selection_after_close(
+    selected: Option<PaneKind>,
+    closed: &PaneKind,
+    coming_back: bool,
+) -> Option<PaneKind> {
+    selected.filter(|kind| coming_back || kind != closed)
+}
+
+/// What the active group's home browser is, for Alt-2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BrowserKeyStep {
-    /// No browser coming: start one (the linked browser's `Event::Start`,
-    /// or a new one), in front, area visible.
-    Spawn,
-    /// Browser to the front, area visible.
-    Front,
-    /// The browser restarts by itself (a save or reset): mark the area
-    /// visible with the browser in front, so its page comes back shown.
-    Show,
-    /// Hide the area; every pane keeps running.
-    Hide,
+pub enum HomeFact {
+    /// It has a handle, so a page.
+    Page,
+    /// It wants to run and has no handle: a save's or reset's restart.
+    Restarting,
+    /// Linked, with a model that does not want to run and is not doomed.
+    Stopped,
+    /// No home.
+    None,
 }
 
 /// Whether a group's browser page is there or on its way.
@@ -774,28 +859,36 @@ impl PageFacts {
     pub fn coming(self) -> bool {
         self.has_page || self.linked_wants_running == Some(true) || self.queued
     }
+
+    /// The home browser as Alt-2 sees it: a page, else a restart (wants to
+    /// run), else stopped (linked), else none. Pure.
+    pub fn home(self) -> HomeFact {
+        match (self.has_page, self.linked_wants_running) {
+            (true, _) => HomeFact::Page,
+            (false, Some(true)) => HomeFact::Restarting,
+            (false, Some(false)) => HomeFact::Stopped,
+            (false, None) => HomeFact::None,
+        }
+    }
 }
 
 /// What Alt+2 looks at in the active group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowserKeyFacts {
-    /// The group's browser has a running Chromium, so a page.
-    pub has_page: bool,
-    /// Whether the linked browser wants to run; `None` without a link.
-    pub linked_wants_running: Option<bool>,
-    /// A spawn for the group waits for start-up maintenance.
+    /// The active group's home browser.
+    pub home: HomeFact,
+    /// A home start for the group waits for start-up maintenance.
     pub queued: bool,
     pub panes_visible: bool,
-    /// Any pane is open in the area.
+    /// The global host has a page.
     pub has_panes: bool,
 }
 
 impl BrowserKeyFacts {
-    /// The facts of a group whose page is as `page` says.
+    /// The facts of a group whose home page is as `page` says.
     pub fn new(page: PageFacts, panes_visible: bool, has_panes: bool) -> Self {
         BrowserKeyFacts {
-            has_page: page.has_page,
-            linked_wants_running: page.linked_wants_running,
+            home: page.home(),
             queued: page.queued,
             panes_visible,
             has_panes,
@@ -803,43 +896,61 @@ impl BrowserKeyFacts {
     }
 }
 
+/// What Alt+2 does to the active group's pane area.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserKeyStep {
+    /// Hide the area (cancelling a queued start); every page keeps running.
+    Hide,
+    /// The home has a page: select it, area visible.
+    Select,
+    /// The home restarts by itself (a save or reset): select it and mark the
+    /// area visible, so its page comes back shown. No start.
+    Show,
+    /// The home is stopped: select it, area visible, `Event::Start`.
+    Start,
+    /// No home: choose one (`home_choice`, adopt or create), select it,
+    /// area visible.
+    Create,
+}
+
 /// Alt+2 toggles the pane area as a whole: a visible area that shows
-/// something (a pane, or a spawn queued behind start-up maintenance, which
-/// hiding cancels) hides, whichever pane is in front and whether or not a
-/// browser exists. Otherwise the area shows with the browser in front: its
-/// page if it has one; the page the restart of a save or reset brings
-/// (`Show`, no start); or a start (`Spawn`) when nothing is coming — also
-/// on an area marked visible with nothing in it, which the user cannot see
-/// to hide. Pure.
+/// something (a page, or a start queued behind start-up maintenance, which
+/// hiding cancels) hides, whichever page is selected. Otherwise the area
+/// shows with the home browser selected, whatever was selected before, and
+/// the step says what the home needs: nothing (`Select`), its restart
+/// (`Show`), a start (`Start`) or to be chosen (`Create`) — also on an area
+/// marked visible with nothing in it, which the user cannot see to hide.
+/// Pure.
 pub fn browser_key_step(facts: BrowserKeyFacts) -> BrowserKeyStep {
-    if facts.panes_visible && (facts.has_panes || facts.queued) {
-        BrowserKeyStep::Hide
-    } else if facts.has_page {
-        BrowserKeyStep::Front
-    } else if facts.linked_wants_running == Some(true) {
-        BrowserKeyStep::Show
-    } else {
-        BrowserKeyStep::Spawn
+    match (
+        facts.panes_visible && (facts.has_panes || facts.queued),
+        facts.home,
+    ) {
+        (true, _) => BrowserKeyStep::Hide,
+        (false, HomeFact::Page) => BrowserKeyStep::Select,
+        (false, HomeFact::Restarting) => BrowserKeyStep::Show,
+        (false, HomeFact::Stopped) => BrowserKeyStep::Start,
+        (false, HomeFact::None) => BrowserKeyStep::Create,
     }
 }
 
-/// The front pane after `opened` joined the area. An interactive open puts it
-/// in front; a quiet one (CLI, restore) leaves the front alone unless there
-/// is no other pane to be in front. The caller guarantees `opened` was not
-/// already open. Pure.
+/// Transitional, with [`PaneSlot`]: the front slot after `opened` joined a
+/// per-group area. An interactive open puts it in front; a quiet one (CLI,
+/// restore) leaves the front alone unless there is no other pane to be in
+/// front. The caller guarantees `opened` was not already open. Pure.
 pub fn front_after_open(
-    front: PaneKind,
-    opened: PaneKind,
+    front: PaneSlot,
+    opened: PaneSlot,
     other_open: bool,
     quiet: bool,
-) -> PaneKind {
+) -> PaneSlot {
     if quiet && other_open { front } else { opened }
 }
 
-/// The front pane after `closed` left the area: the remaining pane when the
-/// closed one was in front, otherwise unchanged. The caller guarantees
-/// `closed` was open. Pure.
-pub fn front_after_close(front: PaneKind, closed: PaneKind, other_open: bool) -> PaneKind {
+/// Transitional, with [`PaneSlot`]: the front slot after `closed` left the
+/// area: the remaining pane when the closed one was in front, otherwise
+/// unchanged. The caller guarantees `closed` was open. Pure.
+pub fn front_after_close(front: PaneSlot, closed: PaneSlot, other_open: bool) -> PaneSlot {
     if front == closed && other_open {
         closed.other()
     } else {
@@ -847,12 +958,105 @@ pub fn front_after_close(front: PaneKind, closed: PaneKind, other_open: bool) ->
     }
 }
 
-/// Whether the area is visible after a quiet open: an existing area keeps its
-/// state; a first pane shows only in the active group, as a CLI-opened
-/// browser always has. Invariant: a quiet open never hides the area, so
-/// `panes_visible` true always yields true. Pure.
+/// Whether the acting group's area is visible after a quiet open (`kabelsalat
+/// browser [-g G]`): an existing area keeps its state; a first page shows
+/// only in the active group, as a CLI-opened browser always has.
+/// `other_open` is "the host already has a page". Invariant: a quiet open
+/// never hides the area, so `panes_visible` true always yields true. Pure.
 pub fn quiet_open_visible(panes_visible: bool, group_active: bool, other_open: bool) -> bool {
     panes_visible || (group_active && !other_open)
+}
+
+// ---- shared browsers ----------------------------------------------------
+
+/// The groups, by id, whose home is browser `uuid`: the ones whose
+/// terminals get its CDP endpoint. `homes` pairs each group id with its
+/// home. Pure.
+pub fn home_groups(homes: &[(usize, Option<&str>)], uuid: &str) -> Vec<usize> {
+    homes
+        .iter()
+        .filter(|(_, home)| *home == Some(uuid))
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Whether a remaining group uses browser `uuid`: as its home or as its
+/// selection. `groups` pairs each remaining group's home with its
+/// selection. Pure.
+pub fn in_use_elsewhere(uuid: &str, groups: &[(Option<&str>, Option<&PaneKind>)]) -> bool {
+    groups.iter().any(|(home, selected)| {
+        *home == Some(uuid)
+            || selected.is_some_and(|kind| *kind == PaneKind::Browser(uuid.to_string()))
+    })
+}
+
+/// One browser start of the start-up restore.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreStart {
+    /// Start this browser (by uuid); it has a model.
+    Browser(String),
+    /// Start this group's (by group uuid) home, choosing one if it has
+    /// none or its home is gone.
+    Home(String),
+}
+
+/// The browsers the start-up restore brings back, in order:
+/// 1. each browser of `open_browsers` that has a model, in that order;
+/// 2. then the home of each group with `browser_open` whose home is neither
+///    listed in step 1 nor has a model — an ephemeral home, gone after the
+///    exit, gets a new one through `home_choice`.
+///
+/// A file without `open_browsers` (written before browsers were shared)
+/// restores the home of every group with `browser_open`, as before.
+/// Duplicates are dropped. Ephemeral browsers other than homes are not
+/// recreated: their identity ended with them. Pure.
+pub fn restore_starts(saved: &SavedState, has_model: impl Fn(&str) -> bool) -> Vec<RestoreStart> {
+    let mut starts: Vec<RestoreStart> = Vec::new();
+    let mut push = |start: RestoreStart| {
+        if !starts.contains(&start) {
+            starts.push(start);
+        }
+    };
+    let listed: Vec<&str> = saved
+        .open_browsers
+        .iter()
+        .flatten()
+        .map(String::as_str)
+        .filter(|uuid| has_model(uuid))
+        .collect();
+    for uuid in &listed {
+        push(RestoreStart::Browser(uuid.to_string()));
+    }
+    for group in saved.groups.iter().filter(|group| group.browser_open) {
+        let covered = match (&saved.open_browsers, group.browser.as_deref()) {
+            (None, _) | (Some(_), None) => false,
+            (Some(_), Some(home)) => listed.contains(&home) || has_model(home),
+        };
+        if !covered {
+            push(RestoreStart::Home(group.uuid.clone()));
+        }
+    }
+    starts
+}
+
+/// The pixels of a group's origin dot: a `size`×`size` filled circle in
+/// `rgb`, straight (not premultiplied) RGBA, rows top to bottom, its edge
+/// anti-aliased and everything outside transparent. Pure.
+pub fn dot_rgba(rgb: [u8; 3], size: u32) -> Vec<u8> {
+    let radius = f64::from(size) / 2.0;
+    let mut pixels = Vec::with_capacity((size as usize).pow(2) * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let dx = f64::from(x) + 0.5 - radius;
+            let dy = f64::from(y) + 0.5 - radius;
+            // The share of the pixel inside the circle, by its distance to
+            // the edge.
+            let coverage = (radius - dx.hypot(dy) + 0.5).clamp(0.0, 1.0);
+            pixels.extend_from_slice(&rgb);
+            pixels.push((coverage * 255.0).round() as u8);
+        }
+    }
+    pixels
 }
 
 /// A successful `list-sessions` from a remote host, as plain data.
@@ -992,6 +1196,8 @@ mod tests {
             sidebar_order: SidebarOrder::default(),
             pending_kills: Vec::new(),
             android_owner: Some("g-bbb".into()),
+            browser_split: None,
+            open_browsers: None,
         }
     }
 
@@ -1995,17 +2201,116 @@ mod tests {
 
     // --- pane area ---
 
+    fn browser(uuid: &str) -> PaneKind {
+        PaneKind::Browser(uuid.to_string())
+    }
+
     #[test]
     fn pane_kinds_round_trip_through_their_widget_names() {
-        for kind in [PaneKind::Browser, PaneKind::Android] {
-            assert_eq!(PaneKind::from_widget_name(kind.widget_name()), Some(kind));
+        assert_eq!(browser("b-1").widget_name(), "pane-browser:b-1");
+        assert_eq!(PaneKind::Android.widget_name(), "pane-android");
+        for kind in [browser("b-1"), browser("0f3e-42"), PaneKind::Android] {
+            assert_eq!(PaneKind::from_widget_name(&kind.widget_name()), Some(kind));
         }
         assert_eq!(PaneKind::from_widget_name(""), None);
         assert_eq!(PaneKind::from_widget_name("KstWaylandPane"), None);
-        assert_eq!(PaneKind::Browser.title(), "Browser");
-        assert_eq!(PaneKind::Android.title(), "Android");
-        assert_eq!(PaneKind::Browser.other(), PaneKind::Android);
-        assert_eq!(PaneKind::Android.other(), PaneKind::Browser);
+        assert_eq!(PaneKind::from_widget_name("pane-browser:"), None);
+        assert_eq!(PaneKind::from_widget_name("pane-browser"), None);
+        assert_eq!(PaneKind::from_widget_name("pane-android:x"), None);
+    }
+
+    #[test]
+    fn a_pane_slot_round_trips_through_its_widget_name() {
+        for slot in [PaneSlot::Browser, PaneSlot::Android] {
+            assert_eq!(PaneSlot::from_widget_name(slot.widget_name()), Some(slot));
+        }
+        assert_eq!(PaneSlot::from_widget_name(""), None);
+        assert_eq!(PaneSlot::from_widget_name("KstWaylandPane"), None);
+        assert_eq!(PaneSlot::Browser.title(), "Browser");
+        assert_eq!(PaneSlot::Android.title(), "Android");
+        assert_eq!(PaneSlot::Browser.other(), PaneSlot::Android);
+        assert_eq!(PaneSlot::Android.other(), PaneSlot::Browser);
+    }
+
+    #[test]
+    fn a_group_shows_its_open_selection_else_its_open_home_else_the_first_page() {
+        let pages = [PaneKind::Android, browser("a"), browser("h")];
+        // Selected and open.
+        assert_eq!(
+            resolve_selection(Some(&browser("a")), Some("h"), &pages),
+            Some(browser("a"))
+        );
+        // Selection of Android.
+        assert_eq!(
+            resolve_selection(Some(&PaneKind::Android), Some("h"), &pages),
+            Some(PaneKind::Android)
+        );
+        // Selected but closed: the home.
+        assert_eq!(
+            resolve_selection(Some(&browser("gone")), Some("h"), &pages),
+            Some(browser("h"))
+        );
+        assert_eq!(
+            resolve_selection(None, Some("h"), &pages),
+            Some(browser("h"))
+        );
+        // No home, or a home without a page: the first page.
+        assert_eq!(
+            resolve_selection(Some(&browser("gone")), None, &pages),
+            Some(PaneKind::Android)
+        );
+        assert_eq!(
+            resolve_selection(None, Some("stopped"), &pages),
+            Some(PaneKind::Android)
+        );
+        // Empty host.
+        assert_eq!(resolve_selection(Some(&browser("a")), Some("h"), &[]), None);
+        assert_eq!(resolve_selection(None, None, &[]), None);
+    }
+
+    #[test]
+    fn an_interactive_open_selects_the_page_and_a_quiet_one_keeps_the_selection() {
+        let opened = browser("new");
+        // Interactive (the acting group): takes the page.
+        assert_eq!(
+            selection_after_open(Some(browser("a")), &opened, true),
+            Some(opened.clone())
+        );
+        assert_eq!(
+            selection_after_open(None, &opened, true),
+            Some(opened.clone())
+        );
+        // Quiet, or another group: keeps its selection.
+        assert_eq!(
+            selection_after_open(Some(PaneKind::Android), &opened, false),
+            Some(PaneKind::Android)
+        );
+        // Quiet with no selection: takes the page.
+        assert_eq!(selection_after_open(None, &opened, false), Some(opened));
+    }
+
+    #[test]
+    fn a_closed_page_drops_its_selection_unless_it_comes_back() {
+        // The selected page closed: dropped.
+        assert_eq!(
+            selection_after_close(Some(browser("a")), &browser("a"), false),
+            None
+        );
+        // Another page closed: kept.
+        assert_eq!(
+            selection_after_close(Some(browser("a")), &browser("b"), false),
+            Some(browser("a"))
+        );
+        assert_eq!(
+            selection_after_close(Some(browser("a")), &PaneKind::Android, false),
+            Some(browser("a"))
+        );
+        assert_eq!(selection_after_close(None, &browser("a"), false), None);
+        // A save or reset restart brings it back: kept.
+        assert_eq!(
+            selection_after_close(Some(browser("a")), &browser("a"), true),
+            Some(browser("a"))
+        );
     }
 
     #[test]
@@ -2021,21 +2326,34 @@ mod tests {
                     let want = has_page || linked_wants_running == Some(true) || queued;
                     assert_eq!(page.coming(), want, "{page:?}");
                     let key = BrowserKeyFacts::new(page, true, false);
-                    assert_eq!(
-                        (key.has_page, key.linked_wants_running, key.queued),
-                        (has_page, linked_wants_running, queued)
-                    );
+                    assert_eq!((key.home, key.queued), (page.home(), queued));
                     assert!(key.panes_visible && !key.has_panes);
                 }
             }
         }
     }
 
-    /// A group with no pane, no browser and a hidden area.
+    #[test]
+    fn the_home_fact_follows_the_page_then_the_wish_to_run_then_the_link() {
+        let page = |has_page, linked_wants_running| {
+            PageFacts {
+                has_page,
+                linked_wants_running,
+                queued: false,
+            }
+            .home()
+        };
+        assert_eq!(page(true, Some(true)), HomeFact::Page);
+        assert_eq!(page(true, Some(false)), HomeFact::Page);
+        assert_eq!(page(false, Some(true)), HomeFact::Restarting);
+        assert_eq!(page(false, Some(false)), HomeFact::Stopped);
+        assert_eq!(page(false, None), HomeFact::None);
+    }
+
+    /// A group with no home, no page in the host and a hidden area.
     fn key_facts() -> BrowserKeyFacts {
         BrowserKeyFacts {
-            has_page: false,
-            linked_wants_running: None,
+            home: HomeFact::None,
             queued: false,
             panes_visible: false,
             has_panes: false,
@@ -2043,123 +2361,79 @@ mod tests {
     }
 
     #[test]
-    fn alt_2_toggles_the_pane_area_as_a_whole() {
-        use BrowserKeyStep::*;
-        let page = BrowserKeyFacts {
-            has_page: true,
-            linked_wants_running: Some(true),
-            has_panes: true,
-            ..key_facts()
-        };
-        // Area visible: hide it, whichever pane is in front, browser or not.
-        let visible = |facts: BrowserKeyFacts| BrowserKeyFacts {
-            panes_visible: true,
-            ..facts
-        };
-        assert_eq!(browser_key_step(visible(page)), Hide);
-        let android_only = BrowserKeyFacts {
-            has_panes: true,
-            ..key_facts()
-        };
-        assert_eq!(browser_key_step(visible(android_only)), Hide);
-        // Area hidden with a browser page: show it with the browser in front.
-        assert_eq!(browser_key_step(page), Front);
-        // Area hidden, no browser: spawn one (Android-only or empty group).
-        assert_eq!(browser_key_step(android_only), Spawn);
-        assert_eq!(browser_key_step(key_facts()), Spawn);
+    fn alt_2_hides_a_visible_area_that_shows_a_page_or_a_queued_start() {
+        for home in [
+            HomeFact::Page,
+            HomeFact::Restarting,
+            HomeFact::Stopped,
+            HomeFact::None,
+        ] {
+            for (has_panes, queued) in [(true, false), (false, true), (true, true)] {
+                let facts = BrowserKeyFacts {
+                    home,
+                    queued,
+                    panes_visible: true,
+                    has_panes,
+                };
+                assert_eq!(browser_key_step(facts), BrowserKeyStep::Hide, "{facts:?}");
+            }
+        }
     }
 
     #[test]
-    fn alt_2_during_a_save_or_reset_shows_the_area_for_the_restart() {
-        use BrowserKeyStep::*;
-        // No page yet, the linked browser wants to run: its page comes with
-        // the restart. Nothing visible to hide, so the area is shown.
-        let restarting = BrowserKeyFacts {
-            linked_wants_running: Some(true),
-            ..key_facts()
-        };
-        assert_eq!(browser_key_step(restarting), Show);
-        let marked = BrowserKeyFacts {
-            panes_visible: true,
-            ..restarting
-        };
-        assert_eq!(browser_key_step(marked), Show);
-        // Another pane is showing: the area hides as always.
-        let with_android = BrowserKeyFacts {
-            has_panes: true,
-            ..marked
-        };
-        assert_eq!(browser_key_step(with_android), Hide);
-    }
-
-    #[test]
-    fn alt_2_starts_a_browser_that_does_not_want_to_run() {
-        use BrowserKeyStep::*;
-        // Linked but stopped (closed, or a save that ended with `Stay`): the
-        // start turns into `Event::Start`, even on an area left marked
-        // visible with nothing in it.
-        let stopped = BrowserKeyFacts {
-            linked_wants_running: Some(false),
-            ..key_facts()
-        };
-        assert_eq!(browser_key_step(stopped), Spawn);
-        let marked = BrowserKeyFacts {
-            panes_visible: true,
-            ..stopped
-        };
-        assert_eq!(browser_key_step(marked), Spawn);
-        // Not linked: a new browser, likewise.
-        let unlinked = BrowserKeyFacts {
-            panes_visible: true,
-            ..key_facts()
-        };
-        assert_eq!(browser_key_step(unlinked), Spawn);
-    }
-
-    #[test]
-    fn alt_2_on_a_spawn_queued_before_maintenance_hides_and_cancels_it() {
-        use BrowserKeyStep::*;
+    fn alt_2_otherwise_shows_the_home_by_what_the_home_is() {
+        // Hidden area, and a visible but empty one with nothing queued: never
+        // `Hide`, there is nothing to see.
+        for (panes_visible, has_panes) in [(false, false), (false, true), (true, false)] {
+            let step = |home| {
+                browser_key_step(BrowserKeyFacts {
+                    home,
+                    panes_visible,
+                    has_panes,
+                    ..key_facts()
+                })
+            };
+            assert_eq!(step(HomeFact::Page), BrowserKeyStep::Select);
+            assert_eq!(step(HomeFact::Restarting), BrowserKeyStep::Show);
+            assert_eq!(step(HomeFact::Stopped), BrowserKeyStep::Start);
+            assert_eq!(step(HomeFact::None), BrowserKeyStep::Create);
+        }
+        // A start queued with the area hidden: the key shows the home.
         let queued = BrowserKeyFacts {
+            home: HomeFact::Stopped,
             queued: true,
-            panes_visible: true,
             ..key_facts()
         };
-        assert_eq!(browser_key_step(queued), Hide);
-        // Queued by a restore with the area hidden: the key shows it.
-        let hidden = BrowserKeyFacts {
-            panes_visible: false,
-            ..queued
-        };
-        assert_eq!(browser_key_step(hidden), Spawn);
+        assert_eq!(browser_key_step(queued), BrowserKeyStep::Start);
     }
 
     #[test]
     fn an_opened_pane_goes_in_front_unless_it_opened_quietly_next_to_another() {
         // Interactive open: always in front.
         assert_eq!(
-            front_after_open(PaneKind::Browser, PaneKind::Android, true, false),
-            PaneKind::Android
+            front_after_open(PaneSlot::Browser, PaneSlot::Android, true, false),
+            PaneSlot::Android
         );
         // Quiet (CLI, restore) next to another pane: front untouched.
         assert_eq!(
-            front_after_open(PaneKind::Browser, PaneKind::Android, true, true),
-            PaneKind::Browser
+            front_after_open(PaneSlot::Browser, PaneSlot::Android, true, true),
+            PaneSlot::Browser
         );
         // Quiet but alone: nothing else can be in front.
         assert_eq!(
-            front_after_open(PaneKind::Browser, PaneKind::Android, false, true),
-            PaneKind::Android
+            front_after_open(PaneSlot::Browser, PaneSlot::Android, false, true),
+            PaneSlot::Android
         );
     }
 
     #[test]
     fn a_pane_opened_after_the_last_one_closed_replaces_the_stale_front() {
         // The Android pane closed last, leaving `front` stale at Android.
-        let front = front_after_close(PaneKind::Android, PaneKind::Android, false);
+        let front = front_after_close(PaneSlot::Android, PaneSlot::Android, false);
         for quiet in [false, true] {
             assert_eq!(
-                front_after_open(front, PaneKind::Browser, false, quiet),
-                PaneKind::Browser
+                front_after_open(front, PaneSlot::Browser, false, quiet),
+                PaneSlot::Browser
             );
         }
     }
@@ -2167,18 +2441,18 @@ mod tests {
     #[test]
     fn closing_the_front_pane_fronts_the_other_one() {
         assert_eq!(
-            front_after_close(PaneKind::Android, PaneKind::Android, true),
-            PaneKind::Browser
+            front_after_close(PaneSlot::Android, PaneSlot::Android, true),
+            PaneSlot::Browser
         );
         // Closing the pane behind changes nothing.
         assert_eq!(
-            front_after_close(PaneKind::Android, PaneKind::Browser, true),
-            PaneKind::Android
+            front_after_close(PaneSlot::Android, PaneSlot::Browser, true),
+            PaneSlot::Android
         );
         // Nothing left: the value no longer matters, and is left alone.
         assert_eq!(
-            front_after_close(PaneKind::Android, PaneKind::Android, false),
-            PaneKind::Android
+            front_after_close(PaneSlot::Android, PaneSlot::Android, false),
+            PaneSlot::Android
         );
     }
 
@@ -2193,6 +2467,174 @@ mod tests {
         // A visible area is visible whatever else is true (first pane, any group).
         assert!(quiet_open_visible(true, false, false));
         assert!(quiet_open_visible(true, true, false));
+    }
+
+    // --- shared browsers ---
+
+    #[test]
+    fn home_groups_are_the_groups_whose_home_is_the_browser() {
+        assert_eq!(home_groups(&[], "b"), Vec::<usize>::new());
+        assert_eq!(
+            home_groups(&[(1, None), (2, Some("x"))], "b"),
+            Vec::<usize>::new()
+        );
+        assert_eq!(home_groups(&[(1, None), (4, Some("b"))], "b"), vec![4]);
+        assert_eq!(
+            home_groups(&[(3, Some("b")), (1, Some("x")), (7, Some("b"))], "b"),
+            vec![3, 7]
+        );
+    }
+
+    #[test]
+    fn a_browser_is_in_use_elsewhere_as_a_home_or_a_selection() {
+        let b = browser("b");
+        let x = browser("x");
+        // As a home.
+        assert!(in_use_elsewhere("b", &[(None, None), (Some("b"), None)]));
+        // As a selection.
+        assert!(in_use_elsewhere("b", &[(Some("x"), Some(&b))]));
+        // Neither.
+        assert!(!in_use_elsewhere("b", &[]));
+        assert!(!in_use_elsewhere(
+            "b",
+            &[(Some("x"), Some(&x)), (None, None)]
+        ));
+        // An Android selection is not a browser.
+        assert!(!in_use_elsewhere("b", &[(None, Some(&PaneKind::Android))]));
+    }
+
+    fn restore_state(open_browsers: Option<&[&str]>) -> SavedState {
+        let group = |id: usize, uuid: &str, open: bool, home: Option<&str>| SavedGroup {
+            uuid: uuid.into(),
+            browser_open: open,
+            browser: home.map(String::from),
+            ..SavedGroup::new(id, String::new(), 0)
+        };
+        SavedState {
+            groups: vec![
+                // A persistent home that was open.
+                group(0, "g-p", true, Some("p")),
+                // An ephemeral home that was open: gone after the exit.
+                group(1, "g-e", true, Some("e")),
+                // Open without a home yet.
+                group(2, "g-n", true, None),
+                // A home that was not open.
+                group(3, "g-s", false, Some("s")),
+            ],
+            open_browsers: open_browsers
+                .map(|uuids| uuids.iter().map(|uuid| uuid.to_string()).collect()),
+            ..SavedState::default()
+        }
+    }
+
+    fn has_model(uuid: &str) -> bool {
+        ["p", "s", "q", "r"].contains(&uuid)
+    }
+
+    #[test]
+    fn an_old_state_file_restores_the_open_homes_only() {
+        use RestoreStart::*;
+        assert_eq!(
+            restore_starts(&restore_state(None), has_model),
+            vec![Home("g-p".into()), Home("g-e".into()), Home("g-n".into())]
+        );
+    }
+
+    #[test]
+    fn the_open_browsers_restore_in_order_then_the_homes_they_do_not_cover() {
+        use RestoreStart::*;
+        // Listed persistent browsers in order; a listed uuid without a model
+        // (an ephemeral one, or a deleted profile) is dropped; the ephemeral
+        // home is recreated as `Home`; a home also listed gets no `Home`; a
+        // duplicate is dropped.
+        let saved = restore_state(Some(&["r", "e", "p", "gone", "q", "r"]));
+        assert_eq!(
+            restore_starts(&saved, has_model),
+            vec![
+                Browser("r".into()),
+                Browser("p".into()),
+                Browser("q".into()),
+                Home("g-e".into()),
+                Home("g-n".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn two_groups_with_one_open_home_start_it_once() {
+        use RestoreStart::*;
+        let mut saved = restore_state(Some(&["p"]));
+        saved.groups[3].browser = Some("p".into());
+        saved.groups[3].browser_open = true;
+        assert_eq!(
+            restore_starts(&saved, has_model),
+            vec![Browser("p".into()), Home("g-e".into()), Home("g-n".into())]
+        );
+    }
+
+    #[test]
+    fn a_listed_file_leaves_an_unlisted_home_with_a_model_stopped() {
+        use RestoreStart::*;
+        // `open_browsers` names every browser that wanted to run, so a home
+        // with a model that is not listed was not running, whatever
+        // `browser_open` says.
+        let mut saved = restore_state(Some(&[]));
+        saved.groups[3].browser_open = true;
+        assert_eq!(
+            restore_starts(&saved, has_model),
+            vec![Home("g-e".into()), Home("g-n".into())]
+        );
+    }
+
+    #[test]
+    fn the_global_split_and_the_open_browsers_survive_save_and_load() {
+        let dir = tmp_dir("global-split");
+        let path = dir.join("state.json");
+        let mut state = sample_state();
+        state.browser_split = Some(512.0);
+        state.open_browsers = Some(vec!["b2".into(), "b1".into()]);
+        save(&state, &path).unwrap();
+        let back = load(&path);
+        assert_eq!(back.browser_split, Some(512.0));
+        assert_eq!(
+            back.open_browsers,
+            Some(vec!["b2".to_string(), "b1".to_string()])
+        );
+        assert_eq!(back, state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_old_state_file_loads_without_a_global_split_or_open_browsers() {
+        let json = r#"{
+            "groups": [{"id": 1, "name": "w", "palette": 0, "browser_split": 640.0}],
+            "tabs": [], "active": null, "sidebar_visible": true
+        }"#;
+        let state: SavedState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.browser_split, None);
+        assert_eq!(state.open_browsers, None);
+        assert_eq!(state.groups[0].browser_split, 640.0);
+        assert_eq!(SavedState::default().browser_split, None);
+        assert_eq!(SavedState::default().open_browsers, None);
+    }
+
+    #[test]
+    fn an_origin_dot_is_a_filled_circle_in_its_colour() {
+        let rgb = [0x1c, 0x71, 0xd8];
+        for size in [8_u32, 15, 16] {
+            let pixels = dot_rgba(rgb, size);
+            assert_eq!(pixels.len(), (size * size * 4) as usize, "size {size}");
+            let at = |x: u32, y: u32| {
+                let i = ((y * size + x) * 4) as usize;
+                [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
+            };
+            let centre = at(size / 2, size / 2);
+            assert_eq!(centre, [rgb[0], rgb[1], rgb[2], 255], "size {size}");
+            for (x, y) in [(0, 0), (size - 1, 0), (0, size - 1), (size - 1, size - 1)] {
+                assert_eq!(at(x, y)[3], 0, "size {size} corner {x},{y}");
+            }
+        }
+        assert!(dot_rgba(rgb, 0).is_empty());
     }
 
     // --- overview mode ---
