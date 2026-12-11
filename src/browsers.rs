@@ -452,21 +452,24 @@ fn replay_target(scan: &Scan, old: &str) -> Option<String> {
 
 /// The uuids of groups whose `browser` names a browser that yields no model:
 /// its directory is missing, its meta unreadable, or [`BrowserModel::load`]
-/// skips it (`Ephemeral`, `Unknown`). The app clears those links. Nothing is
-/// deleted.
+/// skips it (`Ephemeral`, `Unknown`) — and of groups linking a browser an
+/// earlier group in `groups` already links: a browser belongs to one group,
+/// the first keeps it. The app clears those links. Nothing is deleted.
 pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
     let has_model = |entry: &ScanEntry| match &entry.meta {
         MetaRead::Ok(meta) => matches!(BrowserModel::load(meta.clone()), Load::Model { .. }),
         MetaRead::Missing | MetaRead::Unreadable(_) => false,
     };
+    let mut kept = std::collections::HashSet::new();
     groups
         .iter()
         .filter(|group| {
             group.browser.as_ref().is_some_and(|browser| {
-                !scan
+                let healthy = scan
                     .browsers
                     .iter()
-                    .any(|e| &e.name == browser && has_model(e))
+                    .any(|e| &e.name == browser && has_model(e));
+                !healthy || !kept.insert(browser.as_str())
             })
         })
         .map(|group| group.uuid.clone())
@@ -2790,6 +2793,36 @@ mod tests {
         assert_eq!(
             plan_links(&groups, &scan),
             vec!["g1".to_string(), "g2".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_browser_linked_twice_stays_with_the_first_group() {
+        let groups = [
+            group("g1", "a", Some("b2")),
+            group("g2", "b", Some("b1")),
+            group("g3", "c", Some("b1")),
+            group("g4", "d", Some("b2")),
+            group("g5", "e", Some("b1")),
+        ];
+        let scan = Scan {
+            browsers: vec![
+                entry(
+                    "b1",
+                    MetaRead::Ok(meta("b1", "n", None, None)),
+                    &["meta.json"],
+                ),
+                entry(
+                    "b2",
+                    MetaRead::Ok(meta("b2", "m", None, None)),
+                    &["meta.json"],
+                ),
+            ],
+            old: vec![],
+        };
+        assert_eq!(
+            plan_links(&groups, &scan),
+            vec!["g3".to_string(), "g4".to_string(), "g5".to_string()]
         );
     }
 
