@@ -1,7 +1,12 @@
-//! Pure helpers for the persistent browser profiles: incarnation tokens,
-//! the SingletonLock owner check, the spawn gate, and the disk layout of
-//! `<state_dir>/browser-profiles/` with its start-up plans (sweep, migration,
-//! links). File I/O happens only below a directory the caller passes in.
+//! Pure logic of the persistent browser profiles: incarnation tokens, the
+//! SingletonLock owner check and the spawn gate; the disk layout of
+//! `<state_dir>/browser-profiles/` (`meta.json`, the scan) with its start-up
+//! plans (sweep, migration, links, the models to load) and the start step of
+//! one browser; the `BrowserModel` state machine (`step`, `commit`) with its
+//! menus, confirmations and notices; the profile copy (`copy_profile`,
+//! `swap_copy`); and the `lifecycle_violations` source check. No GTK, no
+//! signals, no threads; file I/O happens only below a directory the caller
+//! passes in.
 #![deny(
     clippy::wildcard_enum_match_arm,
     clippy::match_wildcard_for_single_variants,
@@ -125,7 +130,7 @@ pub fn browser_dir(state_dir: &Path, uuid: &str) -> PathBuf {
     root(state_dir).join(uuid)
 }
 
-pub fn meta_path(dir: &Path) -> PathBuf {
+fn meta_path(dir: &Path) -> PathBuf {
     dir.join(META_FILE)
 }
 
@@ -134,7 +139,10 @@ pub fn profile_path(dir: &Path) -> PathBuf {
     dir.join(PROFILE_DIR)
 }
 
-/// Where [`swap_copy`] and the sweep set a browser directory's profile aside.
+/// `profile.old` in a browser directory: where [`swap_copy`] sets the
+/// profile aside while a reset copies the baseline over it. A start
+/// ([`start_step`]) and the start-up sweep rename it back to `profile/` when
+/// that is missing; otherwise the sweep removes it.
 pub fn profile_old_path(dir: &Path) -> PathBuf {
     dir.join(format!("{PROFILE_DIR}{OLD_SUFFIX}"))
 }
@@ -2008,7 +2016,7 @@ pub fn startup_models(scan: &Scan) -> StartupModels {
 }
 
 /// Regenerable Chromium caches, skipped by [`copy_profile`] at any depth.
-pub const CACHE_DIRS: &[&str] = &[
+const CACHE_DIRS: &[&str] = &[
     "Cache",
     "Code Cache",
     "GPUCache",
@@ -2083,6 +2091,34 @@ fn create_one_private_dir(dir: &Path) -> io::Result<()> {
     builder.create(dir)
 }
 
+/// `sync_all` every file and directory of the tree at `path`, not following
+/// symlinks, so a copy is on disk before the version it replaces goes.
+fn sync_tree(path: &Path) -> io::Result<()> {
+    let kind = fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        for entry in fs::read_dir(path)? {
+            sync_tree(&entry?.path())?;
+        }
+        sync_dir(path)
+    } else if kind.is_file() {
+        fs::File::open(path)?.sync_all()
+    } else {
+        Ok(())
+    }
+}
+
+/// `sync_all` the directory `dir` itself (its entries, as renames left
+/// them); a no-op where directories cannot be opened as files.
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    return fs::File::open(dir)?.sync_all();
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
 /// Why a [`swap_copy`] failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CopyError(pub String);
@@ -2096,8 +2132,9 @@ fn copy_dirs(op: CopyOp) -> (&'static str, &'static str) {
 }
 
 /// Save baseline / reset inside `browser_dir`, with Chromium stopped:
-/// [`copy_profile`] the source to `<target>.tmp`, rename the old target to
-/// `<target>.old`, the `.tmp` to the target, and delete the `.old`.
+/// [`copy_profile`] the source to `<target>.tmp` and sync it to disk, rename
+/// the old target to `<target>.old`, the `.tmp` to the target, sync the
+/// browser directory, and delete the `.old`.
 ///
 /// A `<target>.old` without `<target>` is the previous version a failed
 /// rename could not put back: it is renamed back first (the old version
@@ -2140,6 +2177,7 @@ fn swap_copy_by(
     let mut restore_failed = None;
     let swapped = remove_if_present(&tmp)
         .and_then(|()| copy_profile(&source, &tmp))
+        .and_then(|()| sync_tree(&tmp))
         .and_then(|()| {
             let had_target = present(&target);
             if had_target {
@@ -2156,9 +2194,10 @@ fn swap_copy_by(
         });
     match swapped {
         Ok(had_target) => {
-            if had_target {
-                // The new target is in place; a `.old` left by a failed
-                // delete is removed by the next sweep or the next copy.
+            // The new target is in place (and, once the directory is
+            // synced, on disk); a `.old` left by a failed sync or delete is
+            // removed by the next sweep or the next copy.
+            if had_target && sync_dir(browser_dir).is_ok() {
                 let _ = remove_if_present(&old);
             }
             Ok(())
@@ -2386,17 +2425,48 @@ mod tests {
     }
     use std::path::PathBuf;
 
-    fn temp_dir(name: &str) -> PathBuf {
+    /// A test directory, removed with everything in it when dropped.
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(name: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!(
             "kabelsalat-browsers-test-{name}-{}",
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempDir(dir)
     }
 
-    fn proc_with(name: &str, pid: u32, argv: &[&str]) -> PathBuf {
+    #[test]
+    fn a_test_directory_is_removed_when_its_guard_drops() {
+        let dir = temp_dir("guard");
+        let path = dir.to_path_buf();
+        fs::write(path.join("f"), "x").unwrap();
+        drop(dir);
+        assert!(!path.exists(), "{path:?} left behind");
+    }
+
+    fn proc_with(name: &str, pid: u32, argv: &[&str]) -> TempDir {
         let dir = temp_dir(name);
         add_proc(&dir, pid, argv);
         dir
@@ -2532,7 +2602,8 @@ mod tests {
 
     #[test]
     fn meta_round_trip() {
-        let dir = browser_dir(&temp_dir("meta-round-trip"), "u1");
+        let state = temp_dir("meta-round-trip");
+        let dir = browser_dir(&state, "u1");
         let m = meta("u1", "work", Some("g1"), Some("g1"));
         write_meta(&dir, &m).unwrap();
         assert_eq!(read_meta(&dir), MetaRead::Ok(m));
@@ -2559,7 +2630,8 @@ mod tests {
 
     #[test]
     fn meta_round_trip_of_every_persistence_variant() {
-        let dir = browser_dir(&temp_dir("meta-variants"), "u1");
+        let state = temp_dir("meta-variants");
+        let dir = browser_dir(&state, "u1");
         for persistence in [
             None,
             Some(PersistenceMeta::Ephemeral),
@@ -2672,7 +2744,8 @@ mod tests {
     #[test]
     fn write_meta_creates_dir_0700_and_leaves_no_temp_file() {
         use std::os::unix::fs::PermissionsExt as _;
-        let dir = browser_dir(&temp_dir("meta-0700"), "u1");
+        let state = temp_dir("meta-0700");
+        let dir = browser_dir(&state, "u1");
         write_meta(&dir, &meta("u1", "n", None, None)).unwrap();
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
@@ -5575,6 +5648,18 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn sync_tree_walks_a_copied_tree_without_following_links() {
+        let dir = temp_dir("sync-tree");
+        write_file(&dir.join("t/Default/Cookies"), "c");
+        write_file(&dir.join("t/Local State"), "{}");
+        std::os::unix::fs::symlink("/nonexistent/x", dir.join("t/SingletonCookie")).unwrap();
+        assert!(sync_tree(&dir.join("t")).is_ok());
+        assert!(sync_tree(&dir.join("missing")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn copy_profile_skips_locks_and_caches_keeps_modes_and_never_follows_links() {
         use std::os::unix::fs::{PermissionsExt as _, symlink};
         let dir = temp_dir("copy-profile");
@@ -5651,7 +5736,7 @@ mod tests {
 
     /// A browser directory with `profile/` holding `profile` and, if given,
     /// `baseline/` holding `baseline` (each as a file `f`).
-    fn browser_with(name: &str, profile: &str, baseline: Option<&str>) -> PathBuf {
+    fn browser_with(name: &str, profile: &str, baseline: Option<&str>) -> TempDir {
         let dir = temp_dir(name);
         write_file(&dir.join("profile/f"), profile);
         if let Some(b) = baseline {
