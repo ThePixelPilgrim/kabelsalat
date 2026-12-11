@@ -176,15 +176,19 @@ failure:
         # page is the tab the user is looking at: read, evaluate, screenshot.
 
 A failed `connect_over_cdp` (connection refused) means the browser restarted:
-re-run the fetch and retry. The endpoint is kept across the user's save and
-reset within one session, but it can still change, so on any connection
-error re-resolve it with `kabelsalat browser` before giving up.
+re-run the fetch and retry. The endpoint is kept across every restart of the
+browser within one app session (save, reset, and a persistent browser's
+close and reopen), but it changes after an app restart or a CDP timeout,
+and an ephemeral browser that was closed comes back as a new one with a
+new port, so on any connection error
+re-resolve it with `kabelsalat browser` before giving up.
 
 ### Logins and persistence
 
 The browser is ephemeral unless the user saved a baseline: its profile —
-logins and cookies included — is deleted when the browser is closed, dies or
-the app exits. You cannot save a baseline; only the user can, from the browser
+logins and cookies included — is deleted when the browser is closed, dies,
+publishes no CDP endpoint within about 10 seconds, or its group is removed,
+and when the app exits. You cannot save a baseline; only the user can, from the browser
 menu. When a workflow needs a login to last, ask the user to log in in the
 browser and choose "Save baseline", then carry on. Do not try to log in on
 their behalf or to keep the profile some other way.

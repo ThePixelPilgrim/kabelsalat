@@ -47,9 +47,11 @@ This file provides guidance to Claude Code when working with code in this reposi
 - Lifecycle code is fenced by `// lifecycle:begin` / `// lifecycle:end` in
   `src/browsers.rs` and around the effect executor in `src/app.rs`. Inside:
   no catch-all arms (no `_`, no bare-binding arm), one enum per match, and
-  only `match` decides — no `matches!`, `if let`, `while let` or let-chains.
-  Clippy lints deny the catch-alls and `browsers::lifecycle_violations`, run
-  over both files by a test, catches the rest.
+  only `match` decides — no plain `if`/`else`, `matches!`, `if let`,
+  `while let`, `let … else` or let-chains. Clippy lints deny the catch-alls;
+  a test runs `browsers::lifecycle_violations` over both files, which
+  rejects tuple matches, those needles and any `if`/`else` keyword on a code
+  line. It is a line-based tripwire, not a proof.
 - A CLI-created tab must not steal focus: no activate, no window raise, no
   active-group change, and no touching the group's panes. `kabelsalat
   browser` and `kabelsalat android` are the two commands that touch a pane —
