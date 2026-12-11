@@ -616,6 +616,155 @@ impl BrowserModel {
 
 // lifecycle:end
 
+/// Regenerable Chromium caches, skipped by [`copy_profile`] at any depth.
+pub const CACHE_DIRS: &[&str] = &[
+    "Cache",
+    "Code Cache",
+    "GPUCache",
+    "GrShaderCache",
+    "GraphiteDawnCache",
+    "ShaderCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "component_crx_cache",
+    "extensions_crx_cache",
+];
+
+/// Per-run files of a running Chromium, never copied.
+const RUNTIME_FILES: &[&str] = &[
+    "SingletonLock",
+    "SingletonCookie",
+    "SingletonSocket",
+    "DevToolsActivePort",
+];
+
+const BASELINE_DIR: &str = "baseline";
+const TMP_SUFFIX: &str = ".tmp";
+const OLD_SUFFIX: &str = ".old";
+
+/// Copy the profile tree `from` to the new directory `to` (its parent must
+/// exist). Symlinks are recreated as symlinks, never followed; the runtime
+/// files and [`CACHE_DIRS`] are skipped; file modes are kept and every
+/// directory is created 0700. Other file types (sockets, fifos) are skipped.
+/// On error `to` may hold a partial copy; the caller removes it.
+pub fn copy_profile(from: &Path, to: &Path) -> io::Result<()> {
+    let entries = fs::read_dir(from)?;
+    create_one_private_dir(to)?;
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if RUNTIME_FILES.iter().any(|skip| name == *skip) {
+            continue;
+        }
+        let kind = entry.file_type()?;
+        let target = to.join(&name);
+        if kind.is_symlink() {
+            copy_symlink(&entry.path(), &target)?;
+        } else if kind.is_dir() {
+            if !CACHE_DIRS.iter().any(|cache| name == *cache) {
+                copy_profile(&entry.path(), &target)?;
+            }
+        } else if kind.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn copy_symlink(link: &Path, target: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(link)?, target)
+}
+
+#[cfg(not(unix))]
+fn copy_symlink(_link: &Path, _target: &Path) -> io::Result<()> {
+    Ok(())
+}
+
+/// `mkdir` with mode 0700; the parent must exist.
+fn create_one_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Why a [`swap_copy`] failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyError(pub String);
+
+/// `(source, target)` directory names of a copy.
+fn copy_dirs(op: CopyOp) -> (&'static str, &'static str) {
+    match op {
+        CopyOp::SaveBaseline => (PROFILE_DIR, BASELINE_DIR),
+        CopyOp::ResetToBaseline => (BASELINE_DIR, PROFILE_DIR),
+    }
+}
+
+/// Save baseline / reset inside `browser_dir`, with Chromium stopped:
+/// [`copy_profile`] the source to `<target>.tmp`, rename the old target to
+/// `<target>.old`, the `.tmp` to the target, and delete the `.old`. On failure
+/// the `.tmp` is removed and the previous target is untouched. A leftover
+/// `.tmp`, or a `.old` next to a target, is stale and replaced. Runs on the
+/// caller's thread.
+pub fn swap_copy(browser_dir: &Path, op: CopyOp) -> Result<(), CopyError> {
+    let (source, target) = copy_dirs(op);
+    let source = browser_dir.join(source);
+    let tmp = browser_dir.join(format!("{target}{TMP_SUFFIX}"));
+    let old = browser_dir.join(format!("{target}{OLD_SUFFIX}"));
+    let target = browser_dir.join(target);
+    let swapped = remove_if_present(&tmp)
+        .and_then(|()| copy_profile(&source, &tmp))
+        .and_then(|()| {
+            let had_target = fs::symlink_metadata(&target).is_ok();
+            if had_target {
+                remove_if_present(&old)?;
+                fs::rename(&target, &old)?;
+            }
+            if let Err(err) = fs::rename(&tmp, &target) {
+                if had_target {
+                    let _ = fs::rename(&old, &target);
+                }
+                return Err(err);
+            }
+            Ok(had_target)
+        });
+    match swapped {
+        Ok(had_target) => {
+            if had_target {
+                // The new target is in place; a `.old` left by a failed
+                // delete is removed by the next sweep or the next copy.
+                let _ = remove_if_present(&old);
+            }
+            Ok(())
+        }
+        Err(err) => {
+            let _ = remove_if_present(&tmp);
+            Err(CopyError(format!(
+                "copying {} to {}: {err}",
+                source.display(),
+                target.display()
+            )))
+        }
+    }
+}
+
+/// Remove `path` (a tree, or a file or symlink itself); absent is fine.
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    let removed = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+        Err(err) => Err(err),
+    };
+    match removed {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1460,5 +1609,219 @@ mod tests {
             panic!("skipped");
         };
         assert_eq!(model.meta(), m);
+    }
+
+    // --- phase 3: copies -----------------------------------------------------
+
+    /// Every path below `dir`, relative, sorted, without following symlinks:
+    /// directories end in `/`, symlinks in `@`.
+    fn tree(dir: &Path) -> Vec<String> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(base)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned();
+                let kind = entry.file_type().unwrap();
+                if kind.is_symlink() {
+                    out.push(format!("{rel}@"));
+                } else if kind.is_dir() {
+                    out.push(format!("{rel}/"));
+                    walk(base, &path, out);
+                } else {
+                    out.push(rel);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    fn write_file(path: &Path, contents: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    #[cfg(unix)]
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_profile_skips_locks_and_caches_keeps_modes_and_never_follows_links() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+        let dir = temp_dir("copy-profile");
+        let from = dir.join("from");
+        write_file(&from.join("Local State"), "{}");
+        write_file(&from.join("Default/Cookies"), "c");
+        write_file(&from.join("Default/Cache/Cache_Data/x"), "cache");
+        write_file(&from.join("Default/Code Cache/js/x"), "cache");
+        write_file(&from.join("GPUCache/x"), "cache");
+        write_file(&from.join("ShaderCache/x"), "cache");
+        let script = from.join("Default/Extensions/e/run.sh");
+        write_file(&script, "#!/bin/sh");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o751)).unwrap();
+        write_file(
+            &from.join("DevToolsActivePort"),
+            "9222\n/devtools/browser/x",
+        );
+        symlink("host-42", from.join("SingletonLock")).unwrap();
+        symlink("/nonexistent/cookie", from.join("SingletonCookie")).unwrap();
+        symlink("/nonexistent/socket", from.join("SingletonSocket")).unwrap();
+        let elsewhere = dir.join("elsewhere");
+        write_file(&elsewhere.join("secret"), "s");
+        symlink(&elsewhere, from.join("Default/linked")).unwrap();
+
+        let to = dir.join("to");
+        copy_profile(&from, &to).unwrap();
+
+        assert_eq!(
+            tree(&to),
+            vec![
+                "Default/",
+                "Default/Cookies",
+                "Default/Extensions/",
+                "Default/Extensions/e/",
+                "Default/Extensions/e/run.sh",
+                "Default/linked@",
+                "Local State",
+            ]
+        );
+        assert_eq!(fs::read_link(to.join("Default/linked")).unwrap(), elsewhere);
+        assert_eq!(fs::read_to_string(to.join("Default/Cookies")).unwrap(), "c");
+        assert_eq!(mode(&to.join("Default/Extensions/e/run.sh")), 0o751);
+        for d in ["", "Default", "Default/Extensions", "Default/Extensions/e"] {
+            assert_eq!(mode(&to.join(d)), 0o700, "{d:?}");
+        }
+    }
+
+    #[test]
+    fn cache_dirs_are_the_regenerable_chromium_caches() {
+        assert_eq!(
+            CACHE_DIRS,
+            [
+                "Cache",
+                "Code Cache",
+                "GPUCache",
+                "GrShaderCache",
+                "GraphiteDawnCache",
+                "ShaderCache",
+                "DawnGraphiteCache",
+                "DawnWebGPUCache",
+                "component_crx_cache",
+                "extensions_crx_cache",
+            ]
+        );
+    }
+
+    #[test]
+    fn copy_profile_under_a_file_fails() {
+        let dir = temp_dir("copy-under-file");
+        write_file(&dir.join("from/f"), "x");
+        write_file(&dir.join("blocker"), "not a directory");
+        assert!(copy_profile(&dir.join("from"), &dir.join("blocker/to")).is_err());
+    }
+
+    /// A browser directory with `profile/` holding `profile` and, if given,
+    /// `baseline/` holding `baseline` (each as a file `f`).
+    fn browser_with(name: &str, profile: &str, baseline: Option<&str>) -> PathBuf {
+        let dir = temp_dir(name);
+        write_file(&dir.join("profile/f"), profile);
+        if let Some(b) = baseline {
+            write_file(&dir.join("baseline/f"), b);
+        }
+        dir
+    }
+
+    fn read(dir: &Path, rel: &str) -> String {
+        fs::read_to_string(dir.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn first_save_copies_the_profile_to_a_new_baseline() {
+        let dir = browser_with("swap-first-save", "p", None);
+        swap_copy(&dir, CopyOp::SaveBaseline).unwrap();
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(read(&dir, "baseline/f"), "p");
+        assert_eq!(read(&dir, "profile/f"), "p");
+    }
+
+    #[test]
+    fn update_replaces_the_baseline() {
+        let dir = browser_with("swap-update", "p", Some("b"));
+        write_file(&dir.join("baseline/stale"), "s");
+        swap_copy(&dir, CopyOp::SaveBaseline).unwrap();
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(tree(&dir.join("baseline")), vec!["f"]);
+        assert_eq!(read(&dir, "baseline/f"), "p");
+    }
+
+    #[test]
+    fn reset_replaces_the_profile() {
+        let dir = browser_with("swap-reset", "p", Some("b"));
+        write_file(&dir.join("profile/History"), "h");
+        swap_copy(&dir, CopyOp::ResetToBaseline).unwrap();
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(tree(&dir.join("profile")), vec!["f"]);
+        assert_eq!(read(&dir, "profile/f"), "b");
+        assert_eq!(read(&dir, "baseline/f"), "b");
+    }
+
+    #[test]
+    fn a_stale_old_target_does_not_block_the_swap() {
+        let dir = browser_with("swap-stale-old", "p", Some("b"));
+        write_file(&dir.join("baseline.old/f"), "older");
+        swap_copy(&dir, CopyOp::SaveBaseline).unwrap();
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(read(&dir, "baseline/f"), "p");
+    }
+
+    #[test]
+    fn a_failing_copy_leaves_the_old_target_and_no_tmp() {
+        // A regular file where the source directory should be fails for
+        // root too (permission bits would not).
+        let dir = temp_dir("swap-fail-source");
+        write_file(&dir.join("profile"), "not a directory");
+        write_file(&dir.join("baseline/f"), "b");
+        assert!(swap_copy(&dir, CopyOp::SaveBaseline).is_err());
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(read(&dir, "baseline/f"), "b");
+    }
+
+    #[test]
+    fn a_stale_tmp_is_replaced_not_fatal() {
+        let dir = browser_with("swap-stale-tmp", "p", Some("b"));
+        write_file(&dir.join("baseline.tmp/half"), "h");
+        swap_copy(&dir, CopyOp::SaveBaseline).unwrap();
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(tree(&dir.join("baseline")), vec!["f"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_copy_failing_halfway_removes_its_partial_tmp() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = browser_with("swap-fail-halfway", "p", Some("b"));
+        let locked = dir.join("profile/zz-locked");
+        write_file(&locked.join("x"), "x");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = fs::read_dir(&locked).is_err();
+        let result = swap_copy(&dir, CopyOp::SaveBaseline);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        if !unreadable {
+            // Root reads anything: the copy cannot be made to fail this way.
+            eprintln!("skipped: permission bits do not stop this user");
+            return;
+        }
+        assert!(result.is_err());
+        assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
+        assert_eq!(read(&dir, "baseline/f"), "b");
     }
 }
