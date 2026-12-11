@@ -762,6 +762,9 @@ pub struct App {
     /// The groups of `pending_browser_restore` the user queued (Alt-2, the
     /// CLI) rather than the start-up restore.
     queued_by_user: HashMap<usize, QueuedStart>,
+    /// Dialog notices of the start-up restore batch, shown as one dialog
+    /// once its queue is drained (`hold_dialog`).
+    held_notices: Vec<String>,
     /// Every browser's lifecycle model, by browser uuid: linked or not,
     /// doomed ones included. The only owner of a browser's runtime state.
     browsers: HashMap<String, BrowserModel>,
@@ -1804,6 +1807,7 @@ impl SimpleComponent for App {
             attached_host: None,
             pending_browser_restore: Vec::new(),
             queued_by_user: HashMap::new(),
+            held_notices: Vec::new(),
             browsers: HashMap::new(),
             browser_handles: HashMap::new(),
             meta_unwritten: HashSet::new(),
@@ -4637,7 +4641,13 @@ impl App {
                     self.show_notice(&text);
                 }
             }
-            browsers::NoticeChannel::Dialog => self.show_notice(&text),
+            browsers::NoticeChannel::Dialog => {
+                if let Some(text) =
+                    hold_dialog(self.restoring_browser, text, &mut self.held_notices)
+                {
+                    self.show_notice(&text);
+                }
+            }
             browsers::NoticeChannel::Toast => self.show_toast(&text),
         }
     }
@@ -5061,6 +5071,11 @@ impl App {
             &self.pending_browser_restore,
             self.browser_restore_error_shown,
         );
+        if self.pending_browser_restore.is_empty()
+            && let Some(text) = held_dialog(&mut self.held_notices)
+        {
+            self.show_notice(&text);
+        }
         self.sync_pane_host();
         if wanted && plan.focus {
             // As Alt-2 does on the direct path.
@@ -7365,6 +7380,25 @@ fn restore_failure_shown_after(pending: &[usize], shown: bool) -> bool {
     shown && !pending.is_empty()
 }
 
+/// A dialog notice `text`: shown now (returned), or — within a start-up
+/// restore batch (`in_restore`) — held in `held` for the batch's one dialog
+/// (`held_dialog`), so a changed browser binary does not open one dialog
+/// per browser. Pure.
+fn hold_dialog(in_restore: bool, text: String, held: &mut Vec<String>) -> Option<String> {
+    if !in_restore {
+        return Some(text);
+    }
+    held.push(text);
+    None
+}
+
+/// The one dialog for the notices `held` during a restore batch, which it
+/// empties; `None` when nothing was held. Pure.
+fn held_dialog(held: &mut Vec<String>) -> Option<String> {
+    let texts = std::mem::take(held);
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
 /// A group's area visibility once its browser has taken an event: an area
 /// that holds no page and gets none — the browser does not want to run
 /// (a failed start, a close or a failed restart during a save or reset)
@@ -9229,6 +9263,20 @@ mod tests {
         // A later batch shows its first failure again.
         let mut shown = restore_failure_shown_after(&[], true);
         assert!(start_failure_shown(true, &mut shown));
+    }
+
+    #[test]
+    fn dialog_notices_of_a_restore_batch_are_held_for_one_dialog() {
+        let mut held = Vec::new();
+        // Outside a batch: shown at once.
+        assert_eq!(hold_dialog(false, "a".into(), &mut held), Some("a".into()));
+        assert!(held.is_empty());
+        // Within one: held, then shown together once the batch is drained.
+        assert_eq!(hold_dialog(true, "b".into(), &mut held), None);
+        assert_eq!(hold_dialog(true, "c".into(), &mut held), None);
+        assert_eq!(held_dialog(&mut held), Some("b\n\nc".into()));
+        assert!(held.is_empty());
+        assert_eq!(held_dialog(&mut held), None);
     }
 
     #[test]
