@@ -552,8 +552,9 @@ impl CdpEndpoint {
 }
 
 // lifecycle:begin
-// Only exhaustive `match` decides in here: no `_` or bare-binding arm, no
-// tuple match, no `matches!`, `if let`, `while let` or `let … else`.
+// Only exhaustive `match` decides in here, also on a bool: no `if`, no `_`
+// or bare-binding arm, no tuple match, no `matches!`, `if let`, `while let`,
+// let-chain or `let … else`.
 
 /// How a browser persists, as `meta.json` records it. No `Default`: a new
 /// browser is ephemeral because its creation says so.
@@ -833,9 +834,13 @@ impl BrowserModel {
     /// One transition of the spec's tables; `None`: the browser is gone. A
     /// token event whose token is not the current variant's changes nothing.
     pub fn step(self, event: Event, tokens: &mut TokenSource) -> Step {
-        match event.token() {
-            Some(token) if self.token() != Some(token) => return unchanged(self),
-            Some(_) | None => {}
+        let current = match event.token() {
+            Some(token) => self.token() == Some(token),
+            None => true,
+        };
+        match current {
+            true => {}
+            false => return unchanged(self),
         }
         match event {
             Event::Start => self.on_start(tokens),
@@ -1368,7 +1373,7 @@ fn spawn_effect(token: Token, id: &Identity) -> Effect {
     }
 }
 
-/// `Starting(new)` after `effects`, then [Spawn].
+/// `Starting(new)` after `effects`, then [`Effect::Spawn`].
 fn start(
     id: Identity,
     baseline: Baseline,
@@ -1385,17 +1390,16 @@ fn start(
 fn record_binary(id: &mut Identity, binary: String) -> Vec<Effect> {
     let effects = match id.binary.take() {
         None => vec![Effect::WriteMeta],
-        Some(from) => {
-            if from == binary {
-                Vec::new()
-            } else {
+        Some(from) => match from == binary {
+            true => Vec::new(),
+            false => {
                 let to = binary.clone();
                 vec![
                     Effect::WriteMeta,
                     Effect::Notice(Notice::BinaryChanged { from, to }),
                 ]
             }
-        }
+        },
     };
     id.binary = Some(binary);
     effects
@@ -1519,13 +1523,10 @@ impl BrowserModel {
     pub fn quit(&self) -> QuitAction {
         match self {
             BrowserModel::Ephemeral { .. } => QuitAction::Remove,
-            BrowserModel::Persistent { .. } => {
-                if self.doomed() {
-                    QuitAction::Remove
-                } else {
-                    QuitAction::Keep
-                }
-            }
+            BrowserModel::Persistent { .. } => match self.doomed() {
+                true => QuitAction::Remove,
+                false => QuitAction::Keep,
+            },
         }
     }
 
@@ -1613,11 +1614,12 @@ pub fn confirm(action: UserAction, menu: &Menu) -> Option<Confirm> {
             "Reset",
         ),
         UserAction::Delete => {
-            let body = if menu.lock {
-                "The browser's profile, its baseline and its settings are deleted. \
-                 This cannot be undone."
-            } else {
-                "The browser is closed and its profile deleted."
+            let body = match menu.lock {
+                true => {
+                    "The browser's profile, its baseline and its settings are deleted. \
+                     This cannot be undone."
+                }
+                false => "The browser is closed and its profile deleted.",
             };
             ask("Delete browser completely?", body, "Delete")
         }
@@ -1816,7 +1818,8 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 
 /// The violations of the lifecycle rules in `src`: every region between a
 /// `// lifecycle:begin` and a `// lifecycle:end` line must not contain a
-/// tuple match, `matches!`, `if let`, `while let` or `let … else`. A source
+/// tuple match (`match (` or `match(`), `matches!`, `if let`, `while let`, a
+/// let-chain (`&& let`) or `let … else`. A source
 /// without a region, or with an unbalanced marker, is a violation too.
 /// Clippy rejects the catch-all arms; this catches what it misses. The
 /// needles are assembled from halves so this function never matches itself.
@@ -1824,11 +1827,13 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
 pub(crate) fn lifecycle_violations(src: &str) -> Result<(), Vec<String>> {
     const BEGIN: &str = concat!("// lifecycle", ":begin");
     const END: &str = concat!("// lifecycle", ":end");
-    const NEEDLES: [&str; 4] = [
+    const NEEDLES: [&str; 6] = [
         concat!("mat", "ch ("),
+        concat!("mat", "ch("),
         concat!("mat", "ches!("),
         concat!("if l", "et "),
         concat!("while l", "et "),
+        concat!("&& l", "et "),
     ];
     let mut violations = Vec::new();
     let mut regions = 0;
@@ -1914,6 +1919,8 @@ mod tests {
             concat!("    if l", "et Some(x) = y {"),
             concat!("    while l", "et Some(x) = y {"),
             concat!("    l", "et Some(x) = y el", "se {"),
+            concat!("    if ready && l", "et Some(x) = y {"),
+            concat!("    mat", "ch(a, b) {"),
         ];
         for body in bodies {
             let violations = lifecycle_violations(&region(body)).unwrap_err();
@@ -3810,9 +3817,28 @@ mod tests {
 
     // --- phase 3: lifecycle coverage -----------------------------------------
 
-    /// Ephemeral 0..3; persistent 3 + 18 × baseline + life.
-    const STATES: usize = 3 + 2 * 18;
-    /// `CopyDone` counts twice, `Ok` and `Err`.
+    // Each count below changes together with the index function beside it;
+    // the offsets of the index functions are built from the counts, and the
+    // coverage test asserts that the samples hit every index below each
+    // count exactly once. A new variant therefore needs its index, a bumped
+    // count and a sample, or the test fails.
+
+    /// The variants of `CopyOp`, as `op_index` numbers them.
+    const OP_COUNT: usize = 2;
+    /// The variants of `AfterCopy`, as `after_copy_index` numbers them.
+    const AFTER_COPY_COUNT: usize = 3;
+    /// `AfterStop` with every nested `Copy`, as `after_stop_index` numbers it.
+    const AFTER_STOP_COUNT: usize = 3 + OP_COUNT * AFTER_COPY_COUNT;
+    /// `EphemeralLife`, as `state_index` numbers it.
+    const E_LIFE_COUNT: usize = 3;
+    /// `PersistentLife` with every nested `then`, as `state_index` numbers it:
+    /// Stopped, Starting, Ready, the `Stopping`s, the `Copying`s.
+    const P_LIFE_COUNT: usize = 3 + AFTER_STOP_COUNT + OP_COUNT * AFTER_COPY_COUNT;
+    /// `Baseline`, as `state_index` numbers it.
+    const BASELINE_COUNT: usize = 2;
+    /// Ephemeral first, then persistent baseline × life.
+    const STATES: usize = E_LIFE_COUNT + BASELINE_COUNT * P_LIFE_COUNT;
+    /// `CopyDone` counts twice, `Ok` and `Err`; changes with `event_index`.
     const EVENTS: usize = 14;
 
     fn op_index(op: CopyOp) -> usize {
@@ -3835,7 +3861,9 @@ mod tests {
             AfterStop::Stay => 0,
             AfterStop::Restart => 1,
             AfterStop::Delete => 2,
-            AfterStop::Copy { op, then } => 3 + 3 * op_index(*op) + after_copy_index(then),
+            AfterStop::Copy { op, then } => {
+                3 + AFTER_COPY_COUNT * op_index(*op) + after_copy_index(then)
+            }
         }
     }
 
@@ -3849,7 +3877,7 @@ mod tests {
             BrowserModel::Persistent { baseline, life, .. } => {
                 let baseline = match baseline {
                     Baseline::None => 0,
-                    Baseline::Saved => 18,
+                    Baseline::Saved => P_LIFE_COUNT,
                 };
                 let life = match life {
                     PersistentLife::Stopped => 0,
@@ -3857,10 +3885,12 @@ mod tests {
                     PersistentLife::Ready { .. } => 2,
                     PersistentLife::Stopping { then, .. } => 3 + after_stop_index(then),
                     PersistentLife::Copying { op, then } => {
-                        12 + 3 * op_index(*op) + after_copy_index(then)
+                        3 + AFTER_STOP_COUNT
+                            + AFTER_COPY_COUNT * op_index(*op)
+                            + after_copy_index(then)
                     }
                 };
-                3 + baseline + life
+                E_LIFE_COUNT + baseline + life
             }
         }
     }
@@ -4762,6 +4792,15 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for id in &identities {
             let states = samples(id, &mut tokens);
+            let mut ops: Vec<usize> = OPS.into_iter().map(op_index).collect();
+            ops.sort_unstable();
+            assert_eq!(ops, (0..OP_COUNT).collect::<Vec<_>>());
+            let mut thens: Vec<usize> = AFTER_COPY.iter().map(after_copy_index).collect();
+            thens.sort_unstable();
+            assert_eq!(thens, (0..AFTER_COPY_COUNT).collect::<Vec<_>>());
+            let mut stops: Vec<usize> = every_after_stop().iter().map(after_stop_index).collect();
+            stops.sort_unstable();
+            assert_eq!(stops, (0..AFTER_STOP_COUNT).collect::<Vec<_>>());
             let mut indices: Vec<usize> = states.iter().map(state_index).collect();
             indices.sort_unstable();
             assert_eq!(indices, (0..STATES).collect::<Vec<_>>());
