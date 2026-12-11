@@ -4112,24 +4112,26 @@ impl App {
         if let Some(browser) = self.browser_handles.remove(&token) {
             let BrowserParts { pane, child, .. } = browser.into_parts();
             browser::reap_dead(child, &self.live_pids);
-            self.remove_browser_page(uuid, pane.upcast_ref(), false);
+            self.remove_browser_page(pane.upcast_ref(), false);
             pane.close();
         }
         self.browser_event(uuid, Event::Died { token });
     }
 
-    /// Take browser `uuid`'s page (holding `widget`) off its group's host.
-    /// With `keep_area` (the browser restarts by itself: a save or reset)
-    /// the area's visibility and the front pane stay as they are, so the
-    /// restarted page comes back where it was; otherwise they follow the
-    /// close. The keyboard moves on if the page held it.
-    fn remove_browser_page(&mut self, uuid: &str, widget: &gtk::Widget, keep_area: bool) {
+    /// Take the browser page holding `widget` off the host of the group it
+    /// is in — found by the page itself, not by a link, so a page whose
+    /// browser has no model or link any more is unparented too before its
+    /// pane closes. With `keep_area` (the browser restarts by itself: a save
+    /// or reset) the area's visibility and the front pane stay as they are,
+    /// so the restarted page comes back where it was; otherwise they follow
+    /// the close. The keyboard moves on if the page held it.
+    fn remove_browser_page(&mut self, widget: &gtk::Widget, keep_area: bool) {
         let had_focus = pane_has_focus(widget);
-        let Some(group) = self
-            .groups
-            .iter_mut()
-            .find(|g| g.browser_uuid.as_deref() == Some(uuid))
-        else {
+        let Some(group) = self.groups.iter_mut().find(|g| {
+            g.panes
+                .page(PaneKind::Browser)
+                .is_some_and(|page| &page.child() == widget)
+        }) else {
             return;
         };
         let id = group.id;
@@ -4473,7 +4475,7 @@ impl App {
             .browsers
             .get(uuid)
             .is_some_and(BrowserModel::wants_running);
-        self.remove_browser_page(uuid, pane.upcast_ref(), keep_area);
+        self.remove_browser_page(pane.upcast_ref(), keep_area);
         self.stopping_panes.insert(token, pane);
         let input = self.input.clone();
         let uuid = uuid.to_string();
@@ -4912,8 +4914,10 @@ impl App {
             }
         }
         for token in dead {
-            // A handle always belongs to a model's current incarnation; an
-            // empty uuid still reaps it, and the model step is a no-op.
+            // A handle belongs to a model's current incarnation; should one
+            // have none, the empty uuid still reaps it and removes its page
+            // (`remove_browser_page` finds it by the page), and the model
+            // step is a no-op.
             let uuid = self
                 .browsers
                 .iter()
