@@ -596,15 +596,16 @@ impl PaneHost {
         let menu = gio::Menu::new();
         let mut entries = Vec::new();
         for entry in MenuEntry::ALL {
-            let Some(action) = entry.action() else {
-                continue;
-            };
             let simple = gio::SimpleAction::new(entry.name(), None);
             simple.set_enabled(false);
             simple.connect_activate({
                 let input = input.clone();
+                // "Close browser" has its own message, as on the header menu.
                 move |_, _| {
-                    let _ = input.send(Msg::BrowserAction(action));
+                    let _ = input.send(match entry.action() {
+                        Some(action) => Msg::BrowserAction(action),
+                        None => Msg::CloseBrowser,
+                    });
                 }
             });
             actions.add_action(&simple);
