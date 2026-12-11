@@ -9,8 +9,8 @@ default and becomes persistent when the user saves a baseline after logging in.
 This document records the decisions and splits the work into five
 sub-projects. Each has its own spec → plan → implementation cycle and leaves
 `main` working. Sub-projects 1–3 are specified in
-`2026-12-02-persistent-browser-profiles-design.md`; 4 and 5 get their own specs
-when 1–3 have landed.
+`2026-12-02-persistent-browser-profiles-design.md`; 4 and 5 in
+`2026-12-11-shared-browser-tabs-design.md`.
 
 Supersedes the ownership and lifecycle parts of
 `2026-07-24-browser-pane-design.md` once sub-project 4 lands.
