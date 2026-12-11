@@ -310,7 +310,8 @@ pub fn leftover(name: &str) -> Option<Leftover> {
 /// meta is `Ephemeral` is removed whole; one that loads as persistent has its
 /// interrupted copies cleaned (`.tmp` removed, a `.old` renamed back when its
 /// target is missing, else removed). A browser with an `Unknown`, unreadable
-/// or missing meta is not touched. `state.json` plays no part.
+/// or missing meta, or one naming another uuid than its directory, is not
+/// touched. `state.json` plays no part.
 pub fn plan_sweep(scan: &Scan) -> Vec<SweepStep> {
     let mut steps = Vec::new();
     for entry in &scan.browsers {
@@ -322,7 +323,11 @@ pub fn plan_sweep(scan: &Scan) -> Vec<SweepStep> {
         } else if entry.children == [META_TMP] {
             steps.push(SweepStep::RemoveTree(path.join(META_TMP)));
             steps.push(SweepStep::RemoveEmptyDir(path));
-        } else if let MetaRead::Ok(meta) = &entry.meta {
+        } else if let MetaRead::Ok(meta) = &entry.meta
+            && meta.uuid == entry.name
+        {
+            // A meta naming another uuid is left alone, as `startup_models`
+            // reports it.
             match &meta.persistence {
                 Some(PersistenceMeta::Ephemeral) => {
                     steps.push(SweepStep::RemoveEphemeral(path));
@@ -1623,6 +1628,83 @@ pub fn confirm(action: UserAction, menu: &Menu) -> Option<Confirm> {
 
 // lifecycle:end
 
+/// Whether a step from a model with meta `before` to one with meta `after`
+/// must have `after` on disk before the new model is installed and any of
+/// the step's effects runs: an ephemeral browser that turns persistent (Save
+/// baseline). Until that meta is written, the next start's sweep would
+/// remove the profile the user chose to keep. Pure.
+pub fn meta_first(before: &BrowserMeta, after: &BrowserMeta) -> bool {
+    let was_ephemeral = match before.persistence {
+        Some(PersistenceMeta::Ephemeral) => true,
+        Some(PersistenceMeta::Persistent { .. } | PersistenceMeta::Unknown) | None => false,
+    };
+    let is_persistent = match after.persistence {
+        Some(PersistenceMeta::Persistent { .. }) | None => true,
+        Some(PersistenceMeta::Ephemeral | PersistenceMeta::Unknown) => false,
+    };
+    was_ephemeral && is_persistent
+}
+
+impl Menu {
+    /// The menu as offered while start-up maintenance is or is not done:
+    /// until then Save, Reset and Delete are unavailable (an orphan of the
+    /// profile may still be ending, and the sweep may still remove a copy's
+    /// `.tmp`); Close and the lock are as they are. Pure.
+    pub fn gated(self, maintenance_done: bool) -> Menu {
+        match maintenance_done {
+            true => self,
+            false => Menu {
+                save: SaveEntry::Unavailable,
+                reset: false,
+                delete: false,
+                ..self
+            },
+        }
+    }
+}
+
+/// Whether menu action `action` may reach the model now: every one of them
+/// waits for start-up maintenance (see [`Menu::gated`]). Pure.
+pub fn action_allowed(action: UserAction, maintenance_done: bool) -> bool {
+    match action {
+        UserAction::SaveBaseline | UserAction::ResetToBaseline | UserAction::Delete => {
+            maintenance_done
+        }
+    }
+}
+
+/// `groups` as [`plan_migration`] should see them: a link to a browser of
+/// the pre-migration `scan` that yields no model — its directory missing,
+/// its meta unreadable, `Unknown`, `Ephemeral` or naming another uuid — is
+/// absent, so the migration may link the group to its old profile. A
+/// healthy browser, persistent or phase-2 (also a replay target without
+/// `profile/`), keeps its link. Pure.
+pub fn effective_links(groups: &[GroupRef], scan: &Scan) -> Vec<GroupRef> {
+    let has_model = |browser: &str| {
+        scan.browsers.iter().any(|entry| {
+            entry.name == browser
+                && !is_trash(&entry.name)
+                && match &entry.meta {
+                    MetaRead::Ok(meta) => {
+                        meta.uuid == entry.name
+                            && match BrowserModel::load(meta.clone()) {
+                                Load::Model { .. } => true,
+                                Load::Skip => false,
+                            }
+                    }
+                    MetaRead::Missing | MetaRead::Unreadable(_) => false,
+                }
+        })
+    };
+    groups
+        .iter()
+        .map(|group| GroupRef {
+            browser: group.browser.clone().filter(|browser| has_model(browser)),
+            ..group.clone()
+        })
+        .collect()
+}
+
 /// The event a menu action feeds the browser's model.
 pub fn action_event(action: UserAction) -> Event {
     match action {
@@ -2544,7 +2626,15 @@ mod tests {
         PathBuf::from("browser-profiles/b1").join(name)
     }
 
+    /// The sweep of one browser directory `b1`; a readable meta names it.
     fn sweep_of(meta: MetaRead, children: &[&str]) -> Vec<SweepStep> {
+        let meta = match meta {
+            MetaRead::Ok(meta) => MetaRead::Ok(BrowserMeta {
+                uuid: "b1".into(),
+                ..meta
+            }),
+            other @ (MetaRead::Missing | MetaRead::Unreadable(_)) => other,
+        };
         plan_sweep(&Scan {
             browsers: vec![entry("b1", meta, children)],
             old: vec![],
@@ -5465,5 +5555,176 @@ mod tests {
         assert!(found.problems[1].contains("torn"), "{:?}", found.problems);
         assert!(found.problems[1].contains("EOF"), "{:?}", found.problems);
         assert!(found.problems[2].contains("later"), "{:?}", found.problems);
+    }
+
+    // --- fix round 1: findings 9-12 ----------------------------------------
+
+    #[test]
+    fn turning_ephemeral_into_persistent_needs_its_meta_on_disk_first() {
+        let ephemeral = persistent_meta("u1", Some(PersistenceMeta::Ephemeral));
+        let none = persistent_meta(
+            "u1",
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::None,
+            }),
+        );
+        let saved = persistent_meta(
+            "u1",
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::Saved,
+            }),
+        );
+        assert!(meta_first(&ephemeral, &none));
+        assert!(meta_first(&ephemeral, &saved));
+        // Nothing to commit: no ephemeral one becomes persistent.
+        assert!(!meta_first(&ephemeral, &ephemeral));
+        assert!(!meta_first(&none, &saved));
+        assert!(!meta_first(&saved, &none));
+        assert!(!meta_first(&none, &none));
+        assert!(!meta_first(&persistent_meta("u1", None), &none));
+    }
+
+    #[test]
+    fn save_reset_and_delete_wait_for_start_up_maintenance() {
+        let full = Menu {
+            save: SaveEntry::Update,
+            reset: true,
+            delete: true,
+            close: true,
+            lock: true,
+        };
+        assert_eq!(full.gated(true), full);
+        let gated = full.gated(false);
+        for entry in [
+            MenuEntry::SaveBaseline,
+            MenuEntry::UpdateBaseline,
+            MenuEntry::Reset,
+            MenuEntry::Delete,
+        ] {
+            assert!(!entry.enabled(&gated), "{entry:?}");
+        }
+        // Close and the lock do not wait.
+        assert!(MenuEntry::Close.enabled(&gated));
+        assert!(gated.lock);
+        for action in [
+            UserAction::SaveBaseline,
+            UserAction::ResetToBaseline,
+            UserAction::Delete,
+        ] {
+            assert!(!action_allowed(action, false), "{action:?}");
+            assert!(action_allowed(action, true), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn a_link_to_an_ephemeral_browser_does_not_block_the_migrations_link() {
+        let groups = [group("g1", "work", Some("e1"))];
+        let scan = Scan {
+            browsers: vec![entry(
+                "e1",
+                MetaRead::Ok(persistent_meta("e1", Some(PersistenceMeta::Ephemeral))),
+                &["meta.json", "profile"],
+            )],
+            old: vec!["g1".into()],
+        };
+        let refs = effective_links(&groups, &scan);
+        assert_eq!(refs, vec![group("g1", "work", None)]);
+        assert_eq!(
+            migrate(&refs, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "work", Some("g1"), Some("g1"))),
+                link("g1", "n1"),
+                rename("g1", "n1"),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_to_browsers_without_a_model_are_absent_for_the_migration() {
+        let groups = [
+            group("g1", "a", Some("missing")),
+            group("g2", "b", Some("torn")),
+            group("g3", "c", Some("later")),
+            group("g4", "d", Some("other")),
+        ];
+        let scan = Scan {
+            browsers: vec![
+                entry("torn", MetaRead::Unreadable("EOF".into()), &["meta.json"]),
+                entry(
+                    "later",
+                    MetaRead::Ok(persistent_meta("later", Some(PersistenceMeta::Unknown))),
+                    &["meta.json"],
+                ),
+                entry(
+                    "other",
+                    MetaRead::Ok(persistent_meta("someone-else", None)),
+                    &["meta.json", "profile"],
+                ),
+            ],
+            old: vec![],
+        };
+        assert_eq!(
+            effective_links(&groups, &scan),
+            vec![
+                group("g1", "a", None),
+                group("g2", "b", None),
+                group("g3", "c", None),
+                group("g4", "d", None),
+            ]
+        );
+    }
+
+    #[test]
+    fn links_to_healthy_browsers_are_kept_for_the_migration() {
+        let groups = [
+            group("g1", "a", Some("p1")),
+            group("g2", "b", Some("r1")),
+            group("g3", "c", None),
+        ];
+        let scan = Scan {
+            browsers: vec![
+                entry(
+                    "p1",
+                    MetaRead::Ok(persistent_meta(
+                        "p1",
+                        Some(PersistenceMeta::Persistent {
+                            baseline: Baseline::Saved,
+                        }),
+                    )),
+                    &["baseline", "meta.json", "profile"],
+                ),
+                // A crashed migration's replay target: phase-2 meta, no
+                // `profile/` yet.
+                entry(
+                    "r1",
+                    MetaRead::Ok(meta("r1", "b", Some("g2"), Some("g2"))),
+                    &["meta.json"],
+                ),
+            ],
+            old: vec!["g2".into()],
+        };
+        let refs = effective_links(&groups, &scan);
+        assert_eq!(refs, groups.to_vec());
+        assert_eq!(migrate(&refs, &scan), vec![rename("g2", "r1")]);
+    }
+
+    #[test]
+    fn sweep_plans_nothing_for_a_directory_whose_meta_names_another_uuid() {
+        let scan = Scan {
+            browsers: vec![
+                entry(
+                    "d1",
+                    MetaRead::Ok(persistent_meta("e1", Some(PersistenceMeta::Ephemeral))),
+                    &["meta.json", "profile"],
+                ),
+                entry(
+                    "d2",
+                    MetaRead::Ok(persistent_meta("p2", None)),
+                    &["meta.json", "profile", "profile.tmp"],
+                ),
+            ],
+            old: vec![],
+        };
+        assert_eq!(plan_sweep(&scan), vec![old_root_rmdir()]);
     }
 }

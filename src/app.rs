@@ -766,6 +766,10 @@ pub struct App {
     /// and apart (`exec_stop`, a death, `shutdown`); dropping one whole is a
     /// bug path that kills Chromium at once (see `browser::Browser`).
     browser_handles: HashMap<Token, Browser>,
+    /// Browsers whose last `WriteMeta` failed: the meta is written again at
+    /// the end of each later `browser_run` for them and once at exit, until
+    /// it lands.
+    meta_unwritten: HashSet<String>,
     /// Set while a start-up restore runs its browser's events: a failed
     /// start is then shown once per batch (`browser_restore_error_shown`).
     restoring_browser: bool,
@@ -1792,6 +1796,7 @@ impl SimpleComponent for App {
             pending_browser_restore: Vec::new(),
             browsers: HashMap::new(),
             browser_handles: HashMap::new(),
+            meta_unwritten: HashSet::new(),
             restoring_browser: false,
             tokens: TokenSource::new(),
             live_pids: LivePids::default(),
@@ -2123,12 +2128,16 @@ impl SimpleComponent for App {
             // `BrowserActionConfirmed`.
             Msg::BrowserAction(action) => self.browser_action(action),
             Msg::BrowserActionConfirmed { uuid, action } => {
-                self.browser_event(&uuid, browsers::action_event(action));
+                if self.browser_action_allowed(action) {
+                    self.browser_event(&uuid, browsers::action_event(action));
+                }
             }
             // Nothing new to persist: the queued groups were saved as open
             // when they were queued.
             Msg::BrowserMaintenanceDone => {
                 self.browser_maintenance_done = true;
+                // Save, Reset and Delete are offered from now on.
+                self.refresh_browser_ui();
                 self.queue_browser_restore();
                 return;
             }
@@ -2615,6 +2624,13 @@ impl SimpleComponent for App {
         for id in browser_group_ids {
             self.cdp_env_unset(id);
         }
+        // A meta that could not be written is tried once more before the
+        // stop: an `Ephemeral` one left on disk for a persistent browser
+        // would cost its profile at the next start.
+        let unwritten: Vec<String> = self.meta_unwritten.iter().cloned().collect();
+        for uuid in unwritten {
+            self.retry_meta(&uuid);
+        }
         // Remote sessions outlive the app like local ones; only the ssh
         // masters go. The next start logs in again.
         for host in self.hosts.values() {
@@ -2718,9 +2734,13 @@ impl App {
         // group uuids onto disk, written verbatim plus links and uuids), then
         // the renames. A failed write keeps the links out of `saved` and
         // renames nothing.
+        // A link to a browser that yields no model (say an ephemeral one
+        // made after a failed link write, which the sweep removes) is no
+        // link: it must not keep the group from its old profile.
+        let before = browsers::scan(&self.state_dir);
         let steps = browsers::plan_migration(
-            &group_refs(&saved.groups),
-            &browsers::scan(&self.state_dir),
+            &browsers::effective_links(&group_refs(&saved.groups), &before),
+            &before,
             &mut state::new_uuid,
         );
         let problems = browser::run_migration(&self.state_dir, &steps, |links| {
@@ -3729,15 +3749,21 @@ impl App {
         self.active_browser().is_some()
     }
 
-    /// Does the active group's browser menu offer `entry` now?
+    /// Does the active group's browser menu offer `entry` now? Save, Reset
+    /// and Delete wait for start-up maintenance (`Menu::gated`).
     fn active_browser_offers(&self, entry: MenuEntry) -> bool {
-        self.active_browser()
-            .is_some_and(|(_, model)| entry.enabled(&model.menu()))
+        self.active_browser().is_some_and(|(_, model)| {
+            entry.enabled(&model.menu().gated(self.browser_maintenance_done))
+        })
     }
 
-    /// The header's save entry: "Update baseline…" once there is a baseline.
+    /// The header's save entry: "Update baseline…" once there is a baseline
+    /// (also while maintenance keeps it insensitive).
     fn active_save_entry(&self) -> MenuEntry {
-        if self.active_browser_offers(MenuEntry::UpdateBaseline) {
+        if self
+            .active_browser()
+            .is_some_and(|(_, model)| MenuEntry::UpdateBaseline.enabled(&model.menu()))
+        {
             MenuEntry::UpdateBaseline
         } else {
             MenuEntry::SaveBaseline
@@ -4144,6 +4170,9 @@ impl App {
     /// A menu action on the active group's browser: the confirmation
     /// `browsers::confirm` asks for, or the event at once.
     fn browser_action(&mut self, action: UserAction) {
+        if !self.browser_action_allowed(action) {
+            return;
+        }
         let Some((uuid, model)) = self.active_browser() else {
             return;
         };
@@ -4151,6 +4180,19 @@ impl App {
             None => self.browser_event(&uuid, browsers::action_event(action)),
             Some(confirm) => self.confirm_browser_action(uuid, action, confirm),
         }
+    }
+
+    /// Whether `action` may reach a browser now (`browsers::action_allowed`):
+    /// the menus offer none before start-up maintenance is done, so one that
+    /// arrives anyway is dropped with a toast.
+    fn browser_action_allowed(&self, action: UserAction) -> bool {
+        let allowed = browsers::action_allowed(action, self.browser_maintenance_done);
+        if !allowed {
+            self.show_toast(
+                "The browsers are still being checked after the start; try again in a moment.",
+            );
+        }
+        allowed
     }
 
     /// The confirmation dialog for `action` on browser `uuid`; its confirm
@@ -4213,12 +4255,34 @@ impl App {
             let Some(model) = self.browsers.remove(uuid) else {
                 break;
             };
+            let before = model.clone();
             let (next, step_effects) = model.step(event, &mut self.tokens);
-            if let Some(next) = next {
-                self.browsers.insert(uuid.to_string(), next);
-            }
             effects = step_effects;
+            let Some(next) = next else {
+                continue;
+            };
+            // An ephemeral browser turning persistent (Save baseline): its
+            // meta must be on disk before anything else happens, or a later
+            // failure leaves an `Ephemeral` meta the next sweep removes the
+            // profile for. Without it the step does not happen.
+            if browsers::meta_first(&before.meta(), &next.meta())
+                && let Err(err) = browsers::write_meta(
+                    &browsers::browser_dir(&self.state_dir, uuid),
+                    &next.meta(),
+                )
+            {
+                eprintln!("kabelsalat: could not make browser {uuid} persistent: {err}");
+                self.show_notice(&format!(
+                    "The baseline could not be saved: the browser's settings could not be \
+                     written ({err}). The browser goes on as it was."
+                ));
+                self.browsers.insert(uuid.to_string(), before);
+                effects = Vec::new();
+                continue;
+            }
+            self.browsers.insert(uuid.to_string(), next);
         }
+        self.retry_meta(uuid);
         let linked = self.browser_group(uuid);
         if self.browsers.get(uuid).is_none_or(BrowserModel::doomed) {
             for group in self
@@ -4258,10 +4322,12 @@ impl App {
     /// the tab menu offers, the pane area and the CDP menu
     /// (`sync_pane_host`), and the CLI snapshot.
     fn refresh_browser_ui(&mut self) {
+        let done = self.browser_maintenance_done;
         for group in &self.groups {
-            group
-                .panes
-                .set_browser_menu(self.linked_model(group).map(BrowserModel::menu));
+            group.panes.set_browser_menu(
+                self.linked_model(group)
+                    .map(|model| model.menu().gated(done)),
+            );
         }
         self.sync_pane_host();
         self.publish_groups();
@@ -4410,16 +4476,50 @@ impl App {
     }
 
     /// `Effect::WriteMeta`: the model's meta as it is after the step; a
-    /// failure is a toast and the model goes on. A gone model has nothing
-    /// to write.
-    fn exec_write_meta(&self, uuid: &str) {
+    /// failure is a toast, the model goes on and the write is retried
+    /// (`retry_meta`). A gone model has nothing to write.
+    fn exec_write_meta(&mut self, uuid: &str) {
         let Some(model) = self.browsers.get(uuid) else {
             return;
         };
         let dir = browsers::browser_dir(&self.state_dir, uuid);
-        if let Err(err) = browsers::write_meta(&dir, &model.meta()) {
-            eprintln!("kabelsalat: could not write {}: {err}", dir.display());
-            self.show_toast(&format!("The browser's settings could not be saved: {err}"));
+        match browsers::write_meta(&dir, &model.meta()) {
+            Ok(()) => {
+                self.meta_unwritten.remove(uuid);
+            }
+            Err(err) => {
+                eprintln!("kabelsalat: could not write {}: {err}", dir.display());
+                self.show_toast(&format!("The browser's settings could not be saved: {err}"));
+                self.meta_unwritten.insert(uuid.to_string());
+            }
+        }
+    }
+
+    /// Write browser `uuid`'s meta again if its last `WriteMeta` failed. A
+    /// browser that is gone or doomed needs none (and writing would make its
+    /// directory again); quiet on failure, the next try comes.
+    fn retry_meta(&mut self, uuid: &str) {
+        if !self.meta_unwritten.contains(uuid) {
+            return;
+        }
+        let meta = self
+            .browsers
+            .get(uuid)
+            .filter(|model| !model.doomed())
+            .map(BrowserModel::meta);
+        let written = match meta {
+            None => true,
+            Some(meta) => {
+                let dir = browsers::browser_dir(&self.state_dir, uuid);
+                browsers::write_meta(&dir, &meta)
+                    .inspect_err(|err| {
+                        eprintln!("kabelsalat: could not write {} again: {err}", dir.display())
+                    })
+                    .is_ok()
+            }
+        };
+        if written {
+            self.meta_unwritten.remove(uuid);
         }
     }
 

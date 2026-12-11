@@ -1252,8 +1252,9 @@ pub fn run_migration(
 /// directory with no `meta.json`: `write_meta` renames it onto `meta.json`
 /// once it is complete, so one found by the start-up scan is a write that
 /// never finished, nothing reads it, and the `meta.json` beside it (if any)
-/// is intact; removing it loses no state. A `RemoveEphemeral` must name a browser directory whose
-/// `meta.json`, re-read here, says `Ephemeral`. Removals never follow a
+/// is intact; removing it loses no state. A `RemoveEphemeral` must name a
+/// browser directory whose `meta.json`, re-read here, says `Ephemeral` and
+/// names that directory's uuid. Removals never follow a
 /// symlink: a link or a file is removed itself. A `RemoveEmptyDir` is
 /// `rmdir`, silent when the directory is not empty or gone.
 pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
@@ -1329,11 +1330,14 @@ pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
                 }
             }
             SweepStep::RemoveEphemeral(rel) => {
-                let ephemeral = browser_dir_name(rel).is_some()
+                let name = browser_dir_name(rel);
+                let ephemeral = name.is_some()
                     && below_state_dir(rel)
                     && match read_meta(&state_dir.join(rel)) {
                         MetaRead::Ok(meta) => {
-                            meta.persistence == Some(crate::browsers::PersistenceMeta::Ephemeral)
+                            name == Some(meta.uuid.as_str())
+                                && meta.persistence
+                                    == Some(crate::browsers::PersistenceMeta::Ephemeral)
                         }
                         MetaRead::Missing | MetaRead::Unreadable(_) => false,
                     };
@@ -3083,6 +3087,21 @@ mod tests {
             &[SweepStep::RemoveEphemeral(PathBuf::from(ROOT).join("e"))],
         );
         assert!(!browser.exists(), "ephemeral browser kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_never_removes_a_browser_whose_meta_names_another_uuid() {
+        let dir = tmp_dir("run-sweep-ephemeral-other-uuid");
+        let mut meta = bmeta("someone-else", None);
+        meta.persistence = Some(crate::browsers::PersistenceMeta::Ephemeral);
+        let browser = browser_with_meta(&dir, "e", None);
+        write_meta(&browser, &meta).unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveEphemeral(PathBuf::from(ROOT).join("e"))],
+        );
+        assert!(browser.join("profile/f").exists(), "browser removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
