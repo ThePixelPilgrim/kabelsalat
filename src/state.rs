@@ -2008,7 +2008,6 @@ mod tests {
         assert_eq!(PaneKind::Android.other(), PaneKind::Browser);
     }
 
-    /// A group with no pane, no browser and a hidden area.
     #[test]
     fn a_page_is_coming_while_there_is_one_its_browser_wants_to_run_or_a_spawn_waits() {
         for has_page in [false, true] {
@@ -2032,6 +2031,7 @@ mod tests {
         }
     }
 
+    /// A group with no pane, no browser and a hidden area.
     fn key_facts() -> BrowserKeyFacts {
         BrowserKeyFacts {
             has_page: false,

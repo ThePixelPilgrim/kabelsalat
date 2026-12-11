@@ -369,7 +369,8 @@ the last run have been cleaned up.
   Only offered when a baseline exists; asks for confirmation.
 - **Delete completely…** removes the profile, the baseline and the browser
   itself, after confirmation (also an old per-group profile it still waits
-  for, see above). If its directory cannot be removed, a notice names it.
+  for, see above). If a persistent browser's directory
+  cannot be moved aside, a notice names it.
 
 A lock icon on the Browser tab marks a persistent browser. **Close browser**
 stops a persistent browser but keeps its profile; `Alt+2` starts it again from
