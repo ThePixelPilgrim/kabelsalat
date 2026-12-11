@@ -298,6 +298,17 @@ rule 1.
 A group linked to a browser without `profile/` whose old directory is gone
 simply starts with a fresh profile.
 
+**An owed rename is retried before the browser starts** (added 2026-12-11,
+found in implementation review). Spawning on a linked browser that has no
+`profile/` yet while `browsers/<migrated_from>` still exists would create a
+fresh `profile/`; rule 1 would then no longer match, and the old profile would
+be migrated into a browser no group shows. So `browsers::start_step` decides
+before every start of a linked browser: `profile/` present, or the old
+directory gone → spawn; otherwise rename first, and if the rename fails the
+browser is **not** started — a notice is shown and directory, link and old
+profile stay untouched. A `CreateMeta` that fails drops its `Link` and
+`Rename` and is reported in the same single notice; the next start re-plans.
+
 **Downgrade.** An older binary never sees `browser-profiles/`; it starts fresh
 per-group profiles under `browsers/` and drops `group.browser` from
 `state.json`. Re-upgrading migrates those directories as further browsers
