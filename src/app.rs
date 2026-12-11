@@ -3971,10 +3971,11 @@ impl App {
     }
 
     /// Alt-2: a visible area → hide it, whichever pane is in front; a hidden
-    /// one → show it with the browser in front, starting the group's browser
-    /// if it has no running one (see `state::browser_key_step`): its linked
-    /// browser, or a new ephemeral one. A failed start is told by the
-    /// model's notice and leaves the area as it was.
+    /// one, or one with nothing in it → show it with the browser in front,
+    /// starting the group's browser if it has no page and none is coming
+    /// from a save's or reset's restart (see `state::browser_key_step`): its
+    /// linked browser, or a new ephemeral one. A failed start is told by the
+    /// model's notice and hides the empty area again (`settle_area`).
     fn toggle_browser(&mut self) {
         let Some(id) = self.active_group() else {
             return;
@@ -3982,8 +3983,14 @@ impl App {
         let Some(group) = self.groups.iter().find(|g| g.id == id) else {
             return;
         };
-        let has_browser = self.group_handle(group).is_some();
-        match state::browser_key_step(has_browser, group.panes_visible) {
+        let facts = state::BrowserKeyFacts {
+            has_page: self.group_handle(group).is_some(),
+            linked_wants_running: self.linked_model(group).map(BrowserModel::wants_running),
+            queued: self.pending_browser_restore.contains(&id),
+            panes_visible: group.panes_visible,
+            has_panes: group.has_panes(),
+        };
+        match state::browser_key_step(facts) {
             BrowserKeyStep::Hide => {
                 // Hiding an area whose browser is only queued cancels the
                 // spawn: nothing should come up behind the user's back.
@@ -3992,9 +3999,11 @@ impl App {
                     group.panes_visible = false;
                 }
             }
-            BrowserKeyStep::Front => {
+            BrowserKeyStep::Front | BrowserKeyStep::Show => {
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                    // The browser is open: the key brings it to the front.
+                    // The browser is open, or its page comes with the
+                    // restart of a save or reset: the key brings it to the
+                    // front.
                     group.front_pane = PaneKind::Browser;
                     group.panes_visible = true;
                 }
@@ -4008,10 +4017,9 @@ impl App {
                     group.panes_visible = true;
                 }
                 match browsers::spawn_gate(self.browser_maintenance_done) {
-                    SpawnGate::Now => {
-                        self.start_group_browser(id);
-                        self.settle_area_after_start(id);
-                    }
+                    // A failed start hides the empty area again
+                    // (`settle_area`).
+                    SpawnGate::Now => self.start_group_browser(id),
                     // Start-up maintenance may still be ending an orphan on
                     // this very profile: the spawn waits for it.
                     SpawnGate::Queue => {
@@ -4022,22 +4030,6 @@ impl App {
         }
         self.sync_pane_host();
         self.focus_panes_or_terminal();
-    }
-
-    /// After a start of group `id`'s browser: an area that holds nothing and
-    /// is not about to get the browser's page (the start failed) is hidden
-    /// again, so the next Alt-2 starts it rather than hiding nothing.
-    fn settle_area_after_start(&mut self, id: usize) {
-        let Some(group) = self.groups.iter().find(|g| g.id == id) else {
-            return;
-        };
-        let wants_running = self
-            .linked_model(group)
-            .is_some_and(BrowserModel::wants_running);
-        let visible = area_after_start(group.panes_visible, group.has_panes(), wants_running);
-        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            group.panes_visible = visible;
-        }
     }
 
     /// The user closed a group's browser: `Event::Close` to it (an ephemeral
@@ -4184,7 +4176,9 @@ impl App {
     ///    in order (`run_effect`); a synchronous effect queues its result
     ///    event. Until the queue is empty: a loop, no recursion.
     /// 3. A browser that is gone or doomed loses its group's link.
-    /// 4. The tab icons, the menus, the pane area and the CLI snapshot are
+    /// 4. The group it was linked to keeps an area with nothing in it
+    ///    marked visible only while a page is coming (`settle_area`).
+    /// 5. The tab icons, the menus, the pane area and the CLI snapshot are
     ///    refreshed.
     ///
     /// The `update()` that called this ends with the usual `save_state()`.
@@ -4211,6 +4205,7 @@ impl App {
             }
             effects = step_effects;
         }
+        let linked = self.browser_group(uuid);
         if self.browsers.get(uuid).is_none_or(BrowserModel::doomed) {
             for group in self
                 .groups
@@ -4220,7 +4215,29 @@ impl App {
                 group.browser_uuid = None;
             }
         }
+        if let Some(id) = linked {
+            self.settle_area(id, uuid);
+        }
         self.refresh_browser_ui();
+    }
+
+    /// After browser `uuid` took its events: group `id`'s area, marked
+    /// visible with nothing in it, stays so only while a page is coming
+    /// (`settled_area`). Only ever hides; focus is left alone.
+    fn settle_area(&mut self, id: usize, uuid: &str) {
+        let wants_running = self
+            .browsers
+            .get(uuid)
+            .is_some_and(BrowserModel::wants_running);
+        let queued = self.pending_browser_restore.contains(&id);
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.panes_visible = settled_area(
+                group.panes_visible,
+                group.has_panes(),
+                wants_running,
+                queued,
+            );
+        }
     }
 
     /// Show every group's browser state: the lock on the Browser tab, what
@@ -4826,7 +4843,8 @@ impl App {
 
     /// Bring one restored group's browser up — its linked browser
     /// (`Event::Start`) or, without a link, a new ephemeral one — then queue
-    /// the next. The area keeps its visibility. A group that vanished, or
+    /// the next. The area keeps its visibility; a failed start hides it
+    /// again if it is empty (`settle_area`). A group that vanished, or
     /// whose browser runs or is about to meanwhile, is simply skipped.
     fn restore_browser(&mut self, id: usize) {
         self.pending_browser_restore.retain(|&g| g != id);
@@ -4842,7 +4860,6 @@ impl App {
             self.restoring_browser = true;
             self.start_group_browser(id);
             self.restoring_browser = false;
-            self.settle_area_after_start(id);
         }
         self.sync_pane_host();
         self.queue_browser_restore();
@@ -7089,11 +7106,13 @@ fn start_failure_shown(in_restore: bool, shown: &mut bool) -> bool {
     !std::mem::replace(shown, true)
 }
 
-/// A group's area visibility after a start of its browser: an area that
-/// holds no page and gets none (the start failed, nothing restarts) is
-/// hidden. Pure.
-fn area_after_start(panes_visible: bool, has_panes: bool, wants_running: bool) -> bool {
-    panes_visible && (has_panes || wants_running)
+/// A group's area visibility once its browser has taken an event: an area
+/// that holds no page and gets none — the browser does not want to run
+/// (a failed start, a close or a failed restart during a save or reset)
+/// and no spawn is queued — is hidden, so the next Alt-2 starts the
+/// browser rather than hiding nothing. Never shows a hidden area. Pure.
+fn settled_area(panes_visible: bool, has_panes: bool, wants_running: bool, queued: bool) -> bool {
+    panes_visible && (has_panes || wants_running || queued)
 }
 
 /// The uuids of the groups whose link names a browser `has_model` does not
@@ -8914,15 +8933,22 @@ mod tests {
 
     #[test]
     fn an_area_with_a_page_or_one_coming_stays_as_it_is() {
-        assert!(area_after_start(true, true, false));
-        assert!(area_after_start(true, false, true));
-        assert!(!area_after_start(false, true, true));
-        assert!(!area_after_start(false, false, true));
+        // settled_area(panes_visible, has_panes, wants_running, queued)
+        assert!(settled_area(true, true, false, false));
+        // Saved or reset: the browser restarts by itself.
+        assert!(settled_area(true, false, true, false));
+        // A spawn queued behind start-up maintenance.
+        assert!(settled_area(true, false, false, true));
+        // Settling never shows a hidden area.
+        assert!(!settled_area(false, true, true, true));
+        assert!(!settled_area(false, false, true, false));
+        assert!(!settled_area(false, false, false, true));
     }
 
     #[test]
-    fn an_empty_area_without_a_page_coming_is_hidden_after_a_start() {
-        assert!(!area_after_start(true, false, false));
+    fn an_empty_area_without_a_page_coming_is_hidden() {
+        // A failed start, or a close or a failed restart during a save.
+        assert!(!settled_area(true, false, false, false));
     }
 
     #[test]
