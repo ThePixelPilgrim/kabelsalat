@@ -17,7 +17,8 @@ use crate::android::{self, Android};
 use crate::autostart;
 use crate::browser::{self, Browser, BrowserParts, CapturedFrame, LivePids};
 use crate::browsers::{
-    self, BrowserModel, Effect, Event, MenuEntry, SpawnGate, Token, TokenSource, UserAction,
+    self, BrowserModel, Effect, Event, HomeChoice, MenuEntry, RunState, SpawnGate, Token,
+    TokenSource, UserAction,
 };
 use crate::claude;
 use crate::cli::{ANDROID_ENV_KEYS, CDP_ENV_KEYS};
@@ -4141,8 +4142,9 @@ impl App {
     /// one, or one with nothing in it → show it with the home selected,
     /// starting the group's browser if it has no page and none is coming
     /// from a save's or reset's restart (see `state::browser_key_step`): its
-    /// linked browser, or a new ephemeral one. A failed start is told by the
-    /// model's notice and hides the empty area again (`settle_area`).
+    /// linked browser, or one `home_choice` adopts or creates (`start_home`).
+    /// A failed start is told by the model's notice and hides the empty area
+    /// again (`settle_areas`).
     fn toggle_browser(&mut self) {
         let Some(id) = self.active_group() else {
             return;
@@ -4176,8 +4178,8 @@ impl App {
                     group.panes_visible = true;
                 }
             }
-            // Both start the home through `start_group_browser`: the linked
-            // browser (`Start`), or a new one (`Create`).
+            // Both start the home through `start_home`: the linked browser
+            // (`Start`), or one `home_choice` adopts or creates (`Create`).
             BrowserKeyStep::Start | BrowserKeyStep::Create => {
                 // The area opens now with the home selected; its page comes
                 // with the spawn — now, or when a queued start, a stop or a
@@ -4189,7 +4191,7 @@ impl App {
                 match browsers::spawn_gate(self.browser_maintenance_done) {
                     // A failed start hides the empty area again
                     // (`settle_area`).
-                    SpawnGate::Now => self.start_group_browser(id),
+                    SpawnGate::Now => self.start_home(id, true),
                     // Start-up maintenance may still be ending an orphan on
                     // this very profile: the spawn waits for it.
                     SpawnGate::Queue => {
@@ -4283,14 +4285,7 @@ impl App {
     /// every other group keeps what it shows.
     fn open_selections(&mut self, opened: &PaneKind) {
         let acting: Vec<usize> = match opened {
-            PaneKind::Browser(uuid) => {
-                let homes: Vec<(usize, Option<&str>)> = self
-                    .groups
-                    .iter()
-                    .map(|g| (g.id, g.browser_uuid.as_deref()))
-                    .collect();
-                state::home_groups(&homes, uuid)
-            }
+            PaneKind::Browser(uuid) => self.home_groups(uuid),
             PaneKind::Android => self
                 .groups
                 .iter()
@@ -4303,35 +4298,82 @@ impl App {
         }
     }
 
-    /// Start group `id`'s browser: its linked browser (`Event::Start`), or a
-    /// new ephemeral one named after the group, which the group then links
-    /// (`BrowserModel::create`). A link to a browser without a model is no
-    /// browser and is replaced.
-    fn start_group_browser(&mut self, id: usize) {
+    /// Bring group `id`'s home browser up. A group with a home starts it
+    /// (`Event::Start`) if it is stopped. A group without one (a link to a
+    /// browser without a model is none) gets one by `browsers::home_choice`:
+    /// - `Adopt`: the group links that persistent browser; a stopped one is
+    ///   started, a ready one's endpoint goes into the group's sessions at
+    ///   once, a starting one publishes it to every home group when ready;
+    /// - `Create`: a new ephemeral browser of the chosen name, with the
+    ///   group as its origin, which the group links (`BrowserModel::create`).
+    ///
+    /// `interactive` (Alt-2): the group selects its home. A quiet start (the
+    /// CLI, a restore) leaves the selection to `open_selections`.
+    fn start_home(&mut self, id: usize, interactive: bool) {
         let Some(group) = self.groups.iter().find(|g| g.id == id) else {
             return;
         };
-        if let Some(uuid) = group
+        let linked = group
             .browser_uuid
             .clone()
-            .filter(|uuid| self.browsers.contains_key(uuid))
-        {
-            self.browser_event(&uuid, Event::Start);
-            return;
+            .filter(|uuid| self.browsers.contains_key(uuid));
+        let uuid = match linked {
+            Some(uuid) => uuid,
+            None => {
+                let candidates = browsers::home_candidates(&self.browsers);
+                match browsers::home_choice(&group.name, &candidates) {
+                    HomeChoice::Adopt(uuid) => uuid,
+                    HomeChoice::Create(name) => {
+                        self.create_home(id, name, interactive);
+                        return;
+                    }
+                }
+            }
+        };
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.browser_uuid = Some(uuid.clone());
+            if interactive {
+                group.selected = Some(PaneKind::Browser(uuid.clone()));
+            }
         }
+        let Some(model) = self.browsers.get(&uuid) else {
+            return;
+        };
+        match model.run_state() {
+            RunState::Stopped => self.browser_event(&uuid, Event::Start),
+            // Adopted while ready: no `PublishEndpoint` comes for this group.
+            RunState::Ready(endpoint) => {
+                self.cdp_env_set(id, &endpoint.url());
+                self.refresh_browser_ui();
+            }
+            // Its `PublishEndpoint` reaches the group as a home group.
+            RunState::Coming => self.refresh_browser_ui(),
+            // `home_choice` adopts no doomed browser, and a doomed one is
+            // nobody's home (`browser_run`).
+            RunState::Going => {}
+        }
+    }
+
+    /// A new ephemeral browser named `name` as group `id`'s home, with the
+    /// group as its origin (`BrowserModel::create`).
+    fn create_home(&mut self, id: usize, name: String, interactive: bool) {
+        let Some(group) = self.groups.iter_mut().find(|g| g.id == id) else {
+            return;
+        };
         let identity = browsers::Identity {
             uuid: state::new_uuid(),
-            name: group.name.clone(),
+            name,
             origin_group: Some(group.uuid.clone()),
             migrated_from: None,
             binary: None,
             port: None,
         };
         let uuid = identity.uuid.clone();
-        let (model, effects) = BrowserModel::create(identity, &mut self.tokens);
-        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            group.browser_uuid = Some(uuid.clone());
+        group.browser_uuid = Some(uuid.clone());
+        if interactive {
+            group.selected = Some(PaneKind::Browser(uuid.clone()));
         }
+        let (model, effects) = BrowserModel::create(identity, &mut self.tokens);
         let mut queue = VecDeque::new();
         let effects = self.commit_browser(&uuid, None, model, effects, &mut queue);
         self.browser_run(&uuid, queue, effects);
@@ -4396,9 +4438,12 @@ impl App {
     ///    result back (or drop it: the browser is gone) and run its effects
     ///    in order (`run_effect`); a synchronous effect queues its result
     ///    event. Until the queue is empty: a loop, no recursion.
-    /// 3. A browser that is gone or doomed loses its group's link.
-    /// 4. The group it was linked to keeps an area with nothing in it
-    ///    marked visible only while a page is coming (`settle_area`).
+    /// 3. A browser that is gone or doomed is nobody's home any more: every
+    ///    group linking it loses the link and the endpoint in its sessions.
+    ///    One that will not come back by itself gives up its restart slot
+    ///    and the selections kept for its restart (`state::restart_given_up`).
+    /// 4. Every group keeps an area with nothing in it marked visible only
+    ///    while a page is coming (`settle_areas`).
     /// 5. The tab icons, the menus, the pane area and the CLI snapshot are
     ///    refreshed.
     ///
@@ -4436,14 +4481,32 @@ impl App {
         }
         self.retry_meta(uuid);
         if self.browsers.get(uuid).is_none_or(BrowserModel::doomed) {
-            for group in self
+            // Nobody's home any more: each home group's sessions lose the
+            // endpoint (idempotent after the model's `UnpublishEndpoint`).
+            let cleared: Vec<usize> = self
                 .groups
                 .iter_mut()
                 .filter(|g| g.browser_uuid.as_deref() == Some(uuid))
-            {
-                group.browser_uuid = None;
+                .map(|g| {
+                    g.browser_uuid = None;
+                    g.id
+                })
+                .collect();
+            for id in cleared {
+                self.cdp_env_unset(id);
             }
+        }
+        // A browser that will not come back by itself (gone, doomed, or a
+        // save's or reset's restart failed and left it stopped) gives up its
+        // strip position and the selections kept for its restart.
+        let kind = PaneKind::Browser(uuid.to_string());
+        let wants_running = self
+            .browsers
+            .get(uuid)
+            .is_some_and(BrowserModel::wants_running);
+        if state::restart_given_up(wants_running, self.panes.page(&kind).is_some()) {
             self.restart_slots.remove(uuid);
+            self.close_selections(&kind, false);
         }
         self.settle_areas();
         self.refresh_browser_ui();
@@ -4558,12 +4621,15 @@ impl App {
     }
     // lifecycle:end
 
-    /// The group linking browser `uuid`, if any: none or one.
-    fn browser_group(&self, uuid: &str) -> Option<usize> {
-        self.groups
+    /// The groups whose home is browser `uuid` (`state::home_groups`): the
+    /// ones whose sessions get its endpoint.
+    fn home_groups(&self, uuid: &str) -> Vec<usize> {
+        let homes: Vec<(usize, Option<&str>)> = self
+            .groups
             .iter()
-            .find(|g| g.browser_uuid.as_deref() == Some(uuid))
-            .map(|g| g.id)
+            .map(|g| (g.id, g.browser_uuid.as_deref()))
+            .collect();
+        state::home_groups(&homes, uuid)
     }
 
     /// `Effect::Spawn`: launch Chromium on the browser's `profile/` (after a
@@ -4579,10 +4645,23 @@ impl App {
         port: Option<u16>,
         binary: Option<String>,
     ) -> Event {
-        let group_id = self.browser_group(uuid);
-        let default_url = group_id
-            .and_then(|id| self.groups.iter().find(|g| g.id == id))
-            .and_then(|g| g.default_url.clone());
+        // The default URL of its first home group with one, else of its
+        // origin group.
+        let origin = self
+            .browsers
+            .get(uuid)
+            .and_then(|model| model.id().origin_group.clone());
+        let homes = self.home_groups(uuid);
+        let default_url = self
+            .groups
+            .iter()
+            .filter(|g| homes.contains(&g.id))
+            .chain(
+                self.groups
+                    .iter()
+                    .filter(|g| origin.as_deref() == Some(g.uuid.as_str())),
+            )
+            .find_map(|g| g.default_url.clone());
         let result = browser::spawn_existing(&self.state_dir, uuid, |profile| {
             Browser::spawn(
                 profile,
@@ -4756,22 +4835,27 @@ impl App {
         }
     }
 
-    /// `Effect::PublishEndpoint`: the endpoint into the linked group's
-    /// sessions; nothing without a group.
+    /// `Effect::PublishEndpoint`: the endpoint into the sessions of every
+    /// group whose home the browser is (a remote group's are skipped in
+    /// `cdp_env_set`); nothing for a browser that is nobody's home.
     fn exec_publish_endpoint(&self, uuid: &str) {
-        let url = self
+        let Some(url) = self
             .browsers
             .get(uuid)
             .and_then(BrowserModel::endpoint)
-            .map(browsers::CdpEndpoint::url);
-        if let (Some(id), Some(url)) = (self.browser_group(uuid), url) {
+            .map(browsers::CdpEndpoint::url)
+        else {
+            return;
+        };
+        for id in self.home_groups(uuid) {
             self.cdp_env_set(id, &url);
         }
     }
 
-    /// `Effect::UnpublishEndpoint`: idempotent; nothing without a group.
+    /// `Effect::UnpublishEndpoint`: out of every home group's sessions;
+    /// idempotent.
     fn exec_unpublish_endpoint(&self, uuid: &str) {
-        if let Some(id) = self.browser_group(uuid) {
+        for id in self.home_groups(uuid) {
             self.cdp_env_unset(id);
         }
     }
@@ -5191,8 +5275,8 @@ impl App {
         cancel_queued_spawn(&mut self.pending_browser_restore, id)
     }
 
-    /// Bring one restored group's browser up — its linked browser
-    /// (`Event::Start`) or, without a link, a new ephemeral one — then queue
+    /// Bring one restored group's home up (`start_home`, quiet) — its linked
+    /// browser, or one `home_choice` adopts or creates — then queue
     /// the next. The area keeps its visibility; a failed start hides it
     /// again if it is empty (`settle_area`). A group that vanished, or
     /// whose browser runs or is about to meanwhile, is simply skipped.
@@ -5211,7 +5295,7 @@ impl App {
             // One dialog for the whole start-up batch, however many groups
             // fail; a start the user asked for always reports its failure.
             self.restoring_browser = plan.batch;
-            self.start_group_browser(id);
+            self.start_home(id, false);
             self.restoring_browser = false;
         }
         self.browser_restore_error_shown = restore_failure_shown_after(
@@ -5437,7 +5521,7 @@ impl App {
         let other_open = !self.panes.is_empty();
         let active = self.active_group() == Some(id);
         match browsers::spawn_gate(self.browser_maintenance_done) {
-            SpawnGate::Now => self.start_group_browser(id),
+            SpawnGate::Now => self.start_home(id, false),
             // Start-up maintenance first; the browser comes up with the
             // restores, quietly, the area decided now as it would be then.
             SpawnGate::Queue => {
@@ -6189,10 +6273,11 @@ impl App {
         self.rebuild_list();
     }
 
-    /// Drop every group that has no tabs left. A pruned group's linked
-    /// browser hears `Event::OriginRemoved` first (an ephemeral one ends, a
-    /// persistent one is stopped and kept without a group), then the link
-    /// goes with the group. A pruned group that owns Android has it closed
+    /// Drop every group that has no tabs left. Every browser whose origin is
+    /// a pruned group hears `Event::OriginRemoved` first: one a remaining
+    /// group uses (home or selection) is kept running without an origin;
+    /// otherwise an ephemeral one ends and a persistent one is stopped and
+    /// kept. Then the pruned groups' links go with them. A pruned group that owns Android has it closed
     /// first (`close_android`), so its page leaves the global host.
     fn prune_empty_groups(&mut self) {
         let live: HashSet<usize> = self.tabs.iter().map(|t| t.group).collect();
@@ -6210,17 +6295,32 @@ impl App {
         for id in owners {
             self.close_android(id);
         }
-        // What happens to each browser is its model's to say; a running
-        // one is stopped off the GTK thread. Nothing here waits on a
-        // Chromium.
-        let links: Vec<String> = self
+        // Every browser whose origin is a pruned group loses it, kept when
+        // a remaining group uses it as its home or selection
+        // (`state::origin_removals`). What happens to each is its model's to
+        // say; one no one uses is stopped off the GTK thread. Nothing here
+        // waits on a Chromium.
+        let pruned: Vec<&str> = self
             .groups
             .iter()
             .filter(|g| !live.contains(&g.id))
-            .filter_map(|g| g.browser_uuid.clone())
+            .map(|g| g.uuid.as_str())
             .collect();
-        for uuid in links {
-            self.browser_event(&uuid, Event::OriginRemoved { keep: false });
+        let mut origins: Vec<(&str, Option<&str>)> = self
+            .browsers
+            .iter()
+            .map(|(uuid, model)| (uuid.as_str(), model.id().origin_group.as_deref()))
+            .collect();
+        origins.sort_unstable();
+        let remaining: Vec<(Option<&str>, Option<&PaneKind>)> = self
+            .groups
+            .iter()
+            .filter(|g| live.contains(&g.id))
+            .map(|g| (g.browser_uuid.as_deref(), g.selected.as_ref()))
+            .collect();
+        let removals = state::origin_removals(&pruned, &origins, &remaining);
+        for (uuid, keep) in removals {
+            self.browser_event(&uuid, Event::OriginRemoved { keep });
         }
         // Group ids are reused: a pruned group's queued spawn must not come
         // up in the next group that gets its id.

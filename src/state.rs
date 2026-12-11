@@ -937,6 +937,31 @@ pub fn in_use_elsewhere(uuid: &str, groups: &[(Option<&str>, Option<&PaneKind>)]
     })
 }
 
+/// What a prune tells the browsers: every browser whose origin is one of
+/// the `pruned` group uuids, in the order of `origins` (`(uuid, origin)`),
+/// with whether it is kept — `in_use_elsewhere` over the `remaining`
+/// groups' homes and selections. A browser of another origin, even a pruned
+/// group's adopted home, hears nothing: its origin is not gone. Pure.
+pub fn origin_removals(
+    pruned: &[&str],
+    origins: &[(&str, Option<&str>)],
+    remaining: &[(Option<&str>, Option<&PaneKind>)],
+) -> Vec<(String, bool)> {
+    origins
+        .iter()
+        .filter(|(_, origin)| origin.is_some_and(|origin| pruned.contains(&origin)))
+        .map(|(uuid, _)| (uuid.to_string(), in_use_elsewhere(uuid, remaining)))
+        .collect()
+}
+
+/// Whether a browser's restart slot, and the selections kept for its
+/// restart, are given up: it no longer wants to run — it is gone, doomed,
+/// or a save's or reset's restart failed and left it stopped — and has no
+/// page in the host. Pure.
+pub fn restart_given_up(wants_running: bool, page_open: bool) -> bool {
+    !wants_running && !page_open
+}
+
 /// One browser start of the start-up restore.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreStart {
@@ -2404,6 +2429,52 @@ mod tests {
         ));
         // An Android selection is not a browser.
         assert!(!in_use_elsewhere("b", &[(None, Some(&PaneKind::Android))]));
+    }
+
+    #[test]
+    fn a_prune_tells_every_browser_of_a_pruned_origin_whether_it_is_kept() {
+        let b = browser("sel");
+        let origins = [
+            // Of a pruned origin, a remaining group's home: kept.
+            ("home", Some("gone")),
+            // Of a pruned origin, a remaining group's selection: kept.
+            ("sel", Some("gone")),
+            // Of a pruned origin, used by no remaining group: not kept.
+            ("idle", Some("gone")),
+            // Of the other pruned origin.
+            ("idle2", Some("gone2")),
+            // Of a remaining origin (say, the pruned group's adopted home):
+            // its origin is not gone, it hears nothing.
+            ("adopted", Some("stays")),
+            // Without an origin.
+            ("none", None),
+        ];
+        let remaining = [(Some("home"), None), (None, Some(&b))];
+        assert_eq!(
+            origin_removals(&["gone", "gone2"], &origins, &remaining),
+            vec![
+                ("home".to_string(), true),
+                ("sel".to_string(), true),
+                ("idle".to_string(), false),
+                ("idle2".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            origin_removals(&[], &origins, &remaining),
+            Vec::<(String, bool)>::new()
+        );
+    }
+
+    #[test]
+    fn a_restart_is_given_up_once_the_browser_no_longer_wants_to_run_without_a_page() {
+        // A save's or reset's restart under way: its slot and selections stay.
+        assert!(!restart_given_up(true, false));
+        // Back with its page.
+        assert!(!restart_given_up(true, true));
+        // The restart failed (stopped), or the browser is gone or doomed.
+        assert!(restart_given_up(false, false));
+        // A page still in the host is not given up.
+        assert!(!restart_given_up(false, true));
     }
 
     fn restore_state(open_browsers: Option<&[&str]>) -> SavedState {

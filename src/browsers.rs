@@ -2470,6 +2470,24 @@ pub fn home_choice(group_name: &str, browsers: &[HomeCandidate]) -> HomeChoice {
     }
 }
 
+/// The candidates [`home_choice`] looks at: every browser with a model,
+/// sorted by uuid so the choice is deterministic. Pure.
+pub fn home_candidates<'a>(
+    models: impl IntoIterator<Item = (&'a String, &'a BrowserModel)>,
+) -> Vec<HomeCandidate> {
+    let mut candidates: Vec<HomeCandidate> = models
+        .into_iter()
+        .map(|(uuid, model)| HomeCandidate {
+            uuid: uuid.clone(),
+            name: model.id().name.clone(),
+            persistent: matches!(model, BrowserModel::Persistent { .. }),
+            doomed: model.doomed(),
+        })
+        .collect();
+    candidates.sort_by(|a, b| a.uuid.cmp(&b.uuid));
+    candidates
+}
+
 /// A stopped persistent browser in the `+` menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartEntry {
@@ -7093,6 +7111,36 @@ mod tests {
             persistent,
             doomed,
         }
+    }
+
+    #[test]
+    fn home_candidates_are_every_model_by_uuid_with_its_kind_and_doom() {
+        let with = |uuid: &str, name: &str| Identity {
+            uuid: uuid.into(),
+            ..named(name)
+        };
+        let models: std::collections::HashMap<String, BrowserModel> = [
+            p_model(with("c", "web"), Baseline::None, ready()),
+            e_model(with("a", "web"), e_ready()),
+            p_model(
+                with("b", "doc"),
+                Baseline::None,
+                stopping(AfterStop::Delete),
+            ),
+            p_model(with("d", "x"), Baseline::None, PersistentLife::Stopped),
+        ]
+        .into_iter()
+        .map(|model| (model.id().uuid.clone(), model))
+        .collect();
+        assert_eq!(
+            home_candidates(&models),
+            vec![
+                candidate("a", "web", false, false),
+                candidate("b", "doc", true, true),
+                candidate("c", "web", true, false),
+                candidate("d", "x", true, false),
+            ]
+        );
     }
 
     #[test]
