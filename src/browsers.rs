@@ -2123,13 +2123,29 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Whether `line` holds `keyword` as a whole word (no identifier character
+/// right before or after it).
+#[cfg(test)]
+fn has_keyword(line: &str, keyword: &str) -> bool {
+    let ident = |c: char| c.is_alphanumeric() || c == '_';
+    line.match_indices(keyword).any(|(at, _)| {
+        let before = line[..at].chars().next_back();
+        let after = line[at + keyword.len()..].chars().next();
+        !before.is_some_and(ident) && !after.is_some_and(ident)
+    })
+}
+
 /// The violations of the lifecycle rules in `src`: every region between a
 /// `// lifecycle:begin` and a `// lifecycle:end` line must not contain a
-/// tuple match (`match (` or `match(`), `matches!`, `if let`, `while let`, a
-/// let-chain (`&& let`) or `let … else`. A source
-/// without a region, or with an unbalanced marker, is a violation too.
-/// Clippy rejects the catch-all arms; this catches what it misses. The
-/// needles are assembled from halves so this function never matches itself.
+/// tuple match (`match (` or `match(`), `matches!`, `if let`, `while let` or
+/// a let-chain (`&& let`), and no line of it that is not a `//` comment may
+/// hold the keyword `if` or `else` (a whole word: plain `if`/`else`, every
+/// `let … else`, also rustfmt's split one). A source without a region, or
+/// with an unbalanced marker, is a violation too. Clippy rejects the
+/// catch-all arms; this is a line-based tripwire for the rest, not a proof
+/// (a keyword in a string literal counts, one after a trailing `//` too).
+/// The needles are assembled from halves so this function never matches
+/// itself.
 #[cfg(test)]
 pub(crate) fn lifecycle_violations(src: &str) -> Result<(), Vec<String>> {
     const BEGIN: &str = concat!("// lifecycle", ":begin");
@@ -2159,14 +2175,19 @@ pub(crate) fn lifecycle_violations(src: &str) -> Result<(), Vec<String>> {
             }
             regions += 1;
         } else if open.is_some() {
-            for needle in NEEDLES {
-                if line.contains(needle) {
-                    violations.push(format!("line {number}: `{needle}` in {trimmed}"));
-                }
-            }
-            if trimmed.starts_with(concat!("l", "et ")) && trimmed.ends_with(concat!("el", "se {"))
-            {
-                violations.push(format!("line {number}: let-else in {trimmed}"));
+            let code = !trimmed.starts_with("//");
+            let found: Vec<String> = NEEDLES
+                .into_iter()
+                .filter(|needle| line.contains(needle))
+                .chain(
+                    [concat!("i", "f"), concat!("el", "se")]
+                        .into_iter()
+                        .filter(|keyword| code && has_keyword(line, keyword)),
+                )
+                .map(|hit| format!("`{hit}`"))
+                .collect();
+            if !found.is_empty() {
+                violations.push(format!("line {number}: {} in {trimmed}", found.join(", ")));
             }
         }
     }
@@ -2220,18 +2241,62 @@ mod tests {
 
     #[test]
     fn every_needle_inside_a_region_is_a_violation() {
+        // One violation per line, naming the needle it is there for.
         let bodies = [
-            concat!("    mat", "ch (a, b) {"),
-            concat!("    mat", "ches!(x, A)"),
-            concat!("    if l", "et Some(x) = y {"),
-            concat!("    while l", "et Some(x) = y {"),
-            concat!("    l", "et Some(x) = y el", "se {"),
-            concat!("    if ready && l", "et Some(x) = y {"),
-            concat!("    mat", "ch(a, b) {"),
+            (concat!("    mat", "ch (a, b) {"), concat!("`mat", "ch (`")),
+            (
+                concat!("    mat", "ches!(x, A)"),
+                concat!("`mat", "ches!(`"),
+            ),
+            (
+                concat!("    if l", "et Some(x) = y {"),
+                concat!("`if l", "et `"),
+            ),
+            (
+                concat!("    while l", "et Some(x) = y {"),
+                concat!("`while l", "et `"),
+            ),
+            (
+                concat!("    l", "et Some(x) = y el", "se {"),
+                concat!("`el", "se`"),
+            ),
+            (
+                concat!("    if ready && l", "et Some(x) = y {"),
+                concat!("`&& l", "et `"),
+            ),
+            (concat!("    mat", "ch(a, b) {"), concat!("`mat", "ch(`")),
+            (concat!("    i", "f ready {"), concat!("`i", "f`")),
+            (concat!("    x = i", "f ready"), concat!("`i", "f`")),
+            (concat!("    } el", "se {"), concat!("`el", "se`")),
+            (concat!("    }el", "se{"), concat!("`el", "se`")),
+            (
+                concat!("    l", "et Some(x) = y el", "se { return };"),
+                concat!("`el", "se`"),
+            ),
+            // rustfmt's split let-else: the `else` line alone.
+            (
+                concat!("    let Some(x) = y\n    el", "se {"),
+                concat!("`el", "se`"),
+            ),
         ];
-        for body in bodies {
+        for (body, needle) in bodies {
             let violations = lifecycle_violations(&region(body)).unwrap_err();
             assert_eq!(violations.len(), 1, "{body}: {violations:?}");
+            assert!(violations[0].contains(needle), "{body}: {violations:?}");
+        }
+    }
+
+    #[test]
+    fn if_and_else_count_only_as_keywords_outside_comments() {
+        let bodies = [
+            concat!("    // i", "f this, el", "se that"),
+            concat!("    /// i", "f this, el", "se that"),
+            "    let diff = a - b;",
+            "    let elsewhere = verify(x);",
+            "    modified_if_needed(x);",
+        ];
+        for body in bodies {
+            assert_eq!(lifecycle_violations(&region(body)), Ok(()), "{body}");
         }
     }
 
