@@ -2446,11 +2446,11 @@ impl SimpleComponent for App {
             }
         }
         // One shared SIGTERM deadline for all of them: serial teardown cost
-        // `n * TERM_GRACE` of frozen UI, this costs at most TERM_GRACE however
+        // `n * the grace` of frozen UI, this costs at most the grace however
         // many browsers there are. `Keep` preserves every profile for restore.
         browser::shutdown_all(
             self.groups.iter_mut().filter_map(|g| g.browser.as_mut()),
-            browser::TERM_GRACE,
+            browser::BLOCKING_TERM_GRACE,
             ProfileDisposition::Keep,
         );
         // Android's display dies with this process, so its session is
@@ -5121,15 +5121,15 @@ impl App {
         }
         // One shared SIGTERM deadline for all doomed browsers. Dropping the
         // groups below would tear each one down serially instead, costing
-        // `k * TERM_GRACE` of frozen UI when k groups empty at once; this
-        // costs at most TERM_GRACE. `shutdown_all` leaves each `Browser`
+        // `k * the grace` of frozen UI when k groups empty at once; this
+        // costs at most the grace. `shutdown_all` leaves each `Browser`
         // already torn down, so the later `Drop` is a no-op.
         browser::shutdown_all(
             self.groups
                 .iter_mut()
                 .filter(|g| !live.contains(&g.id))
                 .filter_map(|g| g.browser.as_mut()),
-            browser::TERM_GRACE,
+            browser::BLOCKING_TERM_GRACE,
             ProfileDisposition::Remove,
         );
         self.groups.retain(|g| live.contains(&g.id));

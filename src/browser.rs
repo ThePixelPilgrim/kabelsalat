@@ -10,6 +10,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use klamottenkiste::WaylandPane;
@@ -61,14 +62,21 @@ const DEFAULT_PREFERENCES: &str = r#"{
 }
 "#;
 
-/// How long Chromium gets to exit after `SIGTERM` before it is `SIGKILL`ed.
+/// How long Chromium gets to exit after `SIGTERM` before its process group is
+/// `SIGKILL`ed: long enough to flush cookies and the session file.
 ///
-/// This is spent blocking on the GTK main thread, so it is deliberately short:
-/// long enough for Chromium to flush its session file and drop the profile's
-/// `SingletonLock`, short enough to be invisible in the UI.
-pub const TERM_GRACE: Duration = Duration::from_millis(300);
+/// Only ever waited out off the GTK thread ([`stop_in_background`]) or at app
+/// exit ([`stop_all_at_exit`]), where the window is closing anyway.
+pub const BROWSER_STOP_GRACE: Duration = Duration::from_secs(3);
 
-/// Poll interval while waiting out [`TERM_GRACE`].
+/// The old 300 ms grace, kept only for the callers that still block the GTK
+/// thread (`Browser::teardown`, `shutdown_all` from app exit and
+/// `prune_empty_groups`): giving them [`BROWSER_STOP_GRACE`] would freeze the
+/// UI for 3 s. Temporary: Task 3 moves those callers to the non-blocking
+/// helpers and removes this constant.
+pub const BLOCKING_TERM_GRACE: Duration = Duration::from_millis(300);
+
+/// Poll interval while waiting out a grace period.
 const TERM_POLL: Duration = Duration::from_millis(5);
 
 /// Prefix of the temporary name a profile is renamed to before it is deleted
@@ -312,7 +320,7 @@ impl Browser {
             // the user wanted, not on a welcome flow.
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            // Teardown gives Chromium `TERM_GRACE` and then kills it, so it usually
+            // Teardown gives Chromium `BLOCKING_TERM_GRACE` and then kills it, so it usually
             // records an unclean exit and offers to restore pages on the next start.
             // That prompt is an artefact of how this app stops it, not something the
             // user did — and `--restore-last-session` already brings the tabs back.
@@ -427,7 +435,7 @@ impl Browser {
     /// Idempotent, and the first call decides the disposition `Drop` obeys.
     ///
     /// Order matters and is guaranteed: the child is asked to exit (`SIGTERM`,
-    /// then `SIGKILL` after [`TERM_GRACE`]) and reaped *before* the pane — i.e.
+    /// then `SIGKILL` after [`BLOCKING_TERM_GRACE`]) and reaped *before* the pane — i.e.
     /// the compositor it renders into — is closed.
     ///
     /// With [`ProfileDisposition::Remove`] the profile directory is renamed out
@@ -437,7 +445,7 @@ impl Browser {
         if !self.torn_down {
             self.torn_down = true;
             self.disposition = disposition;
-            terminate_child(&mut self.child, TERM_GRACE);
+            terminate_child(&mut self.child, BLOCKING_TERM_GRACE);
         }
         // `close()` is idempotent and infallible upstream.
         self.pane.close();
@@ -695,6 +703,280 @@ pub fn terminate_child(child: &mut Child, grace: Duration) {
     kill_group_remnants(pid);
 }
 
+/// The pids of every browser child not yet reaped. `spawn` inserts the pid
+/// (= the process group id); it is removed only after the child has been
+/// reaped, so a pid in here cannot have been reused.
+#[derive(Clone, Default, Debug)]
+pub struct LivePids(Arc<Mutex<HashSet<u32>>>);
+
+impl LivePids {
+    /// The set, recovering a poisoned lock instead of panicking: the set of
+    /// pids stays meaningful whatever a panicking holder was doing.
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn insert(&self, pid: u32) {
+        self.set().insert(pid);
+    }
+
+    pub fn remove(&self, pid: u32) {
+        self.set().remove(&pid);
+    }
+
+    pub fn snapshot(&self) -> Vec<u32> {
+        self.set().iter().copied().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set().is_empty()
+    }
+}
+
+/// Stop a browser's Chromium off the calling thread: a worker
+/// (`kabelsalat-browser-stop`) runs [`terminate_child`] with
+/// [`BROWSER_STOP_GRACE`], removes the pid from `pids`, deletes `trash` (the
+/// profile already moved aside, if any) and then calls `done`.
+///
+/// If the thread cannot be spawned, the stop happens here without any grace
+/// ([`stop_without_thread`]); the caller is never blocked by a wait.
+pub fn stop_in_background(
+    child: Child,
+    trash: Option<PathBuf>,
+    pids: LivePids,
+    done: impl FnOnce() + Send + 'static,
+) {
+    stop_in_background_with(child, trash, pids, BROWSER_STOP_GRACE, done);
+}
+
+/// Everything a stop worker owns.
+struct StopJob<F> {
+    child: Child,
+    trash: Option<PathBuf>,
+    pids: LivePids,
+    done: F,
+}
+
+/// [`stop_in_background`] with the grace as a parameter, so tests need not
+/// sit out [`BROWSER_STOP_GRACE`].
+fn stop_in_background_with<F>(
+    child: Child,
+    trash: Option<PathBuf>,
+    pids: LivePids,
+    grace: Duration,
+    done: F,
+) where
+    F: FnOnce() + Send + 'static,
+{
+    // `Builder::spawn` drops its closure on failure, and the child with it.
+    // The job therefore sits in a shared slot, so the fallback below can take
+    // it back.
+    let slot = Arc::new(Mutex::new(Some(StopJob {
+        child,
+        trash,
+        pids,
+        done,
+    })));
+    let worker_slot = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("kabelsalat-browser-stop".to_string())
+        .spawn(move || {
+            let job = worker_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(mut job) = job {
+                stop_and_clean(&mut job.child, job.trash.as_deref(), &job.pids, grace);
+                (job.done)();
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("kabelsalat: could not start the browser stop thread ({err}); killing it now");
+        let job = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(job) = job {
+            stop_without_thread(job.child, job.trash, &job.pids, job.done);
+        }
+    }
+}
+
+/// The fallback when no stop worker can be spawned: `SIGKILL` the group,
+/// reap, delete `trash`, call `done`. Waits out no grace, so it is fit for the
+/// GTK thread.
+fn stop_without_thread<F: FnOnce()>(
+    mut child: Child,
+    trash: Option<PathBuf>,
+    pids: &LivePids,
+    done: F,
+) {
+    stop_and_clean(&mut child, trash.as_deref(), pids, Duration::ZERO);
+    done();
+}
+
+/// Terminate and reap `child` within `grace`, then drop its pid from `pids`
+/// and delete `trash`. In that order: the pid leaves the registry only once
+/// reaped, and the profile is deleted only once nothing writes to it.
+fn stop_and_clean(child: &mut Child, trash: Option<&Path>, pids: &LivePids, grace: Duration) {
+    let pid = child.id();
+    terminate_child(child, grace);
+    pids.remove(pid);
+    if let Some(trash) = trash
+        && let Err(err) = remove_profile(trash)
+    {
+        eprintln!(
+            "kabelsalat: could not remove browser profile {}: {err}",
+            trash.display()
+        );
+    }
+}
+
+/// A browser whose leader has already exited: reap it and `SIGKILL` what is
+/// left of its process group (`terminate_child` with a zero grace, which does
+/// not block), then drop the pid from `pids`.
+pub fn reap_dead(mut child: Child, pids: &LivePids) {
+    let pid = child.id();
+    terminate_child(&mut child, Duration::ZERO);
+    pids.remove(pid);
+}
+
+/// The never-blocking stop for `Drop`: `SIGKILL` the group, `try_wait` once,
+/// drop the pid from `pids`. Deletes nothing.
+pub fn kill_now(child: &mut Child, pids: &LivePids) {
+    let pid = child.id();
+    #[cfg(unix)]
+    signal_group(pid as libc::pid_t, libc::SIGKILL);
+    let _ = child.kill();
+    let _ = child.try_wait();
+    pids.remove(pid);
+}
+
+/// App exit, the one place that blocks: `SIGTERM` `children` and wait for them
+/// against one shared deadline ([`terminate_children`]), then wait until
+/// `pids` is empty or that same deadline has passed — which covers children a
+/// stop worker still holds — and `SIGKILL` the groups left in it.
+pub fn stop_all_at_exit(mut children: Vec<Child>, pids: &LivePids, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    let ids: Vec<u32> = children.iter().map(Child::id).collect();
+    {
+        let mut refs: Vec<&mut Child> = children.iter_mut().collect();
+        terminate_children(&mut refs, grace);
+    }
+    for id in ids {
+        pids.remove(id);
+    }
+    while !pids.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(TERM_POLL);
+    }
+    // Still registered means a worker has not reaped it yet, so the pid (=
+    // its group id) cannot have been reused. The worker reaps it once dead.
+    #[cfg(unix)]
+    for pid in pids.snapshot() {
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            signal_group(pid, libc::SIGKILL);
+        }
+    }
+}
+
+/// End the Chromiums a previous app instance left running on `profiles`.
+///
+/// Each entry is a profile directory and the paths that count as its
+/// `--user-data-dir`. The owner named by `<profile>/SingletonLock` is ended if
+/// [`crate::browsers::lock_owner`] says it is ours: `SIGTERM` to every owner's
+/// process group, one shared `grace` for them to go, `SIGKILL` for the rest.
+/// Blocks up to `grace`; call it off the GTK thread.
+pub fn reap_orphans(profiles: &[(PathBuf, Vec<PathBuf>)], grace: Duration) {
+    #[cfg(unix)]
+    {
+        let Some(hostname) = hostname() else {
+            eprintln!("kabelsalat: no hostname; not looking for orphaned browsers");
+            return;
+        };
+        reap_orphans_in(profiles, &hostname, Path::new("/proc"), grace);
+    }
+    #[cfg(not(unix))]
+    let _ = (profiles, grace);
+}
+
+/// This machine's hostname, as Chromium writes it into `SingletonLock`.
+#[cfg(unix)]
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// [`reap_orphans`] over a given `hostname` and `/proc`, for tests.
+#[cfg(unix)]
+fn reap_orphans_in(
+    profiles: &[(PathBuf, Vec<PathBuf>)],
+    hostname: &str,
+    proc_root: &Path,
+    grace: Duration,
+) {
+    let mut owners: Vec<u32> = Vec::new();
+    for (dir, paths) in profiles {
+        let Ok(target) = std::fs::read_link(dir.join("SingletonLock")) else {
+            continue;
+        };
+        let Some(target) = target.to_str() else {
+            continue;
+        };
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        if let Some(pid) = crate::browsers::lock_owner(target, hostname, proc_root, &paths)
+            && !owners.contains(&pid)
+        {
+            owners.push(pid);
+        }
+    }
+    // Never ourselves, nor anything a pid_t cannot name.
+    let own = std::process::id();
+    let owners: Vec<libc::pid_t> = owners
+        .into_iter()
+        .filter(|pid| *pid != own)
+        .filter_map(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+        .collect();
+    if owners.is_empty() {
+        return;
+    }
+    // `lock_owner` checked each pid's argv just now. These are not our
+    // children (their parent died), so a zombie is reaped by whoever adopted
+    // them and counts as gone.
+    for pid in &owners {
+        signal_group(*pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    let alive = |pid: &libc::pid_t| proc_alive(proc_root, *pid as u32);
+    while owners.iter().any(alive) && Instant::now() < deadline {
+        std::thread::sleep(TERM_POLL);
+    }
+    for pid in owners.iter().filter(|pid| alive(pid)) {
+        signal_group(*pid, libc::SIGKILL);
+    }
+}
+
+/// Whether `<proc_root>/<pid>` is a running process: missing, unreadable, a
+/// zombie (`Z`) or dead (`X`) all count as not alive.
+#[cfg(unix)]
+fn proc_alive(proc_root: &Path, pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) else {
+        return false;
+    };
+    // `pid (comm) state ...`: comm may hold spaces and parentheses, so the
+    // state follows the *last* `)`.
+    match stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+    {
+        Some('Z' | 'X') | None => false,
+        Some(_) => true,
+    }
+}
+
 /// Get `profile` out of the way now and delete it on a worker thread.
 ///
 /// The rename is a cheap directory operation, so the main thread never walks
@@ -940,6 +1222,9 @@ pub fn sweep_profiles(state_dir: &Path, live: &HashSet<String>) -> std::io::Resu
 mod tests {
     use super::*;
     use std::ffi::OsString;
+
+    /// A grace for tests: never the 3 s production constant.
+    const TEST_GRACE: Duration = Duration::from_millis(300);
 
     fn tmp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1244,9 +1529,9 @@ mod tests {
             .spawn()
             .unwrap();
         let start = Instant::now();
-        terminate_child(&mut child, TERM_GRACE);
+        terminate_child(&mut child, TEST_GRACE);
         // SIGTERM was enough, so we did not sit out the whole grace period.
-        assert!(start.elapsed() < TERM_GRACE, "{:?}", start.elapsed());
+        assert!(start.elapsed() < TEST_GRACE, "{:?}", start.elapsed());
         // Reaped: a second wait cannot block on a live process.
         assert!(child.try_wait().is_ok());
     }
@@ -1296,9 +1581,9 @@ mod tests {
             .unwrap();
         let _ = child.wait();
         let start = Instant::now();
-        terminate_child(&mut child, TERM_GRACE);
-        terminate_child(&mut child, TERM_GRACE); // idempotent
-        assert!(start.elapsed() < TERM_GRACE);
+        terminate_child(&mut child, TEST_GRACE);
+        terminate_child(&mut child, TEST_GRACE); // idempotent
+        assert!(start.elapsed() < TEST_GRACE);
     }
 
     #[test]
@@ -1413,10 +1698,10 @@ mod tests {
         let start = Instant::now();
         {
             let mut refs: Vec<&mut Child> = vec![&mut dead, &mut live];
-            terminate_children(&mut refs, TERM_GRACE);
+            terminate_children(&mut refs, TEST_GRACE);
         }
         // Both were well behaved, so the shared grace was not sat out.
-        assert!(start.elapsed() < TERM_GRACE, "{:?}", start.elapsed());
+        assert!(start.elapsed() < TEST_GRACE, "{:?}", start.elapsed());
         assert!(matches!(dead.try_wait(), Ok(Some(_))));
         assert!(matches!(live.try_wait(), Ok(Some(_))));
     }
@@ -1425,8 +1710,8 @@ mod tests {
     #[test]
     fn terminate_children_on_an_empty_slice_is_a_no_op() {
         let start = Instant::now();
-        terminate_children(&mut [], TERM_GRACE);
-        assert!(start.elapsed() < TERM_GRACE);
+        terminate_children(&mut [], TEST_GRACE);
+        assert!(start.elapsed() < TEST_GRACE);
     }
 
     /// Spawn `sh -c script` into its own process group, exactly the way
@@ -1487,7 +1772,7 @@ mod tests {
         // SAFETY: same read for ourselves.
         let ours = unsafe { libc::getpgid(0) };
         assert_ne!(pgid, ours, "child shares our process group");
-        terminate_child(&mut child, TERM_GRACE);
+        terminate_child(&mut child, TEST_GRACE);
     }
 
     #[cfg(unix)]
@@ -1500,7 +1785,7 @@ mod tests {
             spawn_group_leader_printing_pid("sleep 300 & echo $!; trap 'exit 0' TERM; wait");
         assert!(alive(grandchild), "the sleeper never started");
 
-        terminate_child(&mut child, TERM_GRACE);
+        terminate_child(&mut child, TEST_GRACE);
 
         assert!(matches!(child.try_wait(), Err(_) | Ok(Some(_))));
         assert!(
@@ -1523,7 +1808,7 @@ mod tests {
         }
         {
             let mut refs: Vec<&mut Child> = spawned.iter_mut().map(|(c, _)| c).collect();
-            terminate_children(&mut refs, TERM_GRACE);
+            terminate_children(&mut refs, TEST_GRACE);
         }
         for pid in &grandchildren {
             assert!(wait_until_gone(*pid), "grandchild {pid} survived shutdown");
@@ -1634,6 +1919,403 @@ mod tests {
         remove_profile(&profile).unwrap();
         remove_profile(&profile).unwrap(); // missing dir is success
         assert!(!profile.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A child in its own process group (as Chromium is spawned) running
+    /// `script`; returns once it printed "ready", so traps are installed.
+    #[cfg(unix)]
+    fn spawn_ready(script: &str, args: &[&str]) -> Child {
+        use std::io::Read as _;
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        isolate_process_group(&mut command);
+        let mut child = command.spawn().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut buf = [0u8; 6];
+        out.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ready\n");
+        child
+    }
+
+    /// Ignores SIGTERM; only SIGKILL ends it.
+    const STUBBORN: &str = "trap '' TERM; echo ready; while :; do :; done";
+    /// Exits on SIGTERM.
+    const POLITE: &str = "trap 'exit 0' TERM; echo ready; while :; do :; done";
+
+    /// Gone, or a zombie: independent of the code under test.
+    #[cfg(unix)]
+    fn dead_in_proc(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => matches!(
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next()),
+                Some('Z' | 'X')
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_dead(pid: u32) -> bool {
+        for _ in 0..400 {
+            if dead_in_proc(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        dead_in_proc(pid)
+    }
+
+    /// A `done` callback that reports on a channel.
+    fn done_channel() -> (
+        impl FnOnce() + Send + 'static,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            move || {
+                let _ = tx.send(());
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn live_pids_insert_remove_snapshot() {
+        let pids = LivePids::default();
+        assert!(pids.is_empty());
+        pids.insert(7);
+        pids.clone().insert(9); // clones share the set
+        let mut snap = pids.snapshot();
+        snap.sort_unstable();
+        assert_eq!(snap, vec![7, 9]);
+        assert!(!pids.is_empty());
+        pids.remove(7);
+        pids.remove(9);
+        assert!(pids.is_empty());
+    }
+
+    #[test]
+    fn live_pids_survive_a_poisoned_lock() {
+        let pids = LivePids::default();
+        let inner = pids.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = inner.0.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(pids.0.is_poisoned());
+        pids.insert(3);
+        assert_eq!(pids.snapshot(), vec![3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_in_background_reaps_a_well_behaved_child_and_calls_done() {
+        let child = spawn_ready(POLITE, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let (done, rx) = done_channel();
+        let start = Instant::now();
+        stop_in_background_with(child, None, pids.clone(), Duration::from_secs(5), done);
+        // The caller is never blocked by the stop.
+        assert!(start.elapsed() < Duration::from_millis(100));
+        rx.recv_timeout(Duration::from_secs(4))
+            .expect("done not called");
+        assert!(
+            start.elapsed() < Duration::from_secs(4),
+            "grace was sat out"
+        );
+        assert!(dead_in_proc(pid), "child still alive");
+        assert!(pids.is_empty(), "pid left in the registry");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_in_background_escalates_when_sigterm_is_ignored() {
+        let child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let (done, rx) = done_channel();
+        let grace = Duration::from_millis(150);
+        let start = Instant::now();
+        stop_in_background_with(child, None, pids.clone(), grace, done);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("done not called");
+        assert!(start.elapsed() >= grace, "escalated too early");
+        assert!(dead_in_proc(pid), "child survived the escalation");
+        assert!(pids.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_in_background_deletes_the_trash_only_after_the_child_exited() {
+        let dir = tmp_dir("stop-trash");
+        let trash = dir.join("trash");
+        std::fs::create_dir_all(trash.join("Default")).unwrap();
+        // On SIGTERM the child writes into its profile once more before it
+        // exits, like Chromium flushing cookies. Deleting the trash first
+        // would leave that late write behind.
+        let child = spawn_ready(
+            "trap 'sleep 0.05; mkdir -p \"$1/late\"; exit 0' TERM; echo ready; while :; do :; done",
+            &[trash.to_str().unwrap()],
+        );
+        let pids = LivePids::default();
+        pids.insert(child.id());
+        let (done, rx) = done_channel();
+        stop_in_background_with(
+            child,
+            Some(trash.clone()),
+            pids.clone(),
+            Duration::from_secs(5),
+            done,
+        );
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("done not called");
+        assert!(!trash.exists(), "trash left behind or recreated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_in_background_without_trash_deletes_nothing() {
+        let dir = tmp_dir("stop-no-trash");
+        let profile = dir.join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        let child = spawn_ready(POLITE, &[]);
+        let pids = LivePids::default();
+        pids.insert(child.id());
+        let (done, rx) = done_channel();
+        stop_in_background_with(child, None, pids.clone(), Duration::from_secs(5), done);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("done not called");
+        assert!(profile.exists());
+        assert!(pids.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_without_thread_kills_reaps_deletes_and_calls_done_at_once() {
+        let dir = tmp_dir("stop-no-thread");
+        let trash = dir.join("trash");
+        std::fs::create_dir_all(trash.join("Default")).unwrap();
+        let child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let mut called = false;
+        let start = Instant::now();
+        stop_without_thread(child, Some(trash.clone()), &pids, || called = true);
+        // No grace is waited out: the stubborn child would have held it.
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(called, "done not called");
+        assert!(!trash.exists(), "trash not deleted");
+        assert!(pids.is_empty());
+        assert!(dead_in_proc(pid), "child not killed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_now_does_not_wait_on_a_stubborn_child_and_empties_the_registry() {
+        let mut child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let start = Instant::now();
+        kill_now(&mut child, &pids);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(pids.is_empty());
+        assert!(wait_dead(pid), "child survived kill_now");
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_dead_takes_the_grandchildren_of_an_exited_child() {
+        let (child, grandchild) = spawn_group_leader_printing_pid("sleep 300 & echo $!; exit 0");
+        let pid = child.id();
+        assert!(wait_dead(pid), "leader did not exit");
+        assert!(
+            !dead_in_proc(grandchild as u32),
+            "the sleeper never started"
+        );
+        let pids = LivePids::default();
+        pids.insert(pid);
+        reap_dead(child, &pids);
+        assert!(pids.is_empty());
+        assert!(
+            wait_dead(grandchild as u32),
+            "grandchild {grandchild} survived"
+        );
+        // Reaped: the leader's /proc entry is gone, not a zombie.
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_shares_one_deadline_across_own_children() {
+        let children: Vec<Child> = (0..3).map(|_| spawn_ready(STUBBORN, &[])).collect();
+        let ids: Vec<u32> = children.iter().map(Child::id).collect();
+        let pids = LivePids::default();
+        for id in &ids {
+            pids.insert(*id);
+        }
+        let grace = Duration::from_millis(150);
+        let start = Instant::now();
+        stop_all_at_exit(children, &pids, grace);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
+        assert!(
+            elapsed < grace * 2,
+            "grace paid more than once: {elapsed:?}"
+        );
+        assert!(pids.is_empty(), "own children left in the registry");
+        for id in ids {
+            assert!(
+                !Path::new(&format!("/proc/{id}")).exists(),
+                "{id} not reaped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_ends_a_stubborn_child_held_by_a_stop_worker() {
+        let child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let (done, rx) = done_channel();
+        // A worker that would otherwise wait for a long time.
+        stop_in_background_with(child, None, pids.clone(), Duration::from_secs(30), done);
+        let grace = Duration::from_millis(150);
+        let start = Instant::now();
+        stop_all_at_exit(Vec::new(), &pids, grace);
+        assert!(start.elapsed() < Duration::from_secs(2));
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("worker never saw its child die");
+        assert!(dead_in_proc(pid));
+        assert!(pids.is_empty());
+    }
+
+    #[test]
+    fn stop_all_at_exit_with_an_empty_registry_returns_at_once() {
+        let start = Instant::now();
+        stop_all_at_exit(Vec::new(), &LivePids::default(), Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    /// A profile directory whose `SingletonLock` names `host-pid`.
+    #[cfg(unix)]
+    fn locked_profile(dir: &Path, name: &str, host: &str, pid: u32) -> PathBuf {
+        let profile = dir.join(name);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(format!("{host}-{pid}"), profile.join("SingletonLock")).unwrap();
+        profile
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_ends_the_owner_of_a_profile() {
+        let dir = tmp_dir("orphan-ends");
+        let profile = dir.join("a");
+        let arg = format!("--user-data-dir={}", profile.display());
+        let mut orphan = spawn_ready(POLITE, &[&arg]);
+        let pid = orphan.id();
+        locked_profile(&dir, "a", "testhost", pid);
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_secs(5),
+        );
+        assert!(dead_in_proc(pid), "orphan survived");
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_escalates_on_a_stubborn_owner() {
+        let dir = tmp_dir("orphan-stubborn");
+        let profile = dir.join("a");
+        let arg = format!("--user-data-dir={}", profile.display());
+        let mut orphan = spawn_ready(STUBBORN, &[&arg]);
+        let pid = orphan.id();
+        locked_profile(&dir, "a", "testhost", pid);
+        let grace = Duration::from_millis(150);
+        let start = Instant::now();
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            grace,
+        );
+        assert!(start.elapsed() >= grace, "escalated too early");
+        assert!(wait_dead(pid), "stubborn orphan survived");
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_leaves_a_process_with_another_profile_alone() {
+        let dir = tmp_dir("orphan-other");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let other_arg = format!("--user-data-dir={}", dir.join("elsewhere").display());
+        let mut bystander = spawn_ready(POLITE, &[&other_arg]);
+        let a_arg = format!("--user-data-dir={}", a.display());
+        let mut orphan = spawn_ready(POLITE, &[&a_arg]);
+        // `b`'s lock names the bystander, whose argv names another profile.
+        locked_profile(&dir, "a", "testhost", orphan.id());
+        locked_profile(&dir, "b", "testhost", bystander.id());
+        reap_orphans_in(
+            &[(a.clone(), vec![a.clone()]), (b.clone(), vec![b.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_secs(5),
+        );
+        assert!(dead_in_proc(orphan.id()), "the real owner survived");
+        assert!(
+            matches!(bystander.try_wait(), Ok(None)),
+            "a process with another profile was signalled"
+        );
+        terminate_child(&mut bystander, TEST_GRACE);
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_alive_reads_the_process_state() {
+        let mut child = spawn_ready(POLITE, &[]);
+        let pid = child.id();
+        assert!(proc_alive(Path::new("/proc"), pid));
+        terminate_child(&mut child, TEST_GRACE);
+        assert!(!proc_alive(Path::new("/proc"), pid));
+        let dir = tmp_dir("proc-zombie");
+        std::fs::create_dir_all(dir.join("42")).unwrap();
+        std::fs::write(dir.join("42").join("stat"), "42 (a b) c) Z 1 42").unwrap();
+        assert!(!proc_alive(&dir, 42), "a zombie is not alive");
+        std::fs::write(dir.join("42").join("stat"), "42 (a b) c) R 1 42").unwrap();
+        assert!(proc_alive(&dir, 42));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
