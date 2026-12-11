@@ -12,11 +12,13 @@ pub const EXIT_OK: u8 = 0;
 pub const EXIT_NOT_RUNNING: u8 = 1;
 /// Bad invocation: unknown flag, missing value, missing command.
 pub const EXIT_USAGE: u8 = 2;
-/// `--group` matched no group, or matched more than one; or the Android pane
-/// is remote, owned by another group, not open, or did not answer.
+/// No such group or browser: `--group` or a browser selector matched nothing,
+/// or matched more than one; or the Android pane is remote, owned by another
+/// group, not open, or did not answer.
 pub const EXIT_GROUP: u8 = 3;
-/// `resume` could not reach tmux, start the server, or create a session; or
-/// the Android pane answered a control request with an error.
+/// `resume` could not reach tmux, start the server, or create a session; the
+/// Android pane answered a control request with an error; or the named
+/// browser is being deleted.
 pub const EXIT_FAILED: u8 = 4;
 
 /// The variable every tab's tmux session carries: its group's uuid. Set by
@@ -72,6 +74,22 @@ impl AndroidCmd {
     }
 }
 
+/// The three forms of `kabelsalat browser`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserCmd {
+    /// `browser [-g <group>]`: bring up the group's home browser, or print
+    /// its live CDP endpoint.
+    Home {
+        /// A group uuid or name; `None` until `with_default_group` fills it
+        /// from the caller's `KABELSALAT_GROUP`.
+        group: Option<String>,
+    },
+    /// `browser <name|uuid>`: a browser by its own uuid or exact name.
+    Named { selector: String },
+    /// `browser list`: every browser, one per line.
+    List,
+}
+
 /// What an invocation asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cli {
@@ -79,12 +97,8 @@ pub enum Cli {
     Gui,
     Help,
     Groups,
-    /// Bring up a group's browser pane, or print its live CDP endpoint.
-    Browser {
-        /// A group uuid or name; `None` until `with_default_group` fills it
-        /// from the caller's `KABELSALAT_GROUP`.
-        group: Option<String>,
-    },
+    /// A group's home browser, a named browser, or the list of browsers.
+    Browser(BrowserCmd),
     /// Bring up Android in a group's pane area and print its endpoints, or
     /// send one request to its pane's control socket.
     Android {
@@ -142,7 +156,7 @@ impl Cli {
             Cli::Groups
                 | Cli::Run { .. }
                 | Cli::Rename { .. }
-                | Cli::Browser { .. }
+                | Cli::Browser(_)
                 | Cli::Android { .. }
                 | Cli::OverviewRoot { .. }
                 | Cli::OverviewIssues { .. }
@@ -157,10 +171,11 @@ impl Cli {
 /// passes through untouched.
 pub fn with_default_group(cli: Cli, env_group: Option<&str>) -> Result<Cli, UsageError> {
     match cli {
-        Cli::Browser { group: None } => match env_group.filter(|g| !g.is_empty()) {
-            Some(group) => Ok(Cli::Browser {
+        Cli::Browser(BrowserCmd::Home { group: None }) => match env_group.filter(|g| !g.is_empty())
+        {
+            Some(group) => Ok(Cli::Browser(BrowserCmd::Home {
                 group: Some(group.to_string()),
-            }),
+            })),
             None => Err(UsageError(format!(
                 "browser needs --group outside a kabelsalat tab ({ENV_GROUP} is unset)"
             ))),
@@ -243,6 +258,47 @@ pub struct GroupInfo {
     pub issues: Vec<IssueLine>,
 }
 
+/// One browser as the CLI sees it: its own uuid and name, the group it was
+/// made in (`None` when it has no origin), whether its profile survives a
+/// stop, and where it is on its way.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserInfo {
+    pub uuid: String,
+    pub name: String,
+    /// The origin group's uuid; it need not be a current group.
+    pub origin: Option<String>,
+    pub persistent: bool,
+    pub run: BrowserRun,
+}
+
+/// A browser's run state, as `browsers::RunState` reduced to text.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "constructed by the GUI's snapshot publisher, which Task 10 wires"
+    )
+)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserRun {
+    /// Up, with this CDP endpoint url.
+    Ready(String),
+    /// Starting, or running without an endpoint yet.
+    Coming,
+    Stopped,
+    /// Being deleted: it can only end.
+    Going,
+}
+
+/// Everything the CLI reads from the running GUI: the groups, and the
+/// browsers — running ones in tab-strip order, then stopped ones in start
+/// menu order, doomed ones included.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Snapshot {
+    pub groups: Vec<GroupInfo>,
+    pub browsers: Vec<BrowserInfo>,
+}
+
 /// One overview data issue as the CLI sees it: already reduced to text, so
 /// this module stays independent of the overview's own types.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -299,6 +355,29 @@ pub fn resolve_group<'a>(
     }
 }
 
+/// Find the browser a `browser <name|uuid>` selector refers to, exactly like
+/// [`resolve_group`]: an exact uuid first, then an exact, case-sensitive
+/// name; several browsers of that name are ambiguous.
+pub fn resolve_browser<'a>(
+    browsers: &'a [BrowserInfo],
+    selector: &str,
+) -> Result<&'a BrowserInfo, ResolveError> {
+    if let Some(browser) = browsers.iter().find(|b| b.uuid == selector) {
+        return Ok(browser);
+    }
+    if selector.is_empty() {
+        return Err(ResolveError::NotFound);
+    }
+    let matches: Vec<&BrowserInfo> = browsers.iter().filter(|b| b.name == selector).collect();
+    match matches.as_slice() {
+        [] => Err(ResolveError::NotFound),
+        [only] => Ok(only),
+        many => Err(ResolveError::Ambiguous(
+            many.iter().map(|b| b.uuid.clone()).collect(),
+        )),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UsageError(pub String);
 
@@ -311,9 +390,14 @@ Usage:
   kabelsalat run -g <group> [--create] [--cwd DIR] -- CMD [ARGS...]
                                                Run CMD in a new tab of <group>
   kabelsalat rename <group> <new-name>         Rename an existing group
-  kabelsalat browser [-g <group>]              Open <group>'s browser pane, or print its live
+  kabelsalat browser [-g <group>]              Start <group>'s home browser, or print its live
                                                CDP endpoint; <group> defaults to the caller's
                                                KABELSALAT_GROUP
+  kabelsalat browser <name|uuid>               Start a stopped browser, or print its live CDP
+                                               endpoint; nothing on stdout while it starts
+                                               (run it again until it prints one)
+  kabelsalat browser list                      List browsers: uuid, name, origin group,
+                                               running/stopped, persistent/ephemeral, endpoint
   kabelsalat android [-g <group>]              Open Android (Waydroid) in <group>'s pane area, or
                                                print its control socket and adb serial as
                                                ctl=/adb= lines; <group> defaults to the
@@ -344,9 +428,11 @@ Options for run:
 
 Exit codes:
   0 success   1 kabelsalat not running   2 usage error (also an overview DIR that does not exist)
-  3 group not found, ambiguous, remote (browser, android, overview), the new name is
-    already taken, Android owned by another group or not open, or its pane did not answer
-  4 resume could not reach tmux, or the Android pane refused a request
+  3 group or browser not found or ambiguous, group remote (browser, android, overview),
+    the new name is already taken, Android owned by another group or not open, or its
+    pane did not answer
+  4 resume could not reach tmux, the Android pane refused a request, or the named
+    browser is being deleted
 "
 }
 
@@ -386,9 +472,13 @@ pub fn parse(args: &[String]) -> Result<Cli, UsageError> {
     }
 }
 
-/// `browser [-g <group>]`: at most the group flag, nothing positional.
+/// `browser [-g <group>]`, `browser <name|uuid>` or `browser list`. Browser
+/// names never start with `-`, so a positional is never mistaken for a flag
+/// and no `--` is needed; `list` is a reserved name, so a positional `list`
+/// is always the subcommand.
 fn parse_browser(args: &[String]) -> Result<Cli, UsageError> {
     let mut group: Option<String> = None;
+    let mut positional: Option<String> = None;
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         match arg.as_str() {
@@ -400,10 +490,29 @@ fn parse_browser(args: &[String]) -> Result<Cli, UsageError> {
                 group = Some(value.clone());
                 i += 2;
             }
-            other => return Err(UsageError(format!("unknown argument '{other}'"))),
+            other if other.is_empty() || other.starts_with('-') => {
+                return Err(UsageError(format!("unknown argument '{other}'")));
+            }
+            other => {
+                match positional.as_deref() {
+                    None => positional = Some(other.to_string()),
+                    Some("list") => {
+                        return Err(UsageError("browser list takes no arguments".into()));
+                    }
+                    Some(_) => return Err(UsageError(format!("unknown argument '{other}'"))),
+                }
+                i += 1;
+            }
         }
     }
-    Ok(Cli::Browser { group })
+    match (group, positional) {
+        (Some(_), Some(_)) => Err(UsageError(
+            "a browser name and --group exclude each other".into(),
+        )),
+        (group, None) => Ok(Cli::Browser(BrowserCmd::Home { group })),
+        (None, Some(list)) if list == "list" => Ok(Cli::Browser(BrowserCmd::List)),
+        (None, Some(selector)) => Ok(Cli::Browser(BrowserCmd::Named { selector })),
+    }
 }
 
 /// `android [-g <group>] [SUBCOMMAND ARGS...]`. The group flag may only come
@@ -527,6 +636,24 @@ pub fn android_argv(argv0: &str, group: &str, cmd: Option<&AndroidCmd>) -> Vec<S
     ];
     if let Some(cmd) = cmd {
         argv.extend(cmd.args());
+    }
+    argv
+}
+
+/// The argv a caller forwards to the running GUI once `with_default_group`
+/// has run: each `browser` form rebuilt explicitly, so no form is cut back
+/// to another and nothing depends on the caller's environment any more.
+pub fn browser_argv(argv0: &str, cmd: &BrowserCmd) -> Vec<String> {
+    let mut argv = vec![argv0.to_string(), "browser".to_string()];
+    match cmd {
+        BrowserCmd::Home { group: Some(group) } => {
+            argv.extend(["-g".to_string(), group.clone()]);
+        }
+        // `with_default_group` fails before a group-less home gets here;
+        // forwarded anyway, the GUI side refuses it as a usage error.
+        BrowserCmd::Home { group: None } => {}
+        BrowserCmd::Named { selector } => argv.push(selector.clone()),
+        BrowserCmd::List => argv.push("list".to_string()),
     }
     argv
 }
@@ -816,6 +943,11 @@ pub enum Action {
     OpenBrowser {
         group_uuid: String,
     },
+    /// Start this stopped browser. Quiet: no focus, no raise, no group
+    /// switch, no group's pane visibility changes.
+    StartBrowser {
+        uuid: String,
+    },
     /// Bring up Android in this group. Inert like `OpenBrowser`: no focus,
     /// no raise, no active-group change, no front-pane change.
     OpenAndroid {
@@ -866,10 +998,11 @@ impl Outcome {
     }
 }
 
-/// Decide what an invocation does, given the live group list and the calling
+/// Decide what an invocation does, given the live snapshot and the calling
 /// process's working directory. Pure: the caller performs the printing and
 /// the spawning.
-pub fn dispatch(cli: &Cli, groups: &[GroupInfo], caller_cwd: &Path) -> Outcome {
+pub fn dispatch(cli: &Cli, snapshot: &Snapshot, caller_cwd: &Path) -> Outcome {
+    let groups = snapshot.groups.as_slice();
     match cli {
         Cli::Gui => Outcome::ok(String::new()),
         Cli::Help => Outcome::ok(help_text().to_string()),
@@ -926,11 +1059,11 @@ pub fn dispatch(cli: &Cli, groups: &[GroupInfo], caller_cwd: &Path) -> Outcome {
         }
         // control.rs fills the default before dispatching; this is only
         // reached by a caller that skipped that step.
-        Cli::Browser { group: None } => Outcome::fail(
+        Cli::Browser(BrowserCmd::Home { group: None }) => Outcome::fail(
             EXIT_USAGE,
             format!("browser needs --group outside a kabelsalat tab ({ENV_GROUP} is unset)\n"),
         ),
-        Cli::Browser { group: Some(group) } => {
+        Cli::Browser(BrowserCmd::Home { group: Some(group) }) => {
             let target = match resolve_group(groups, group) {
                 Ok(found) => found,
                 Err(err) => return resolve_failure(group, err),
@@ -964,6 +1097,44 @@ pub fn dispatch(cli: &Cli, groups: &[GroupInfo], caller_cwd: &Path) -> Outcome {
                 },
             }
         }
+        Cli::Browser(BrowserCmd::Named { selector }) => {
+            let target = match resolve_browser(&snapshot.browsers, selector) {
+                Ok(found) => found,
+                Err(err) => return unmatched(selector, err, "browser", BROWSER_LIST_HINT),
+            };
+            let name = crate::browsers::display_name(&target.name, &target.uuid);
+            // No wait here: the answer to a browser on its way is a hint and
+            // an empty stdout, and the caller polls until stdout is not empty.
+            // Only `Stopped` sends a start, so polling never sends a second.
+            let poll = format!("run \"kabelsalat browser {selector}\" again for its endpoint");
+            match &target.run {
+                BrowserRun::Ready(url) => Outcome::ok(format!("{url}\n")),
+                BrowserRun::Coming => Outcome {
+                    stdout: String::new(),
+                    stderr: format!("kabelsalat: browser '{name}' is starting; {poll}\n"),
+                    code: EXIT_OK,
+                    action: None,
+                },
+                BrowserRun::Stopped => Outcome {
+                    stdout: String::new(),
+                    stderr: format!("kabelsalat: starting browser '{name}'; {poll}\n"),
+                    code: EXIT_OK,
+                    action: Some(Action::StartBrowser {
+                        uuid: target.uuid.clone(),
+                    }),
+                },
+                BrowserRun::Going => {
+                    Outcome::fail(EXIT_FAILED, format!("browser '{name}' is being deleted\n"))
+                }
+            }
+        }
+        Cli::Browser(BrowserCmd::List) => Outcome::ok(
+            snapshot
+                .browsers
+                .iter()
+                .map(|b| browser_line(b, groups))
+                .collect(),
+        ),
         // control.rs fills the default before dispatching, as for browser.
         Cli::Android { group: None, .. } => Outcome::fail(
             EXIT_USAGE,
@@ -1195,18 +1366,51 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
+/// One `browser list` line: uuid, name, origin group's name (`-` when there
+/// is none or it is gone), `running` or `stopped`, `persistent` or
+/// `ephemeral`, endpoint (`-` without one) — tab-separated.
+fn browser_line(browser: &BrowserInfo, groups: &[GroupInfo]) -> String {
+    let origin = browser
+        .origin
+        .as_deref()
+        .and_then(|uuid| groups.iter().find(|g| g.uuid == uuid))
+        .map_or("-", display_name);
+    let (run, endpoint) = match &browser.run {
+        BrowserRun::Ready(url) => ("running", url.as_str()),
+        BrowserRun::Coming => ("running", "-"),
+        BrowserRun::Stopped | BrowserRun::Going => ("stopped", "-"),
+    };
+    let kind = match browser.persistent {
+        true => "persistent",
+        false => "ephemeral",
+    };
+    format!(
+        "{}\t{}\t{origin}\t{run}\t{kind}\t{endpoint}\n",
+        browser.uuid, browser.name
+    )
+}
+
+/// Where a browser selector that matched nothing sends the caller.
+const BROWSER_LIST_HINT: &str = "\"kabelsalat browser list\"";
+
 /// The shared `run`/`rename` wording for a selector that matched nothing or
 /// matched too much.
 fn resolve_failure(selector: &str, err: ResolveError) -> Outcome {
+    unmatched(selector, err, "group", "`kabelsalat groups`")
+}
+
+/// A group or browser selector that matched nothing or too much: exit 3,
+/// with the command that lists the candidates or the uuids to pick from.
+fn unmatched(selector: &str, err: ResolveError, what: &str, list_hint: &str) -> Outcome {
     match err {
         ResolveError::NotFound => Outcome::fail(
             EXIT_GROUP,
-            format!("no group matching '{selector}'; try `kabelsalat groups`\n"),
+            format!("no {what} matching '{selector}'; try {list_hint}\n"),
         ),
         ResolveError::Ambiguous(uuids) => Outcome::fail(
             EXIT_GROUP,
             format!(
-                "'{selector}' matches {} groups; use one of these uuids instead:\n{}",
+                "'{selector}' matches {} {what}s; use one of these uuids instead:\n{}",
                 uuids.len(),
                 uuids.iter().map(|u| format!("  {u}\n")).collect::<String>()
             ),
@@ -1248,6 +1452,15 @@ pub fn command_title(argv: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `dispatch` over a snapshot with these groups and no browsers.
+    fn dispatch_groups(cli: &Cli, groups: &[GroupInfo], caller_cwd: &Path) -> Outcome {
+        let snapshot = Snapshot {
+            groups: groups.to_vec(),
+            browsers: Vec::new(),
+        };
+        dispatch(cli, &snapshot, caller_cwd)
+    }
 
     fn args(items: &[&str]) -> Vec<String> {
         std::iter::once("kabelsalat")
@@ -1483,7 +1696,7 @@ mod tests {
 
     #[test]
     fn groups_prints_tab_separated_lines() {
-        let out = dispatch(&Cli::Groups, &sample_groups(), Path::new("/home/u"));
+        let out = dispatch_groups(&Cli::Groups, &sample_groups(), Path::new("/home/u"));
         assert_eq!(
             out.stdout,
             "aaa-111\tweb\t2\nbbb-222\tapi\t1\nccc-333\tapi\t3\nddd-444\t\t1\n"
@@ -1494,7 +1707,7 @@ mod tests {
 
     #[test]
     fn groups_with_no_groups_prints_nothing_and_succeeds() {
-        let out = dispatch(&Cli::Groups, &[], Path::new("/home/u"));
+        let out = dispatch_groups(&Cli::Groups, &[], Path::new("/home/u"));
         assert_eq!(out.stdout, "");
         assert_eq!(out.code, EXIT_OK);
     }
@@ -1502,7 +1715,7 @@ mod tests {
     #[test]
     fn run_produces_a_spawn_request_with_the_callers_cwd() {
         let cli = run("web", None, &["claude"]);
-        let out = dispatch(&cli, &sample_groups(), Path::new("/home/u/proj"));
+        let out = dispatch_groups(&cli, &sample_groups(), Path::new("/home/u/proj"));
         let (group, cwd, argv) = spawn_of(&out);
         assert_eq!(*group, GroupTarget::Existing("aaa-111".into()));
         assert_eq!(*cwd, Some(PathBuf::from("/home/u/proj")));
@@ -1513,14 +1726,14 @@ mod tests {
     #[test]
     fn an_absolute_cwd_flag_replaces_the_callers_cwd() {
         let cli = run("web", Some("/srv/app"), &["ls"]);
-        let out = dispatch(&cli, &sample_groups(), Path::new("/home/u/proj"));
+        let out = dispatch_groups(&cli, &sample_groups(), Path::new("/home/u/proj"));
         assert_eq!(*spawn_of(&out).1, Some(PathBuf::from("/srv/app")));
     }
 
     #[test]
     fn a_relative_cwd_flag_is_resolved_against_the_caller() {
         let cli = run("web", Some("sub/dir"), &["ls"]);
-        let out = dispatch(&cli, &sample_groups(), Path::new("/home/u/proj"));
+        let out = dispatch_groups(&cli, &sample_groups(), Path::new("/home/u/proj"));
         assert_eq!(
             *spawn_of(&out).1,
             Some(PathBuf::from("/home/u/proj/sub/dir"))
@@ -1530,7 +1743,7 @@ mod tests {
     #[test]
     fn run_on_an_unknown_group_fails_without_spawning() {
         let cli = run("nope", None, &["ls"]);
-        let out = dispatch(&cli, &sample_groups(), Path::new("/home/u"));
+        let out = dispatch_groups(&cli, &sample_groups(), Path::new("/home/u"));
         assert_eq!(out.code, EXIT_GROUP);
         assert!(out.action.is_none());
         assert!(out.stderr.contains("nope"));
@@ -1539,7 +1752,7 @@ mod tests {
     #[test]
     fn run_on_an_ambiguous_group_names_the_candidate_uuids() {
         let cli = run("api", None, &["ls"]);
-        let out = dispatch(&cli, &sample_groups(), Path::new("/home/u"));
+        let out = dispatch_groups(&cli, &sample_groups(), Path::new("/home/u"));
         assert_eq!(out.code, EXIT_GROUP);
         assert!(out.action.is_none());
         assert!(out.stderr.contains("bbb-222"), "stderr was: {}", out.stderr);
@@ -1548,7 +1761,7 @@ mod tests {
 
     #[test]
     fn help_goes_to_stdout_and_succeeds() {
-        let out = dispatch(&Cli::Help, &[], Path::new("/home/u"));
+        let out = dispatch_groups(&Cli::Help, &[], Path::new("/home/u"));
         assert!(out.stdout.starts_with("kabelsalat"));
         assert_eq!(out.code, EXIT_OK);
     }
@@ -1568,7 +1781,7 @@ mod tests {
 
     #[test]
     fn create_reuses_a_unique_match() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &run_create("web", &["ls"]),
             &sample_groups(),
             Path::new("/w"),
@@ -1579,7 +1792,7 @@ mod tests {
 
     #[test]
     fn create_makes_a_new_group_when_nothing_matches() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &run_create("newproj", &["claude"]),
             &sample_groups(),
             Path::new("/w"),
@@ -1595,7 +1808,7 @@ mod tests {
 
     #[test]
     fn create_still_fails_on_an_ambiguous_name() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &run_create("api", &["ls"]),
             &sample_groups(),
             Path::new("/w"),
@@ -1628,7 +1841,7 @@ mod tests {
 
     #[test]
     fn rename_refuses_a_name_another_group_uses() {
-        let out = dispatch(&rename("web", "api"), &sample_groups(), Path::new("/w"));
+        let out = dispatch_groups(&rename("web", "api"), &sample_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_GROUP);
         assert!(out.action.is_none());
         assert_eq!(out.stderr, "a group named 'api' already exists (bbb-222)\n");
@@ -1636,7 +1849,7 @@ mod tests {
 
     #[test]
     fn rename_to_the_current_name_is_a_noop_success() {
-        let out = dispatch(&rename("web", "web"), &sample_groups(), Path::new("/w"));
+        let out = dispatch_groups(&rename("web", "web"), &sample_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stdout, "");
         assert_eq!(out.stderr, "");
@@ -1648,7 +1861,7 @@ mod tests {
         // bbb-222 and ccc-333 are both called "api" (the GUI allows that).
         // Renaming one to "api" changes nothing, so there is nothing to
         // refuse — the clash rule must not fire on the target's twin.
-        let out = dispatch(&rename("bbb-222", "api"), &sample_groups(), Path::new("/w"));
+        let out = dispatch_groups(&rename("bbb-222", "api"), &sample_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stderr, "");
         assert!(out.action.is_none());
@@ -1666,7 +1879,7 @@ mod tests {
 
     #[test]
     fn rename_targets_an_unnamed_group_by_uuid() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &rename("ddd-444", "scratch"),
             &sample_groups(),
             Path::new("/w"),
@@ -1684,12 +1897,12 @@ mod tests {
 
     #[test]
     fn rename_on_an_unknown_group_fails() {
-        let out = dispatch(&rename("nope", "x"), &sample_groups(), Path::new("/w"));
+        let out = dispatch_groups(&rename("nope", "x"), &sample_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_GROUP);
         assert!(out.action.is_none());
         assert!(out.stderr.contains("nope"));
 
-        let ambiguous = dispatch(&rename("api", "x"), &sample_groups(), Path::new("/w"));
+        let ambiguous = dispatch_groups(&rename("api", "x"), &sample_groups(), Path::new("/w"));
         assert_eq!(ambiguous.code, EXIT_GROUP);
         assert!(ambiguous.action.is_none());
         assert!(ambiguous.stderr.contains("ccc-333"));
@@ -1729,7 +1942,7 @@ mod tests {
 
     #[test]
     fn run_on_a_remote_group_ignores_the_callers_cwd() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &run("box", None, &["ls"]),
             &remote_groups(),
             Path::new("/home/u/proj"),
@@ -1746,7 +1959,7 @@ mod tests {
         // Relative stays relative (to the remote home), absolute stays as
         // typed; neither is joined onto the caller's directory.
         for dir in ["src/app", "/srv/app"] {
-            let out = dispatch(
+            let out = dispatch_groups(
                 &run("box", Some(dir), &["ls"]),
                 &remote_groups(),
                 Path::new("/home/u/proj"),
@@ -1757,7 +1970,7 @@ mod tests {
 
     #[test]
     fn run_on_a_local_group_next_to_a_remote_one_is_unchanged() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &run("here", None, &["ls"]),
             &remote_groups(),
             Path::new("/home/u/proj"),
@@ -1767,7 +1980,7 @@ mod tests {
 
     #[test]
     fn create_still_makes_a_local_group() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &run_create("fresh", &["ls"]),
             &remote_groups(),
             Path::new("/w"),
@@ -1789,29 +2002,80 @@ mod tests {
 
     // --- browser and resume ---
 
+    fn home(group: Option<&str>) -> Cli {
+        Cli::Browser(BrowserCmd::Home {
+            group: group.map(Into::into),
+        })
+    }
+
+    fn named(selector: &str) -> Cli {
+        Cli::Browser(BrowserCmd::Named {
+            selector: selector.into(),
+        })
+    }
+
+    fn usage(text: &str) -> Result<Cli, UsageError> {
+        Err(UsageError(text.into()))
+    }
+
     #[test]
     fn browser_parses_with_and_without_a_group() {
-        assert_eq!(parse(&args(&["browser"])), Ok(Cli::Browser { group: None }));
+        assert_eq!(parse(&args(&["browser"])), Ok(home(None)));
         assert_eq!(
             parse(&args(&["browser", "-g", "web"])),
-            Ok(Cli::Browser {
-                group: Some("web".into())
-            })
+            Ok(home(Some("web")))
         );
         assert_eq!(
             parse(&args(&["browser", "--group", "aaa-111"])),
-            Ok(Cli::Browser {
-                group: Some("aaa-111".into())
-            })
+            Ok(home(Some("aaa-111")))
+        );
+    }
+
+    #[test]
+    fn browser_parses_a_name_and_list() {
+        assert_eq!(parse(&args(&["browser", "web"])), Ok(named("web")));
+        assert_eq!(
+            parse(&args(&["browser", "list"])),
+            Ok(Cli::Browser(BrowserCmd::List))
+        );
+    }
+
+    #[test]
+    fn a_browser_name_and_a_group_exclude_each_other() {
+        let clash = "a browser name and --group exclude each other";
+        assert_eq!(parse(&args(&["browser", "web", "-g", "x"])), usage(clash));
+        assert_eq!(parse(&args(&["browser", "-g", "x", "web"])), usage(clash));
+        assert_eq!(parse(&args(&["browser", "list", "-g", "x"])), usage(clash));
+        assert_eq!(parse(&args(&["browser", "-g", "x", "list"])), usage(clash));
+    }
+
+    #[test]
+    fn browser_list_takes_no_arguments() {
+        assert_eq!(
+            parse(&args(&["browser", "list", "x"])),
+            usage("browser list takes no arguments")
         );
     }
 
     #[test]
     fn browser_rejects_stray_arguments() {
-        assert!(parse(&args(&["browser", "--group"])).is_err());
-        assert!(parse(&args(&["browser", "-g", ""])).is_err());
-        assert!(parse(&args(&["browser", "extra"])).is_err());
-        assert!(parse(&args(&["browser", "-g", "web", "extra"])).is_err());
+        assert_eq!(
+            parse(&args(&["browser", "--group"])),
+            usage("--group needs a value")
+        );
+        assert_eq!(
+            parse(&args(&["browser", "-g", ""])),
+            usage("-g needs a value")
+        );
+        assert_eq!(
+            parse(&args(&["browser", "a", "b"])),
+            usage("unknown argument 'b'")
+        );
+        assert_eq!(
+            parse(&args(&["browser", "-x"])),
+            usage("unknown argument '-x'")
+        );
+        assert_eq!(parse(&args(&["browser", ""])), usage("unknown argument ''"));
     }
 
     #[test]
@@ -1819,36 +2083,65 @@ mod tests {
         assert_eq!(parse(&args(&["resume"])), Ok(Cli::Resume));
         assert!(parse(&args(&["resume", "now"])).is_err());
         assert!(!Cli::Resume.needs_instance());
-        assert!(Cli::Browser { group: None }.needs_instance());
+        assert!(home(None).needs_instance());
+        assert!(named("web").needs_instance());
+        assert!(Cli::Browser(BrowserCmd::List).needs_instance());
     }
 
     #[test]
     fn the_callers_group_variable_fills_a_missing_group() {
-        let filled = with_default_group(Cli::Browser { group: None }, Some("aaa-111"));
-        assert_eq!(
-            filled,
-            Ok(Cli::Browser {
-                group: Some("aaa-111".into())
-            })
-        );
+        let filled = with_default_group(home(None), Some("aaa-111"));
+        assert_eq!(filled, Ok(home(Some("aaa-111"))));
         // An explicit --group wins over the environment.
-        let explicit = with_default_group(
-            Cli::Browser {
-                group: Some("web".into()),
-            },
-            Some("aaa-111"),
-        );
-        assert_eq!(
-            explicit,
-            Ok(Cli::Browser {
-                group: Some("web".into())
-            })
-        );
+        let explicit = with_default_group(home(Some("web")), Some("aaa-111"));
+        assert_eq!(explicit, Ok(home(Some("web"))));
         // Outside a kabelsalat tab there is nothing to default to.
-        assert!(with_default_group(Cli::Browser { group: None }, None).is_err());
-        assert!(with_default_group(Cli::Browser { group: None }, Some("")).is_err());
+        assert!(with_default_group(home(None), None).is_err());
+        assert!(with_default_group(home(None), Some("")).is_err());
         // Other commands pass through untouched.
         assert_eq!(with_default_group(Cli::Groups, None), Ok(Cli::Groups));
+    }
+
+    #[test]
+    fn the_callers_group_variable_fills_only_the_home_form() {
+        assert_eq!(with_default_group(named("web"), None), Ok(named("web")));
+        assert_eq!(
+            with_default_group(named("web"), Some("aaa-111")),
+            Ok(named("web"))
+        );
+        assert_eq!(
+            with_default_group(Cli::Browser(BrowserCmd::List), None),
+            Ok(Cli::Browser(BrowserCmd::List))
+        );
+    }
+
+    #[test]
+    fn browser_argv_round_trips_every_form() {
+        for cmd in [
+            BrowserCmd::Home {
+                group: Some("my group".into()),
+            },
+            BrowserCmd::Named {
+                selector: "web".into(),
+            },
+            BrowserCmd::Named {
+                selector: "my browser".into(),
+            },
+            BrowserCmd::List,
+        ] {
+            let argv = browser_argv("kabelsalat", &cmd);
+            assert_eq!(argv[0], "kabelsalat");
+            assert_eq!(parse(&argv), Ok(Cli::Browser(cmd.clone())), "argv {argv:?}");
+        }
+        assert_eq!(
+            browser_argv(
+                "k",
+                &BrowserCmd::Home {
+                    group: Some("g".into())
+                }
+            ),
+            ["k", "browser", "-g", "g"].map(String::from)
+        );
     }
 
     fn browser_groups() -> Vec<GroupInfo> {
@@ -1884,14 +2177,12 @@ mod tests {
     }
 
     fn browser(group: &str) -> Cli {
-        Cli::Browser {
-            group: Some(group.into()),
-        }
+        home(Some(group))
     }
 
     #[test]
     fn browser_prints_a_live_endpoint_without_asking_the_gui() {
-        let out = dispatch(&browser("web"), &browser_groups(), Path::new("/w"));
+        let out = dispatch_groups(&browser("web"), &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stdout, "http://127.0.0.1:40455\n");
         assert!(out.action.is_none());
@@ -1899,7 +2190,7 @@ mod tests {
 
     #[test]
     fn browser_asks_the_gui_to_open_a_missing_one() {
-        let out = dispatch(&browser("bbb-222"), &browser_groups(), Path::new("/w"));
+        let out = dispatch_groups(&browser("bbb-222"), &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stdout, "");
         assert_eq!(
@@ -1912,7 +2203,7 @@ mod tests {
 
     #[test]
     fn browser_refuses_a_remote_group() {
-        let out = dispatch(&browser("box"), &browser_groups(), Path::new("/w"));
+        let out = dispatch_groups(&browser("box"), &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_GROUP);
         assert!(out.action.is_none());
         assert!(out.stderr.contains("me@box"), "stderr was: {}", out.stderr);
@@ -1920,7 +2211,7 @@ mod tests {
 
     #[test]
     fn browser_on_an_unknown_group_fails_like_run() {
-        let out = dispatch(&browser("nope"), &browser_groups(), Path::new("/w"));
+        let out = dispatch_groups(&browser("nope"), &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_GROUP);
         assert!(out.action.is_none());
     }
@@ -1928,18 +2219,14 @@ mod tests {
     #[test]
     fn a_browser_without_any_group_is_a_usage_error_at_dispatch_too() {
         // control.rs fills the default first; this is the belt to that brace.
-        let out = dispatch(
-            &Cli::Browser { group: None },
-            &browser_groups(),
-            Path::new("/w"),
-        );
+        let out = dispatch_groups(&home(None), &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_USAGE);
         assert!(out.action.is_none());
     }
 
     #[test]
     fn resume_against_a_running_gui_is_a_noop_success() {
-        let out = dispatch(&Cli::Resume, &browser_groups(), Path::new("/w"));
+        let out = dispatch_groups(&Cli::Resume, &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert!(out.action.is_none());
         assert!(!out.stderr.is_empty());
@@ -1950,6 +2237,217 @@ mod tests {
         assert!(help_text().contains("kabelsalat browser"));
         assert!(help_text().contains("kabelsalat resume"));
         assert!(help_text().contains(&format!("{EXIT_FAILED} ")));
+    }
+
+    // --- named browsers and browser list ---
+
+    fn info(
+        uuid: &str,
+        name: &str,
+        origin: Option<&str>,
+        persistent: bool,
+        run: BrowserRun,
+    ) -> BrowserInfo {
+        BrowserInfo {
+            uuid: uuid.into(),
+            name: name.into(),
+            origin: origin.map(Into::into),
+            persistent,
+            run,
+        }
+    }
+
+    fn browser_snapshot() -> Snapshot {
+        Snapshot {
+            groups: browser_groups(),
+            browsers: vec![
+                info(
+                    "b-111",
+                    "web",
+                    Some("aaa-111"),
+                    true,
+                    BrowserRun::Ready("http://127.0.0.1:41000".into()),
+                ),
+                info("b-222", "docs", Some("gone-999"), false, BrowserRun::Coming),
+                info("b-333", "notes", None, true, BrowserRun::Stopped),
+                info("b-444", "old", Some("bbb-222"), false, BrowserRun::Going),
+                info("b-555", "", None, false, BrowserRun::Stopped),
+                info("b-666", "twin", None, true, BrowserRun::Stopped),
+                info("b-777", "twin", None, true, BrowserRun::Stopped),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_browser_uuid_beats_a_name_equal_to_another_uuid() {
+        let browsers = vec![
+            info("b-888", "b-111", None, true, BrowserRun::Stopped),
+            info("b-111", "web", None, true, BrowserRun::Stopped),
+        ];
+        assert_eq!(
+            resolve_browser(&browsers, "b-111").map(|b| b.name.as_str()),
+            Ok("web")
+        );
+    }
+
+    #[test]
+    fn a_browser_resolves_by_its_exact_name() {
+        let snapshot = browser_snapshot();
+        assert_eq!(
+            resolve_browser(&snapshot.browsers, "notes").map(|b| b.uuid.as_str()),
+            Ok("b-333")
+        );
+        assert_eq!(
+            resolve_browser(&snapshot.browsers, "Notes"),
+            Err(ResolveError::NotFound)
+        );
+        assert_eq!(
+            resolve_browser(&snapshot.browsers, "note"),
+            Err(ResolveError::NotFound)
+        );
+        assert_eq!(
+            resolve_browser(&snapshot.browsers, ""),
+            Err(ResolveError::NotFound)
+        );
+    }
+
+    #[test]
+    fn two_browsers_of_one_name_are_ambiguous() {
+        let snapshot = browser_snapshot();
+        assert_eq!(
+            resolve_browser(&snapshot.browsers, "twin"),
+            Err(ResolveError::Ambiguous(vec![
+                "b-666".into(),
+                "b-777".into()
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_named_browser_that_does_not_exist_points_at_the_list() {
+        let out = dispatch(&named("nope"), &browser_snapshot(), Path::new("/w"));
+        assert_eq!(out.code, EXIT_GROUP);
+        assert_eq!(out.stdout, "");
+        assert_eq!(
+            out.stderr,
+            "no browser matching 'nope'; try \"kabelsalat browser list\"\n"
+        );
+        assert!(out.action.is_none());
+    }
+
+    #[test]
+    fn an_ambiguous_browser_name_lists_the_uuids() {
+        let out = dispatch(&named("twin"), &browser_snapshot(), Path::new("/w"));
+        assert_eq!(out.code, EXIT_GROUP);
+        assert_eq!(out.stdout, "");
+        assert_eq!(
+            out.stderr,
+            "'twin' matches 2 browsers; use one of these uuids instead:\n  b-666\n  b-777\n"
+        );
+        assert!(out.action.is_none());
+    }
+
+    #[test]
+    fn a_ready_browser_prints_its_endpoint() {
+        let out = dispatch(&named("web"), &browser_snapshot(), Path::new("/w"));
+        assert_eq!(out, Outcome::ok("http://127.0.0.1:41000\n".into()));
+    }
+
+    #[test]
+    fn a_coming_browser_asks_for_a_poll_and_sends_nothing() {
+        let out = dispatch(&named("docs"), &browser_snapshot(), Path::new("/w"));
+        assert_eq!(out.code, EXIT_OK);
+        assert_eq!(out.stdout, "");
+        assert_eq!(
+            out.stderr,
+            "kabelsalat: browser 'docs' is starting; run \"kabelsalat browser docs\" again for its endpoint\n"
+        );
+        assert!(out.action.is_none());
+    }
+
+    #[test]
+    fn a_stopped_browser_is_started_quietly() {
+        let out = dispatch(&named("notes"), &browser_snapshot(), Path::new("/w"));
+        assert_eq!(out.code, EXIT_OK);
+        assert_eq!(out.stdout, "");
+        assert_eq!(
+            out.stderr,
+            "kabelsalat: starting browser 'notes'; run \"kabelsalat browser notes\" again for its endpoint\n"
+        );
+        assert_eq!(
+            out.action,
+            Some(Action::StartBrowser {
+                uuid: "b-333".into()
+            })
+        );
+    }
+
+    #[test]
+    fn the_poll_hint_repeats_the_selector_that_worked() {
+        let out = dispatch(&named("b-555"), &browser_snapshot(), Path::new("/w"));
+        assert_eq!(
+            out.stderr,
+            "kabelsalat: starting browser 'browser b-555'; run \"kabelsalat browser b-555\" again for its endpoint\n"
+        );
+        assert_eq!(
+            out.action,
+            Some(Action::StartBrowser {
+                uuid: "b-555".into()
+            })
+        );
+    }
+
+    #[test]
+    fn a_going_browser_explains_itself() {
+        let out = dispatch(&named("old"), &browser_snapshot(), Path::new("/w"));
+        assert_eq!(out.code, EXIT_FAILED);
+        assert_eq!(out.stdout, "");
+        assert_eq!(out.stderr, "browser 'old' is being deleted\n");
+        assert!(out.action.is_none());
+    }
+
+    #[test]
+    fn browser_list_prints_six_tab_separated_columns() {
+        let out = dispatch(
+            &Cli::Browser(BrowserCmd::List),
+            &browser_snapshot(),
+            Path::new("/w"),
+        );
+        assert_eq!(out.code, EXIT_OK);
+        assert!(out.action.is_none());
+        assert_eq!(out.stderr, "");
+        assert_eq!(
+            out.stdout,
+            "b-111\tweb\tweb\trunning\tpersistent\thttp://127.0.0.1:41000\n\
+             b-222\tdocs\t-\trunning\tephemeral\t-\n\
+             b-333\tnotes\t-\tstopped\tpersistent\t-\n\
+             b-444\told\tapi\tstopped\tephemeral\t-\n\
+             b-555\t\t-\tstopped\tephemeral\t-\n\
+             b-666\ttwin\t-\tstopped\tpersistent\t-\n\
+             b-777\ttwin\t-\tstopped\tpersistent\t-\n"
+        );
+    }
+
+    #[test]
+    fn browser_list_without_browsers_prints_nothing() {
+        let snapshot = Snapshot {
+            groups: browser_groups(),
+            browsers: Vec::new(),
+        };
+        let out = dispatch(&Cli::Browser(BrowserCmd::List), &snapshot, Path::new("/w"));
+        assert_eq!(out, Outcome::ok(String::new()));
+    }
+
+    #[test]
+    fn help_lists_browser_name_and_list() {
+        let help = help_text();
+        assert!(help.contains("kabelsalat browser [-g <group>]"));
+        assert!(help.contains("kabelsalat browser <name|uuid>"));
+        assert!(help.contains("kabelsalat browser list"));
+        assert!(
+            help.contains("3 group or browser not found"),
+            "help was: {help}"
+        );
     }
 
     // --- session environment ---
@@ -2299,7 +2797,7 @@ mod tests {
 
     #[test]
     fn android_prints_its_endpoints_when_owned_and_booted() {
-        let out = dispatch(&android("web", None), &android_groups(), Path::new("/w"));
+        let out = dispatch_groups(&android("web", None), &android_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stdout, "ctl=/tmp/ctl.sock\nadb=192.168.240.112:5555\n");
         assert!(out.action.is_none());
@@ -2311,7 +2809,7 @@ mod tests {
         if let Some(info) = groups[0].android.as_mut() {
             info.adb = None;
         }
-        let out = dispatch(&android("web", None), &groups, Path::new("/w"));
+        let out = dispatch_groups(&android("web", None), &groups, Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stdout, "");
         assert!(out.stderr.contains("booting"), "{}", out.stderr);
@@ -2321,7 +2819,7 @@ mod tests {
     #[test]
     fn android_asks_the_gui_when_nobody_owns_it() {
         // browser_groups(): nobody has an Android.
-        let out = dispatch(&android("api", None), &browser_groups(), Path::new("/w"));
+        let out = dispatch_groups(&android("api", None), &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stdout, "");
         assert_eq!(
@@ -2335,7 +2833,7 @@ mod tests {
     #[test]
     fn android_refuses_while_another_group_owns_it() {
         for cmd in [None, Some(AndroidCmd::Tap(1, 2))] {
-            let out = dispatch(&android("api", cmd), &android_groups(), Path::new("/w"));
+            let out = dispatch_groups(&android("api", cmd), &android_groups(), Path::new("/w"));
             assert_eq!(out.code, EXIT_GROUP);
             assert!(out.action.is_none());
             assert!(out.stderr.contains("web"), "{}", out.stderr);
@@ -2344,7 +2842,7 @@ mod tests {
 
     #[test]
     fn android_refuses_a_remote_group() {
-        let out = dispatch(&android("box", None), &browser_groups(), Path::new("/w"));
+        let out = dispatch_groups(&android("box", None), &browser_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_GROUP);
         assert!(out.action.is_none());
         assert!(out.stderr.contains("me@box"), "{}", out.stderr);
@@ -2352,9 +2850,9 @@ mod tests {
 
     #[test]
     fn android_on_an_unknown_group_or_without_one_fails() {
-        let out = dispatch(&android("nope", None), &android_groups(), Path::new("/w"));
+        let out = dispatch_groups(&android("nope", None), &android_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_GROUP);
-        let out = dispatch(
+        let out = dispatch_groups(
             &Cli::Android {
                 group: None,
                 cmd: None,
@@ -2368,7 +2866,7 @@ mod tests {
 
     #[test]
     fn a_subcommand_without_an_owned_pane_is_exit_3() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &android("api", Some(AndroidCmd::Tap(1, 2))),
             &browser_groups(),
             Path::new("/w"),
@@ -2379,7 +2877,7 @@ mod tests {
 
     #[test]
     fn a_subcommand_sends_one_line_to_the_owned_pane() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &android("web", Some(AndroidCmd::Tap(10, 20))),
             &android_groups(),
             Path::new("/w"),
@@ -2396,7 +2894,7 @@ mod tests {
 
     #[test]
     fn a_relative_screenshot_path_is_the_callers() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &android("web", Some(AndroidCmd::Screenshot("shots/a.png".into()))),
             &android_groups(),
             Path::new("/home/u/proj"),
@@ -2620,7 +3118,7 @@ mod tests {
     #[test]
     fn an_overview_command_without_any_group_is_a_usage_error_at_dispatch_too() {
         let groups = overview_groups();
-        let root = dispatch(
+        let root = dispatch_groups(
             &Cli::OverviewRoot {
                 group: None,
                 root: Some(PathBuf::from("docs")),
@@ -2635,7 +3133,7 @@ mod tests {
             "stderr was: {}",
             root.stderr
         );
-        let issues = dispatch(
+        let issues = dispatch_groups(
             &Cli::OverviewIssues { group: None },
             &groups,
             Path::new("/w"),
@@ -2646,7 +3144,7 @@ mod tests {
 
     #[test]
     fn overview_root_resolves_a_relative_directory_against_the_caller() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &overview_root("web", Some("docs/plan")),
             &overview_groups(),
             Path::new("/home/u/proj"),
@@ -2665,7 +3163,7 @@ mod tests {
 
     #[test]
     fn overview_root_keeps_an_absolute_directory() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &overview_root("bbb-222", Some("/srv/notes")),
             &overview_groups(),
             Path::new("/home/u/proj"),
@@ -2683,7 +3181,7 @@ mod tests {
     fn overview_root_normalises_dot_and_dotdot_lexically() {
         // gio reports monitor events under the canonical path, so the stored
         // root must already be the clean one or later events never match.
-        let out = dispatch(
+        let out = dispatch_groups(
             &overview_root("web", Some("../y/./z")),
             &overview_groups(),
             Path::new("/w/x"),
@@ -2696,7 +3194,7 @@ mod tests {
                 root: Some(PathBuf::from("/w/y/z")),
             })
         );
-        let absolute = dispatch(
+        let absolute = dispatch_groups(
             &overview_root("web", Some("/r/sub/../docs/.")),
             &overview_groups(),
             Path::new("/w/x"),
@@ -2733,7 +3231,7 @@ mod tests {
 
     #[test]
     fn overview_root_clear_asks_the_gui_to_unset() {
-        let out = dispatch(
+        let out = dispatch_groups(
             &overview_root("web", None),
             &overview_groups(),
             Path::new("/w"),
@@ -2751,7 +3249,7 @@ mod tests {
     #[test]
     fn overview_refuses_a_remote_group() {
         for cli in [overview_root("box", Some("docs")), overview_issues("box")] {
-            let out = dispatch(&cli, &overview_groups(), Path::new("/w"));
+            let out = dispatch_groups(&cli, &overview_groups(), Path::new("/w"));
             assert_eq!(out.code, EXIT_GROUP);
             assert!(out.action.is_none());
             assert_eq!(
@@ -2764,7 +3262,7 @@ mod tests {
     #[test]
     fn overview_on_an_unknown_group_fails_like_run() {
         for cli in [overview_root("nope", Some("docs")), overview_issues("nope")] {
-            let out = dispatch(&cli, &overview_groups(), Path::new("/w"));
+            let out = dispatch_groups(&cli, &overview_groups(), Path::new("/w"));
             assert_eq!(out.code, EXIT_GROUP);
             assert!(out.action.is_none());
             assert!(out.stderr.contains("nope"), "stderr was: {}", out.stderr);
@@ -2773,7 +3271,7 @@ mod tests {
 
     #[test]
     fn overview_issues_prints_tab_separated_lines_from_the_snapshot() {
-        let out = dispatch(&overview_issues("web"), &overview_groups(), Path::new("/w"));
+        let out = dispatch_groups(&overview_issues("web"), &overview_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert!(out.action.is_none());
         assert_eq!(out.stderr, "");
@@ -2786,7 +3284,7 @@ mod tests {
 
     #[test]
     fn overview_issues_with_none_prints_nothing_and_succeeds() {
-        let out = dispatch(&overview_issues("api"), &overview_groups(), Path::new("/w"));
+        let out = dispatch_groups(&overview_issues("api"), &overview_groups(), Path::new("/w"));
         assert_eq!(out.code, EXIT_OK);
         assert_eq!(out.stdout, "");
         assert_eq!(out.stderr, "");

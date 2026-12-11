@@ -140,14 +140,7 @@ pub fn run() {
             }
         };
     let args = match &parsed {
-        cli::Cli::Browser { group: Some(group) } => {
-            vec![
-                args[0].clone(),
-                "browser".into(),
-                "-g".into(),
-                group.clone(),
-            ]
-        }
+        cli::Cli::Browser(cmd) => cli::browser_argv(&args[0], cmd),
         cli::Cli::Android {
             group: Some(group),
             cmd,

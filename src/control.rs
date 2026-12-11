@@ -197,7 +197,13 @@ pub fn handle_command_line(
     let cwd = command_line
         .cwd()
         .unwrap_or_else(|| std::path::PathBuf::from("/"));
-    let outcome = cli::dispatch(&parsed, &snapshot(), &cwd);
+    // Task 10 publishes browsers too; until then the snapshot carries groups
+    // only.
+    let snapshot = cli::Snapshot {
+        groups: snapshot(),
+        browsers: Vec::new(),
+    };
+    let outcome = cli::dispatch(&parsed, &snapshot, &cwd);
 
     if !outcome.stdout.is_empty() {
         command_line.print_literal(&outcome.stdout);
@@ -234,6 +240,9 @@ pub fn handle_command_line(
                 return glib::ExitCode::new(cli::EXIT_NOT_RUNNING);
             }
         }
+        // Not produced until Task 10 publishes browsers in the snapshot; the
+        // request to the GUI is wired there.
+        Some(Action::StartBrowser { .. }) => {}
         // As for the browser: the endpoints arrive in the group's tmux
         // sessions once Android has booted, so nothing is printed.
         Some(Action::OpenAndroid { group_uuid }) => {
