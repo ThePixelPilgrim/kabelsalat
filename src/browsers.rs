@@ -362,6 +362,24 @@ fn replay_target(scan: &Scan, old: &str) -> Option<String> {
     })
 }
 
+/// The uuids of groups whose `browser` names a browser directory that is
+/// missing or has no readable meta; the app clears those links. Nothing is
+/// deleted.
+pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
+    groups
+        .iter()
+        .filter(|group| {
+            group.browser.as_ref().is_some_and(|browser| {
+                !scan
+                    .browsers
+                    .iter()
+                    .any(|e| &e.name == browser && matches!(e.meta, MetaRead::Ok(_)))
+            })
+        })
+        .map(|group| group.uuid.clone())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -922,5 +940,49 @@ mod tests {
                 rename("g2", "n2"),
             ]
         );
+    }
+
+    #[test]
+    fn links_to_a_missing_directory_are_cleared() {
+        let groups = [group("g1", "a", Some("gone")), group("g2", "b", None)];
+        let scan = Scan {
+            browsers: vec![entry(
+                "b1",
+                MetaRead::Ok(meta("b1", "n", None, None)),
+                &["meta.json"],
+            )],
+            old: vec![],
+        };
+        assert_eq!(plan_links(&groups, &scan), vec!["g1".to_string()]);
+    }
+
+    #[test]
+    fn links_to_a_directory_without_readable_meta_are_cleared() {
+        let groups = [group("g1", "a", Some("b1")), group("g2", "b", Some("b2"))];
+        let scan = Scan {
+            browsers: vec![
+                entry("b1", MetaRead::Unreadable("eof".into()), &["meta.json"]),
+                entry("b2", MetaRead::Missing, &["profile"]),
+            ],
+            old: vec![],
+        };
+        assert_eq!(
+            plan_links(&groups, &scan),
+            vec!["g1".to_string(), "g2".to_string()]
+        );
+    }
+
+    #[test]
+    fn healthy_link_is_kept() {
+        let groups = [group("g1", "a", Some("b1"))];
+        let scan = Scan {
+            browsers: vec![entry(
+                "b1",
+                MetaRead::Ok(meta("b1", "n", None, None)),
+                &["meta.json", "profile"],
+            )],
+            old: vec![],
+        };
+        assert_eq!(plan_links(&groups, &scan), Vec::<String>::new());
     }
 }
