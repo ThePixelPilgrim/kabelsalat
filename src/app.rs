@@ -234,6 +234,8 @@ const CDP_POLL_TRIES: u32 = 100;
 const TAB_ACTIONS: &str = "browser";
 /// The action group of the pane strip's `+` menu.
 const PLUS_ACTIONS: &str = "browsers";
+/// The header popover's custom slot for the CDP row.
+const CDP_ROW: &str = "cdp";
 /// The side of a tab's origin dot, in pixels.
 const DOT_SIZE: u32 = 32;
 /// The indicator on a persistent browser's tab.
@@ -546,8 +548,12 @@ struct PaneHost {
     /// What every browser's menu offers now, gated by start-up maintenance,
     /// by uuid (`mark_pages`).
     menus: Rc<RefCell<HashMap<String, browsers::Menu>>>,
-    /// The `+` menu's stopped persistent browsers (`browsers::start_menu`).
+    /// The start menu's stopped persistent browsers (`browsers::start_menu`),
+    /// shown by the strip's `+` and the header popover.
     start_sections: Rc<RefCell<Vec<browsers::StartSection>>>,
+    /// The start menu's actions (`PLUS_ACTIONS`), inserted on the host and
+    /// on the header popover.
+    start_actions: gio::SimpleActionGroup,
     /// The `+` menu's "New browser…" and Start: enabled once browsers may
     /// spawn.
     spawn_actions: [gio::SimpleAction; 2],
@@ -695,7 +701,11 @@ impl PaneHost {
             }
         });
         plus_actions.add_action(&start);
-        for entry in MenuEntry::ALL {
+        // A stopped browser's submenu has no Close (`submenu_entries`).
+        for entry in MenuEntry::ALL
+            .into_iter()
+            .filter(|entry| *entry != MenuEntry::Close)
+        {
             let simple = gio::SimpleAction::new(entry.name(), Some(gtk::glib::VariantTy::STRING));
             simple.connect_activate({
                 let input = input.clone();
@@ -717,7 +727,8 @@ impl PaneHost {
             let start_sections = start_sections.clone();
             let menus = menus.clone();
             move |button| {
-                let model = plus_menu(&start_sections.borrow(), &menus.borrow());
+                let model = gio::Menu::new();
+                append_start_menu(&model, &start_sections.borrow(), &menus.borrow());
                 button.set_menu_model(Some(&model));
             }
         });
@@ -730,6 +741,7 @@ impl PaneHost {
             syncing,
             menus,
             start_sections,
+            start_actions: plus_actions,
             spawn_actions: [new_browser, start],
             dots: RefCell::new(HashMap::new()),
         }
@@ -901,14 +913,15 @@ fn browser_menu_msg(entry: MenuEntry, uuid: String) -> Msg {
     }
 }
 
-/// The `+` menu's model: "New browser…", then a section per
-/// `browsers::start_menu` section with a submenu per stopped browser — Start,
-/// then what its menu (`menus`) offers (`browsers::submenu_entries`).
-fn plus_menu(
+/// Append the start menu (the strip's `+`, the header popover) to `menu`:
+/// "New browser…", then a section per `browsers::start_menu` section with a
+/// submenu per stopped browser — Start, then what its menu (`menus`) offers
+/// (`browsers::submenu_entries`).
+fn append_start_menu(
+    menu: &gio::Menu,
     sections: &[browsers::StartSection],
     menus: &HashMap<String, browsers::Menu>,
-) -> gio::Menu {
-    let menu = gio::Menu::new();
+) {
     let first = gio::Menu::new();
     first.append(Some("New browser…"), Some(&format!("{PLUS_ACTIONS}.new")));
     menu.append_section(None, &first);
@@ -939,7 +952,6 @@ fn plus_menu(
         }
         menu.append_section(Some(&section.label), &items);
     }
-    menu
 }
 
 pub struct App {
@@ -992,11 +1004,16 @@ pub struct App {
     /// Wraps the window content; carries the transient failure notices that do
     /// not deserve a dialog.
     toast_overlay: adw::ToastOverlay,
-    /// Popover behind the header bar's browser overflow button.
-    browser_menu: gtk::Popover,
+    /// Popover behind the header bar's browser button: the active group's
+    /// home CDP endpoint (`cdp_row`, while it has a home), then the start
+    /// menu (`append_start_menu`). Rebuilt each time it opens.
+    browser_menu: gtk::PopoverMenu,
+    /// Whether the popover shows the CDP row now (`header_browser_parts`),
+    /// kept by `refresh_cdp_menu` for the popover's rebuild.
+    cdp_shown: Rc<Cell<bool>>,
     /// Popover behind the header bar's primary (hamburger) menu button.
     primary_menu: gtk::Popover,
-    /// Endpoint row in the browser overflow menu: dimmed "CDP: unavailable"
+    /// Endpoint row in the header popover: dimmed "CDP: unavailable"
     /// until discovery succeeds, then `127.0.0.1:<port>` plus a live copy
     /// button.
     cdp_label: gtk::Label,
@@ -1712,35 +1729,15 @@ impl SimpleComponent for App {
 
                 pack_end = &gtk::MenuButton {
                     set_icon_name: "view-more-symbolic",
-                    set_tooltip_text: Some("This group's browser"),
+                    set_tooltip_text: Some("Browsers"),
                     // The active group's home's CDP endpoint, also while it
-                    // is stopped ("unavailable"). The browser actions live
-                    // in the tab menu and, for a stopped browser, in the
-                    // `+` menu.
+                    // is stopped ("unavailable"), then the strip's start
+                    // menu, reachable also while no page is shown. The
+                    // running browsers' actions live in the tab menu.
                     #[watch]
-                    set_visible: model.active_group_linked(),
-
-                    #[wrap(Some)]
-                    set_popover = &browser_menu.clone() {
-                        #[wrap(Some)]
-                        set_child = &gtk::Box {
-                            set_orientation: gtk::Orientation::Vertical,
-                            set_spacing: 6,
-
-                            gtk::Label {
-                                set_label: "This group's browser (KABELSALAT_CDP)",
-                                set_xalign: 0.0,
-                                add_css_class: "heading",
-                            },
-
-                            gtk::Box {
-                                set_orientation: gtk::Orientation::Horizontal,
-                                set_spacing: 6,
-                                append: &cdp_label.clone(),
-                                append: &cdp_copy.clone(),
-                            },
-                        },
-                    },
+                    set_visible: model.header_browser_parts().0,
+                    set_popover: Some(&browser_menu),
+                    set_create_popup_func: browser_popup,
                 },
             },
 
@@ -2026,7 +2023,8 @@ impl SimpleComponent for App {
             stack: gtk::Stack::new(),
             browser_paned: gtk::Paned::new(gtk::Orientation::Horizontal),
             toast_overlay: adw::ToastOverlay::new(),
-            browser_menu: gtk::Popover::new(),
+            browser_menu: gtk::PopoverMenu::from_model(None::<&gio::MenuModel>),
+            cdp_shown: Rc::new(Cell::new(false)),
             primary_menu: gtk::Popover::new(),
             cdp_label: gtk::Label::builder()
                 .label("CDP: unavailable")
@@ -2105,7 +2103,6 @@ impl SimpleComponent for App {
         if model.autostart == autostart::Status::Stale {
             model.autostart_change(autostart::install, "Boot-resume unit repaired");
         }
-        let cdp_label = model.cdp_label.clone();
         let cdp_copy = model.cdp_copy.clone();
         cdp_copy.connect_clicked({
             let sender = sender.clone();
@@ -2115,6 +2112,41 @@ impl SimpleComponent for App {
                 sender.input(Msg::CopyCdpEndpoint);
             }
         });
+        // The header popover shares the strip's start menu: its actions,
+        // its sections and every browser's menu, so the stopped browsers
+        // are reachable while no page is shown.
+        browser_menu.insert_action_group(PLUS_ACTIONS, Some(&model.panes.start_actions));
+        let cdp_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        cdp_row.set_margin_start(6);
+        cdp_row.set_margin_end(6);
+        cdp_row.append(&model.cdp_label);
+        cdp_row.append(&cdp_copy);
+        let browser_popup = {
+            let browser_menu = browser_menu.clone();
+            let cdp_shown = model.cdp_shown.clone();
+            let start_sections = model.panes.start_sections.clone();
+            let menus = model.panes.menus.clone();
+            move |_: &gtk::MenuButton| {
+                // A new model drops the old one's custom slot; take the row
+                // out first so it can go into the new one.
+                if cdp_row.parent().is_some() {
+                    browser_menu.remove_child(&cdp_row);
+                }
+                let model = gio::Menu::new();
+                if cdp_shown.get() {
+                    let section = gio::Menu::new();
+                    let item = gio::MenuItem::new(None, None);
+                    item.set_attribute_value("custom", Some(&CDP_ROW.to_variant()));
+                    section.append_item(&item);
+                    model.append_section(Some("This group's browser (KABELSALAT_CDP)"), &section);
+                }
+                append_start_menu(&model, &start_sections.borrow(), &menus.borrow());
+                browser_menu.set_menu_model(Some(&model));
+                if cdp_shown.get() {
+                    browser_menu.add_child(&cdp_row, CDP_ROW);
+                }
+            }
+        };
         let widgets = view_output!();
         // The overview page sits next to the terminal box built in `view!`;
         // the stack starts on the terminals and `sync_overview` switches it.
@@ -2614,6 +2646,8 @@ impl SimpleComponent for App {
                     group.name = name.trim().to_string();
                     group.default_url = default_url;
                     self.rebuild_list();
+                    // The start menus' section labels name groups.
+                    self.mark_pages();
                 }
             }
             Msg::NavNext => self.navigate(1),
@@ -2837,8 +2871,10 @@ impl SimpleComponent for App {
                 };
                 group.name = name;
                 // save_state() at the bottom of update() republishes the
-                // snapshot the CLI reads; rebuild_list() redraws the header.
+                // snapshot the CLI reads; rebuild_list() redraws the header,
+                // mark_pages() the start menus' section labels.
                 self.rebuild_list();
+                self.mark_pages();
             }
             // A discovery answer saves only when it changed a tab, like the
             // local tick; every other host event is a layout change.
@@ -3026,7 +3062,8 @@ impl App {
         // (missing, unreadable, ephemeral, of a later version) are dropped
         // (persisted by the next save); several groups may link one
         // browser. A group that had its browser open and lost its link gets
-        // a fresh one with the restores. The sweep and the orphan reaping work from this scan too.
+        // a fresh one with the restores. The sweep and the orphan reaping
+        // work from this scan too.
         let scan = browsers::scan(&self.state_dir);
         self.load_browsers(&scan);
         // `plan_links` keeps exactly the links to browsers `load_browsers`
@@ -4078,8 +4115,19 @@ impl App {
             .any(|start| self.start_serves(start, group, true))
     }
 
+    /// The header's browser popover for the active group: (button shown,
+    /// CDP row shown), `header_browser_parts`. No active group, no button.
+    fn header_browser_parts(&self) -> (bool, bool) {
+        match self.active_group() {
+            Some(_) => {
+                header_browser_parts(!self.active_group_is_remote(), self.active_group_linked())
+            }
+            None => (false, false),
+        }
+    }
+
     /// Does the active group have a home, running or not? Drives the
-    /// header's CDP popover button.
+    /// header popover's CDP row.
     fn active_group_linked(&self) -> bool {
         self.active_group()
             .and_then(|id| self.groups.iter().find(|g| g.id == id))
@@ -4224,9 +4272,10 @@ impl App {
         self.toast_overlay.add_toast(adw::Toast::new(message));
     }
 
-    /// Reflect the active group's CDP state in the overflow menu. The label
+    /// Reflect the active group's CDP state in the header popover. The label
     /// shows host:port; the copy button carries the full http:// URL.
     fn refresh_cdp_menu(&self) {
+        self.cdp_shown.set(self.header_browser_parts().1);
         let url = self
             .active_group()
             .and_then(|id| self.groups.iter().find(|g| g.id == id))
@@ -4460,7 +4509,7 @@ impl App {
                 }
                 match browsers::spawn_gate(self.browser_maintenance_done) {
                     // A failed start hides the empty area again
-                    // (`settle_area`).
+                    // (`settle_areas`).
                     SpawnGate::Now => self.start_home(id, true),
                     // Start-up maintenance may still be ending an orphan on
                     // this very profile: the spawn waits for it.
@@ -4647,12 +4696,9 @@ impl App {
             .and_then(|id| self.groups.iter().find(|g| g.id == id))
             .map(|g| g.name.clone())
             .unwrap_or_default();
-        let taken: Vec<String> = browsers::taken_names(&self.browsers, None)
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        let refs: Vec<&str> = taken.iter().map(String::as_str).collect();
-        let name = browsers::auto_name(&browsers::name_base(&group_name), &refs);
+        let taken = self.taken_names(None);
+        let name = browsers::auto_name(&browsers::name_base(&group_name), &taken);
+        let taken: Vec<String> = taken.into_iter().map(str::to_string).collect();
         self.name_dialog("New Browser", "Create", &name, taken, |name| {
             Msg::NewBrowser { name }
         });
@@ -4663,7 +4709,8 @@ impl App {
         let Some(model) = self.browsers.get(uuid) else {
             return;
         };
-        let taken: Vec<String> = browsers::taken_names(&self.browsers, Some(uuid))
+        let taken: Vec<String> = self
+            .taken_names(Some(uuid))
             .into_iter()
             .map(str::to_string)
             .collect();
@@ -4812,7 +4859,7 @@ impl App {
             port: None,
         };
         let uuid = identity.uuid.clone();
-        // A failed spawn hides the empty area again (`settle_area`).
+        // A failed spawn hides the empty area again (`settle_areas`).
         self.show_in_active(PaneKind::Browser(uuid.clone()));
         let (model, effects) = BrowserModel::create(identity, &mut self.tokens);
         let mut queue = VecDeque::new();
@@ -5096,7 +5143,8 @@ impl App {
 
     /// `Effect::Spawn`: launch Chromium on the browser's `profile/` (after a
     /// set-aside `profile.old` or an owed migration rename is put in place,
-    /// see `browser::spawn_existing`), with the linked group's default URL.
+    /// see `browser::spawn_existing`), with the default URL of its first home
+    /// group that has one, else of its origin group.
     /// Its page joins the global host quietly — no focus, selected only by
     /// its home groups that have no selection of their own; whether an area
     /// shows is the caller's. Returns `Spawned` or `SpawnFailed`.
@@ -5754,7 +5802,10 @@ impl App {
     }
 
     /// Take the starts group `id` waits for — its home's, or its selected
-    /// browser's (`state::start_serves`) — out of the spawn queue.
+    /// browser's (`state::start_serves`) — out of the spawn queue. A start
+    /// is not owned by one group: a browser queued for another group too (a
+    /// shared home, or one both selected) is cancelled for that group as
+    /// well, so Alt-2 Hide here leaves it stopped there until asked again.
     fn cancel_queued_for(&mut self, id: usize) {
         let Some(group) = self.groups.iter().find(|g| g.id == id) else {
             return;
@@ -5774,20 +5825,24 @@ impl App {
     /// joins quietly (`open_selections`). The area keeps its visibility; a
     /// failed start hides it again if it is empty (`settle_areas`). A group
     /// that vanished, or whose home runs or is about to meanwhile, and a
-    /// browser no longer stopped, are simply skipped.
+    /// browser no longer stopped, are simply skipped, and so is a start no
+    /// longer queued — cancelled (Alt-2 Hide, `cancel_queued_for`) after its
+    /// idle message was scheduled; the batch's held notices and the next
+    /// start still follow.
     fn restore_browser(&mut self, start: PendingStart) {
-        self.pending_browser_restore.retain(|s| *s != start);
-        let wanted = match &start {
-            PendingStart::Home(id) => self
-                .groups
-                .iter()
-                .find(|g| g.id == *id)
-                .is_some_and(|g| !self.page_facts(g).coming()),
-            PendingStart::Browser(uuid) => self
-                .browsers
-                .get(uuid)
-                .is_some_and(|model| model.run_state() == RunState::Stopped),
-        };
+        let queued = take_queued_spawn(&mut self.pending_browser_restore, &start);
+        let wanted = queued
+            && match &start {
+                PendingStart::Home(id) => self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == *id)
+                    .is_some_and(|g| !self.page_facts(g).coming()),
+                PendingStart::Browser(uuid) => self
+                    .browsers
+                    .get(uuid)
+                    .is_some_and(|model| model.run_state() == RunState::Stopped),
+            };
         // "Active": the start brings up a page the active group waits for.
         let active = self
             .active_group()
@@ -6807,8 +6862,9 @@ impl App {
     /// a pruned group hears `Event::OriginRemoved` first: one a remaining
     /// group uses (home or selection) is kept running without an origin;
     /// otherwise an ephemeral one ends and a persistent one is stopped and
-    /// kept. Then the pruned groups' links go with them. A pruned group that owns Android has it closed
-    /// first (`close_android`), so its page leaves the global host.
+    /// kept. Then the pruned groups' links go with them. A pruned group that
+    /// owns Android has it closed first (`close_android`), so its page
+    /// leaves the global host.
     fn prune_empty_groups(&mut self) {
         let live: HashSet<usize> = self.tabs.iter().map(|t| t.group).collect();
         if self.groups.iter().all(|g| live.contains(&g.id)) {
@@ -8230,6 +8286,21 @@ fn queue_browser_spawn(pending: &mut Vec<PendingStart>, start: PendingStart) {
     if !pending.contains(&start) {
         pending.push(start);
     }
+}
+
+/// Take `start` out of the spawn queue; whether it was still there — not
+/// cancelled meanwhile, nor already run. Pure.
+fn take_queued_spawn(pending: &mut Vec<PendingStart>, start: &PendingStart) -> bool {
+    let queued = pending.contains(start);
+    pending.retain(|s| s != start);
+    queued
+}
+
+/// The header's browser popover for the active group, from whether the
+/// group is local and whether it has a home: (button shown, CDP block
+/// shown). Pure.
+fn header_browser_parts(local: bool, linked: bool) -> (bool, bool) {
+    (local || linked, linked)
 }
 
 /// Take every start `cancelled` picks out of the spawn queue; returns them,
@@ -10257,6 +10328,62 @@ mod tests {
             pending,
             vec![Home(3), Browser("b".into()), Home(7), Browser("c".into())]
         );
+    }
+
+    #[test]
+    fn taking_a_queued_start_says_whether_it_was_still_queued() {
+        use PendingStart::*;
+        let mut pending = vec![Home(3), Browser("b".into()), Home(1)];
+        assert!(take_queued_spawn(&mut pending, &Browser("b".into())));
+        assert_eq!(pending, vec![Home(3), Home(1)]);
+        assert!(
+            !take_queued_spawn(&mut pending, &Browser("b".into())),
+            "cancelled or already run"
+        );
+        assert_eq!(pending, vec![Home(3), Home(1)]);
+    }
+
+    #[test]
+    fn browser_menu_entries_map_to_their_messages() {
+        let msg = |entry| browser_menu_msg(entry, "u".to_string());
+        assert!(matches!(
+            msg(MenuEntry::Rename),
+            Msg::RenameBrowserDialog { uuid } if uuid == "u"
+        ));
+        assert!(matches!(
+            msg(MenuEntry::Close),
+            Msg::CloseBrowser { uuid } if uuid == "u"
+        ));
+        for (entry, want) in [
+            (MenuEntry::SaveBaseline, UserAction::SaveBaseline),
+            (MenuEntry::UpdateBaseline, UserAction::SaveBaseline),
+            (MenuEntry::Reset, UserAction::ResetToBaseline),
+            (MenuEntry::Delete, UserAction::Delete),
+        ] {
+            assert!(
+                matches!(
+                    msg(entry),
+                    Msg::BrowserAction { uuid, action } if uuid == "u" && action == want
+                ),
+                "{entry:?}"
+            );
+        }
+        let closing: Vec<MenuEntry> = MenuEntry::ALL
+            .into_iter()
+            .filter(|entry| matches!(msg(*entry), Msg::CloseBrowser { .. }))
+            .collect();
+        assert_eq!(closing, vec![MenuEntry::Close], "only Close closes");
+    }
+
+    #[test]
+    fn the_header_popover_shows_for_a_local_group_and_its_cdp_block_with_a_home() {
+        // (local, linked) -> (button, cdp block)
+        assert_eq!(header_browser_parts(true, true), (true, true));
+        assert_eq!(header_browser_parts(true, false), (true, false));
+        // A remote group's home keeps its endpoint row (no KABELSALAT_CDP
+        // there, the tooltip says so).
+        assert_eq!(header_browser_parts(false, true), (true, true));
+        assert_eq!(header_browser_parts(false, false), (false, false));
     }
 
     #[test]

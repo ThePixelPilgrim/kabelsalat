@@ -981,8 +981,9 @@ pub enum RestoreStart {
 /// A file without `open_browsers` (written before browsers were shared)
 /// restores the home of every group with `browser_open`, as before.
 /// Duplicates are dropped, and so is the `Home` of a group whose home (with
-/// a model) an earlier `Home` already starts: one browser starts once. Ephemeral browsers other than homes are not
-/// recreated: their identity ended with them. Pure.
+/// a model) an earlier `Home` already starts: one browser starts once.
+/// Ephemeral browsers other than homes are not recreated: their identity
+/// ended with them. Pure.
 pub fn restore_starts(saved: &SavedState, has_model: impl Fn(&str) -> bool) -> Vec<RestoreStart> {
     let mut starts: Vec<RestoreStart> = Vec::new();
     let mut push = |start: RestoreStart| {
