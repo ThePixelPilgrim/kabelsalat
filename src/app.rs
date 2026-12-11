@@ -4298,7 +4298,7 @@ impl App {
 
     /// `Effect::Spawn`: launch Chromium on the browser's `profile/` (after a
     /// set-aside `profile.old` or an owed migration rename is put in place,
-    /// see `browser::spawn_linked`), with the linked group's default URL.
+    /// see `browser::spawn_existing`), with the linked group's default URL.
     /// Its page joins the linked group's host quietly — no focus, the front
     /// pane only when it is the first; whether the area shows is the
     /// caller's — or no host without a group. Returns `Spawned` or
@@ -4314,17 +4314,7 @@ impl App {
         let default_url = group_id
             .and_then(|id| self.groups.iter().find(|g| g.id == id))
             .and_then(|g| g.default_url.clone());
-        let mut link = Some(uuid.to_string());
-        // Never called: the link is set, so `spawn_linked` makes no browser.
-        let new_meta = || browsers::BrowserMeta {
-            uuid: uuid.to_string(),
-            name: String::new(),
-            origin_group: None,
-            migrated_from: None,
-            binary: None,
-            persistence: None,
-        };
-        let result = browser::spawn_linked(&self.state_dir, &mut link, new_meta, |profile| {
+        let result = browser::spawn_existing(&self.state_dir, uuid, |profile| {
             Browser::spawn(
                 profile,
                 default_url.as_deref(),

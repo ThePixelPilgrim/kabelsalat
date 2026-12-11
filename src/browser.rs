@@ -21,9 +21,8 @@ use klamottenkiste::WaylandPane;
 use relm4::gtk::prelude::WidgetExt;
 
 use crate::browsers::{
-    BrowserMeta, MetaRead, MigrationStep, OLD_ROOT, Scan, StartFacts, StartStep, SweepStep,
-    TRASH_PREFIX, Token, browser_dir, profile_old_path, profile_path, read_meta, start_step,
-    write_meta,
+    MetaRead, MigrationStep, OLD_ROOT, Scan, StartFacts, StartStep, SweepStep, TRASH_PREFIX, Token,
+    browser_dir, profile_old_path, profile_path, read_meta, start_step, write_meta,
 };
 
 /// A captured pane frame and why a capture failed. Re-exported so the rest of
@@ -253,9 +252,6 @@ pub struct Browser {
     token: Token,
     /// The registry `spawn` put the child's pid in; `Drop` takes it out.
     pids: LivePids,
-    /// CDP endpoint, once discovery has read `DevToolsActivePort`. Runtime
-    /// state only; `None` until discovery completes, and forever if it fails.
-    cdp: Option<CdpEndpoint>,
     /// The candidate name of the binary this incarnation runs.
     binary: String,
 }
@@ -274,7 +270,7 @@ impl Browser {
     /// Create a pane, then launch Chromium into its Wayland socket.
     ///
     /// `profile` is Chromium's `--user-data-dir`, a browser directory's
-    /// `profile/` (see [`spawn_linked`]); it is created with mode 0700 if
+    /// `profile/` (see [`spawn_existing`]); it is created with mode 0700 if
     /// missing. On any failure the pane is torn down before returning, so no
     /// blank pane is ever left behind, and a profile directory this call
     /// created is rolled back.
@@ -403,7 +399,6 @@ impl Browser {
             profile,
             token,
             pids: pids.clone(),
-            cdp: None,
             binary: binary_name,
         })
     }
@@ -425,17 +420,17 @@ impl Browser {
         // SAFETY: `this` is never used again and its `Drop` never runs, so
         // every field is read out exactly once; the fields not handed on are
         // dropped here, so nothing leaks.
-        let (pane, child, profile, token, pids, cdp) = unsafe {
+        let (pane, child, profile, token, pids, binary) = unsafe {
             (
                 std::ptr::read(&this.pane),
                 std::ptr::read(&this.child),
                 std::ptr::read(&this.profile),
                 std::ptr::read(&this.token),
                 std::ptr::read(&this.pids),
-                std::ptr::read(&this.cdp),
+                std::ptr::read(&this.binary),
             )
         };
-        drop((pids, cdp));
+        drop((pids, binary));
         BrowserParts {
             pane,
             child,
@@ -480,16 +475,6 @@ impl Browser {
     /// The profile directory backing this browser.
     pub fn profile(&self) -> &Path {
         &self.profile
-    }
-
-    /// Record the discovered CDP endpoint.
-    pub fn set_cdp(&mut self, endpoint: CdpEndpoint) {
-        self.cdp = Some(endpoint);
-    }
-
-    /// The endpoint's HTTP URL, if discovery has completed.
-    pub fn cdp_url(&self) -> Option<String> {
-        self.cdp.as_ref().map(CdpEndpoint::url)
     }
 }
 
@@ -1124,92 +1109,60 @@ fn create_profile_dir(profile: &Path) -> std::io::Result<()> {
     builder.create(profile)
 }
 
-/// Start a group's browser: on its linked browser directory `link`, or on a
-/// new one.
-///
-/// Without a link, the directory for `new_meta()` is made with its
-/// `meta.json` first, `link` set to its uuid, and `spawn` called with its
-/// `profile/`; if the spawn fails, the directory and the link go again.
-///
-/// With a link, `spawn` gets the linked `profile/`, after what
-/// [`start_step`] decides: a `profile.old` without `profile/` is renamed
-/// back first, else a migration rename still owed runs first. If that
-/// rename fails, [`BrowserError::Restore`] or [`BrowserError::Migration`]
-/// is returned without spawning, and nothing is deleted, so neither the
-/// set-aside profile nor the old one is cut off by a fresh one. A failed
-/// spawn keeps the directory and the link.
-pub fn spawn_linked<T>(
+/// Start the existing browser `uuid`: `spawn` gets its `profile/`, after
+/// what [`start_step`] decides: a `profile.old` without `profile/` is
+/// renamed back first, else a migration rename still owed runs first. If
+/// that rename fails, [`BrowserError::Restore`] or
+/// [`BrowserError::Migration`] is returned without spawning, and nothing is
+/// deleted, so neither the set-aside profile nor the old one is cut off by a
+/// fresh one. A failed spawn keeps the directory.
+pub fn spawn_existing<T>(
     state_dir: &Path,
-    link: &mut Option<String>,
-    new_meta: impl FnOnce() -> BrowserMeta,
+    uuid: &str,
     spawn: impl FnOnce(&Path) -> Result<T, BrowserError>,
 ) -> Result<T, BrowserError> {
-    spawn_linked_by(state_dir, link, new_meta, spawn, |from, to| {
-        std::fs::rename(from, to)
-    })
+    spawn_existing_by(state_dir, uuid, spawn, |from, to| std::fs::rename(from, to))
 }
 
-/// [`spawn_linked`] with the rename of a linked browser's first step
-/// injected, so a test can make it fail whoever runs it.
-fn spawn_linked_by<T>(
+/// [`spawn_existing`] with the rename of the first step injected, so a test
+/// can make it fail whoever runs it.
+fn spawn_existing_by<T>(
     state_dir: &Path,
-    link: &mut Option<String>,
-    new_meta: impl FnOnce() -> BrowserMeta,
+    uuid: &str,
     spawn: impl FnOnce(&Path) -> Result<T, BrowserError>,
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<T, BrowserError> {
-    if let Some(uuid) = link.as_deref() {
-        let dir = browser_dir(state_dir, uuid);
-        let profile = profile_path(&dir);
-        let migrated_from = match read_meta(&dir) {
-            MetaRead::Ok(meta) => meta.migrated_from,
-            MetaRead::Missing | MetaRead::Unreadable(_) => None,
-        };
-        let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
-        let facts = StartFacts {
-            profile: present(&profile),
-            profile_old: present(&profile_old_path(&dir)),
-            old_dir: migrated_from
-                .as_ref()
-                .is_some_and(|old| present(&state_dir.join(OLD_ROOT).join(old))),
-        };
-        match start_step(migrated_from.as_deref(), facts) {
-            StartStep::Spawn => {}
-            StartStep::RestoreOld => {
-                rename(&profile_old_path(&dir), &profile)
-                    .map_err(|err| BrowserError::Restore(dir.clone(), err))?;
-            }
-            StartStep::RenameFirst { old } => {
-                rename(&state_dir.join(OLD_ROOT).join(&old), &profile)
-                    .map_err(BrowserError::Migration)?;
-            }
+    let dir = browser_dir(state_dir, uuid);
+    let profile = profile_path(&dir);
+    let migrated_from = match read_meta(&dir) {
+        MetaRead::Ok(meta) => meta.migrated_from,
+        MetaRead::Missing | MetaRead::Unreadable(_) => None,
+    };
+    let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    let facts = StartFacts {
+        profile: present(&profile),
+        profile_old: present(&profile_old_path(&dir)),
+        old_dir: migrated_from
+            .as_ref()
+            .is_some_and(|old| present(&state_dir.join(OLD_ROOT).join(old))),
+    };
+    match start_step(migrated_from.as_deref(), facts) {
+        StartStep::Spawn => {}
+        StartStep::RestoreOld => {
+            rename(&profile_old_path(&dir), &profile)
+                .map_err(|err| BrowserError::Restore(dir.clone(), err))?;
         }
-        return spawn(&profile);
-    }
-    let meta = new_meta();
-    let dir = browser_dir(state_dir, &meta.uuid);
-    if let Err(err) = write_meta(&dir, &meta) {
-        // A fresh uuid: whatever is there, this call made it.
-        let _ = remove_profile(&dir);
-        return Err(BrowserError::Profile(err));
-    }
-    *link = Some(meta.uuid.clone());
-    let result = spawn(&profile_path(&dir));
-    if result.is_err() {
-        if let Err(err) = remove_profile(&dir) {
-            eprintln!(
-                "kabelsalat: could not remove browser directory {}: {err}",
-                dir.display()
-            );
+        StartStep::RenameFirst { old } => {
+            rename(&state_dir.join(OLD_ROOT).join(&old), &profile)
+                .map_err(BrowserError::Migration)?;
         }
-        *link = None;
     }
-    result
+    spawn(&profile)
 }
 
 /// Move the old profile `browsers/<old>` into browser `browser_uuid` as its
 /// `profile/`: the one rename of the migration, at start-up
-/// ([`run_migration`]). [`spawn_linked`] makes the same rename when a start
+/// ([`run_migration`]). [`spawn_existing`] makes the same rename when a start
 /// finds it still owed.
 pub fn migrate_profile(state_dir: &Path, old: &str, browser_uuid: &str) -> std::io::Result<()> {
     std::fs::rename(
@@ -1662,7 +1615,7 @@ fn is_executable_file(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::browsers::ROOT;
+    use crate::browsers::{BrowserMeta, ROOT};
     use std::ffi::OsString;
 
     /// A grace for tests: never the 3 s production constant.
@@ -3478,94 +3431,38 @@ mod tests {
     }
 
     #[test]
-    fn spawn_linked_without_a_link_makes_meta_links_and_spawns_in_profile() {
-        let dir = tmp_dir("spawn-new");
-        let mut link = None;
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || bmeta("n1", None),
-            |profile| {
-                assert!(matches!(
-                    read_meta(&browser_dir(&dir, "n1")),
-                    crate::browsers::MetaRead::Ok(_)
-                ));
-                Ok(profile.to_path_buf())
-            },
-        );
-        assert_eq!(got.unwrap(), profile_path(&browser_dir(&dir, "n1")));
-        assert_eq!(link.as_deref(), Some("n1"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn spawn_linked_failing_for_a_new_browser_removes_directory_and_link() {
-        let dir = tmp_dir("spawn-new-fails");
-        let mut link = None;
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || bmeta("n1", None),
-            |_| Err::<(), _>(BrowserError::NoBinary),
-        );
-        assert!(matches!(got, Err(BrowserError::NoBinary)));
-        assert_eq!(link, None);
-        assert!(!browser_dir(&dir, "n1").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn spawn_linked_failing_for_a_linked_browser_keeps_directory_and_link() {
+    fn spawn_existing_failing_keeps_the_directory() {
         let dir = tmp_dir("spawn-linked-fails");
         write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", None)).unwrap();
-        let mut link = Some("u1".to_string());
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
-            |_| Err::<(), _>(BrowserError::NoBinary),
-        );
+        let got = spawn_existing(&dir, "u1", |_| Err::<(), _>(BrowserError::NoBinary));
         assert!(got.is_err());
-        assert_eq!(link.as_deref(), Some("u1"));
         assert!(browser_dir(&dir, "u1").join("meta.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn spawn_linked_finishes_an_owed_migration_rename_first() {
+    fn spawn_existing_finishes_an_owed_migration_rename_first() {
         let dir = tmp_dir("spawn-owed-rename");
         write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
         full_dir(&dir, &format!("{OLD_ROOT}/g1"));
-        let mut link = Some("u1".to_string());
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
-            |profile| Ok(profile.join("f").exists()),
-        );
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
         assert!(got.unwrap(), "spawned before the old profile was moved in");
         assert!(!dir.join(OLD_ROOT).join("g1").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn spawn_linked_with_the_old_profile_gone_spawns_fresh() {
+    fn spawn_existing_with_the_old_profile_gone_spawns_fresh() {
         let dir = tmp_dir("spawn-old-gone");
         write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
-        let mut link = Some("u1".to_string());
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
-            |profile| Ok(profile.to_path_buf()),
-        );
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.to_path_buf()));
         assert_eq!(got.unwrap(), profile_path(&browser_dir(&dir, "u1")));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
     #[test]
-    fn spawn_linked_does_not_spawn_when_the_owed_rename_fails() {
+    fn spawn_existing_does_not_spawn_when_the_owed_rename_fails() {
         use std::os::unix::fs::PermissionsExt as _;
         // SAFETY: `geteuid` is a pure read of the calling process's identity.
         if unsafe { libc::geteuid() } == 0 {
@@ -3576,42 +3473,29 @@ mod tests {
         full_dir(&dir, &format!("{OLD_ROOT}/g1"));
         let old_root = dir.join(OLD_ROOT);
         std::fs::set_permissions(&old_root, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let mut link = Some("u1".to_string());
         let mut spawned = false;
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
-            |_| {
-                spawned = true;
-                Ok(())
-            },
-        );
+        let got = spawn_existing(&dir, "u1", |_| {
+            spawned = true;
+            Ok(())
+        });
         std::fs::set_permissions(&old_root, std::fs::Permissions::from_mode(0o700)).unwrap();
         assert!(matches!(got, Err(BrowserError::Migration(_))));
         assert!(
             !spawned,
             "spawned on a fresh profile while the old one waits"
         );
-        assert_eq!(link.as_deref(), Some("u1"));
         assert!(old_root.join("g1").join("f").exists());
         assert!(!profile_path(&browser_dir(&dir, "u1")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn spawn_linked_renames_a_set_aside_profile_back_before_spawning() {
+    fn spawn_existing_renames_a_set_aside_profile_back_before_spawning() {
         let dir = tmp_dir("spawn-restore-old");
         let browser = browser_dir(&dir, "u1");
         write_meta(&browser, &bmeta("u1", None)).unwrap();
         full_dir(&browser, "profile.old");
-        let mut link = Some("u1".to_string());
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
-            |profile| Ok(profile.join("f").exists()),
-        );
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
         assert!(
             got.unwrap(),
             "spawned on a fresh profile next to profile.old"
@@ -3621,18 +3505,12 @@ mod tests {
     }
 
     #[test]
-    fn spawn_linked_restores_profile_old_even_without_a_readable_meta() {
+    fn spawn_existing_restores_profile_old_even_without_a_readable_meta() {
         let dir = tmp_dir("spawn-restore-old-no-meta");
         let browser = browser_dir(&dir, "u1");
         full_dir(&browser, "profile.old");
         std::fs::write(browser.join("meta.json"), b"{").unwrap();
-        let mut link = Some("u1".to_string());
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
-            |profile| Ok(profile.join("f").exists()),
-        );
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
         assert!(
             got.unwrap(),
             "spawned on a fresh profile next to profile.old"
@@ -3641,38 +3519,30 @@ mod tests {
     }
 
     #[test]
-    fn spawn_linked_restores_profile_old_and_leaves_an_owed_old_directory() {
+    fn spawn_existing_restores_profile_old_and_leaves_an_owed_old_directory() {
         let dir = tmp_dir("spawn-restore-old-and-owed");
         let browser = browser_dir(&dir, "u1");
         write_meta(&browser, &bmeta("u1", Some("g1"))).unwrap();
         std::fs::create_dir_all(browser.join("profile.old")).unwrap();
         std::fs::write(browser.join("profile.old/kept"), b"x").unwrap();
         full_dir(&dir, &format!("{OLD_ROOT}/g1"));
-        let mut link = Some("u1".to_string());
-        let got = spawn_linked(
-            &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
-            |profile| Ok(profile.join("kept").exists()),
-        );
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("kept").exists()));
         assert!(got.unwrap(), "profile.old was not the profile spawned on");
         assert!(dir.join(OLD_ROOT).join("g1/f").exists(), "old dir moved");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn spawn_linked_does_not_spawn_when_restoring_profile_old_fails() {
+    fn spawn_existing_does_not_spawn_when_restoring_profile_old_fails() {
         let dir = tmp_dir("spawn-restore-old-fails");
         let browser = browser_dir(&dir, "u1");
         write_meta(&browser, &bmeta("u1", Some("g1"))).unwrap();
         full_dir(&browser, "profile.old");
         full_dir(&dir, &format!("{OLD_ROOT}/g1"));
-        let mut link = Some("u1".to_string());
         let mut spawned = false;
-        let got = spawn_linked_by(
+        let got = spawn_existing_by(
             &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
+            "u1",
             |_| {
                 spawned = true;
                 Ok(())
@@ -3688,7 +3558,6 @@ mod tests {
             "{err}"
         );
         assert!(!spawned, "spawned on a fresh profile next to profile.old");
-        assert_eq!(link.as_deref(), Some("u1"));
         assert!(browser.join("profile.old/f").exists(), "profile.old lost");
         assert!(!profile_path(&browser).exists(), "a profile was made");
         assert!(dir.join(OLD_ROOT).join("g1/f").exists(), "old dir lost");
@@ -3696,16 +3565,14 @@ mod tests {
     }
 
     #[test]
-    fn spawn_linked_does_not_spawn_when_the_owed_rename_fails_whoever_runs_it() {
+    fn spawn_existing_does_not_spawn_when_the_owed_rename_fails_whoever_runs_it() {
         let dir = tmp_dir("spawn-owed-rename-fails-injected");
         write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
         full_dir(&dir, &format!("{OLD_ROOT}/g1"));
-        let mut link = Some("u1".to_string());
         let mut spawned = false;
-        let got = spawn_linked_by(
+        let got = spawn_existing_by(
             &dir,
-            &mut link,
-            || panic!("a linked browser needs no new meta"),
+            "u1",
             |_| {
                 spawned = true;
                 Ok(())
