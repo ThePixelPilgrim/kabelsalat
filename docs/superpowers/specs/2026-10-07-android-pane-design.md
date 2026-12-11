@@ -2,6 +2,14 @@
 
 Date: 2026-10-07
 
+> **Note (2026-12-11):** The Android page now lives in the app-wide pane
+> host next to every running browser, so every group's strip shows it.
+> Ownership is unchanged (the owner gets `KABELSALAT_ANDROID_*`); `Alt-3` in
+> another group selects the running Android page without taking it over;
+> pruning the owner group stops Android. `PaneKind` is `Browser(uuid) |
+> Android` and `front_pane` became a per-group selection. See
+> [2026-12-11-shared-browser-tabs-design.md](2026-12-11-shared-browser-tabs-design.md).
+
 ## Goal
 
 Let an agent in a kabelsalat group drive Firefox for Android (Fenix) running

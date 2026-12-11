@@ -4,6 +4,13 @@
 > dies now loses its profile, and profiles no longer live under
 > `browsers/<group-uuid>` but under `browser-profiles/<browser-uuid>`. See
 > [2026-12-02-persistent-browser-profiles-design.md](2026-12-02-persistent-browser-profiles-design.md).
+>
+> **Note (2026-12-11, shared browser tabs):** Ownership and the host are
+> superseded. A browser no longer belongs to a group: every running browser
+> and Android are pages of one app-wide pane host with one split width, each
+> group keeps only its selected page, its area's visibility and a link to its
+> *home* browser, and `Alt-2` shows the area with the home selected. See
+> [2026-12-11-shared-browser-tabs-design.md](2026-12-11-shared-browser-tabs-design.md).
 
 Integrate the `klamottenkiste` widget into kabelsalat as a browser pane owned by a
 tab group, toggled with `Alt-2`.

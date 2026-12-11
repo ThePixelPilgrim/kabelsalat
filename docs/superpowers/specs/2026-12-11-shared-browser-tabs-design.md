@@ -960,3 +960,171 @@ existing arms), then `resolve_browser`, `Named`, `List`, then `control.rs` and
 15. **`browser list` columns.** A starting browser counts as `running` with
     endpoint `-`. A doomed browser is listed with `run = stopped`, so `list`
     and `<name>` agree on which browsers exist.
+
+## Implementation notes (2026-12-11)
+
+What the implementation settled, where it differs from or adds to the text
+above. Line references above are to `fb1b172` and are stale; find the code
+by name.
+
+### Phase 4
+
+1. **Quiet opens select only in home groups.** `selection_after_open` is
+   applied quietly (`open_selections`) to the opened browser's home groups,
+   for Android to its owner; every other group keeps its selection, also
+   `None`. An interactive open (`+` Start, "New browser…", Alt-2, Alt-3)
+   sets the acting group's selection directly (`show_in_active`,
+   `start_home(id, true)`), so the app never calls
+   `selection_after_open(…, true)`. The spec text was amended for this
+   (`aadd371`).
+2. **Start menu in the header popover too (user decision).** The popover is
+   a `gtk::PopoverMenu` rebuilt on every opening (`set_create_popup_func`):
+   the CDP row of the home ("This group's browser (KABELSALAT_CDP)", a
+   custom child) when the group has a home, then the same start menu as the
+   strip's `+`, built by one `append_start_menu` with the same actions
+   (`PaneHost.start_actions`), messages and gating. The button shows for
+   every local group and for a remote group with a home
+   (`header_browser_parts(local, linked) = (local || linked, linked)`); a
+   remote group without a home has none. The strip's `+` stays.
+3. **Links.** `plan_links` and `effective_links` both keep duplicate links
+   (one helper, `kept_links`), so the migration does not see a shared home's
+   second group as unlinked.
+4. **Naming.** `tab_title(name, uuid, home)` takes the uuid for the empty
+   name fallback. `display_name` treats a blank (whitespace-only) name as
+   empty. `check_name` trims first, so leading or trailing control
+   characters such as `"web\n"` give `web`; inside the name they are
+   rejected. `NameError::message()` gives the text under the entry.
+   `Event::Rename` is not held back by start-up maintenance (`Menu::gated`
+   leaves `rename` alone).
+5. **Lifecycle.** `OriginRemoved { keep: true }` on an ephemeral `Stopping`
+   is `—`, so the "after any `OriginRemoved`" invariant reads "origin
+   `None`, or gone or doomed". `MenuEntry::Rename` is first in
+   `MenuEntry::ALL`. `run_state()` is built from the exhaustive `doomed`,
+   `endpoint` and `wants_running` matches.
+6. **Key facts.** `PageFacts` stays (restore, CLI, settle) and gains
+   `home() -> HomeFact`; `BrowserKeyFacts::new(page, panes_visible,
+   has_panes)` fills `home` from it.
+7. **Restore.** `restore_starts` with `open_browsers: None` (a pre-phase-4
+   file) gives `Home` for every `browser_open` group, which is the old rule;
+   with `Some` only for a home that is not listed and has no model. A
+   `Home` whose home has a model and is already started by an earlier
+   `Home` is dropped, so a shared home starts once. `PendingStart` lives in
+   `src/state.rs`. The active group's starts are sorted first (stable), so
+   its pages may come before others in the restored strip. A listed
+   browser whose origin group is pruned at start-up is still started and
+   shows a grey dot.
+8. **`open_browsers`** is built by `state::open_browsers`: the strip's
+   browser pages in order, a restarting browser at its restart slot, minus
+   those that no longer want to run, then the browsers of queued starts (a
+   `Browser` start's uuid, a `Home` start's home if it has one). A save
+   inside the restore window therefore loses nothing.
+9. **Queued starts.** `start_serves(start, start_home, id, home, selected)`
+   takes the home of the group a `Home` start is for, because the dedupe in
+   7 leaves one `Home` for a shared home. `QueuedStart` gains `Menu` (a
+   queued `+` Start plans like Alt-2). `cancel_queued_spawn` became
+   `cancel_queued_spawns(pending, predicate)`; Alt-2 `Hide` cancels every
+   start that serves the group (home and selection), also one another
+   group waits for. Prune cancels the pruned groups' `Home` starts and a
+   pending Android restore of a pruned group. `restore_browser` first
+   checks `take_queued_spawn`, so a start cancelled after its idle message
+   was scheduled does not run. `browser_open_desired(linked, queued)`.
+10. **Before start-up maintenance** "New browser…" and Start are insensitive
+    in both menus (`PaneHost.spawn_actions`). A `+` Start that arrives
+    anyway is queued as `PendingStart::Browser`; a "New browser…" that
+    arrives anyway is dropped with the "still being checked" toast, because
+    `PendingStart` has no variant for a browser that does not exist yet.
+    Without an active group both do nothing.
+11. **Restart slots** are also given up when a restart fails and the model
+    settles `Stopped` without a page: `state::restart_given_up(wants_running,
+    page_open)` drops the slot and the selections kept for the restart.
+12. **Area.** `settle_area` became `settle_areas`, run for every group; its
+    `wants_running` is the pure `area_wants_running` (home or selected
+    browser). A group with neither whose only visible page is another
+    group's browser in a save/reset restart has its area hidden while the
+    page is away. The header's hidden-panes indicator follows the global
+    host, so it also shows in a group that never opened a browser.
+13. **Prune.** `state::origin_removals(pruned, origins, remaining)` sends
+    `OriginRemoved { keep }` only to browsers whose origin is a pruned
+    group. A pruned group's adopted home with another origin is not told
+    and keeps running. `close_android` for a pruned owner landed with the
+    global host (task 4).
+14. **Homes.** `start_group_browser` became `start_home(id, interactive)`
+    and `create_home(id, name, interactive)`; `home_choice` gets its
+    candidates from `browsers::home_candidates` (every model, by uuid). A
+    queued Alt-2 start later runs as `start_home(id, false)`. A new
+    browser's default URL is that of the first home group that has one,
+    else its origin group's.
+15. **Markers.** The tab menu's target is held by the menu closures, not as
+    a `PaneHost.menu_target` field. `set_page_markers` sets the title, the
+    tooltip (`tab_tooltip(home, remote)`), the origin dot (`origin_rgb`,
+    `NO_GROUP_RGB`, a 32 px straight-RGBA `MemoryTexture` from `dot_rgba`,
+    which anti-aliases the edge) and the lock indicator. The app CSS moved
+    into `pub(crate) const APP_CSS` in `src/lib.rs` so
+    `group_palette_rgb_matches_the_css` can read it. A group rename (GUI or
+    CLI) calls `mark_pages`, so the start menus' section labels follow.
+16. **Dialogs.** `name_dialog` checks the pre-filled name once on opening,
+    so a legacy name that breaks the rules shows its problem at once; the
+    handlers check again on confirm and show a toast on failure.
+17. **Android.** `android::key_step(owner, requester) -> KeyStep { Select,
+    Spawn }` decides Alt-3; the "already open in group …" notice remains
+    only for a racing claim or a remote group. A quiet Android open (CLI,
+    restore) selects it in the owner group if that group had no selection.
+18. **Removed:** `browsers::save_entry` (with its test),
+    `Msg::CloseHomeBrowser`, `close_browser(id)`, `active_browser*`, the
+    transitional `PaneSlot`, `front_after_open` / `front_after_close`.
+19. **New pure helpers:** `state::saved_split`, `origin_removals`,
+    `restart_given_up`, `PendingStart`, `start_serves`, `open_browsers`;
+    `browsers::home_candidates`, `taken_names`, `start_entries`,
+    `submenu_entries`, `NameError::message`; `android::KeyStep`,
+    `key_step`; in `src/app.rs` `area_wants_running`,
+    `page_insert_position`, `take_queued_spawn`, `cancel_queued_spawns`,
+    `header_browser_parts`, `browser_menu_msg` (the one match from a menu
+    entry to its message), `tab_tooltip`, `origin_rgb`, `GROUP_PALETTE_RGB`.
+    `PaneHost` also has `kind_of(widget)` and `kinds()`, and `remove`
+    returns the page's strip position.
+
+### Phase 5
+
+20. **Hint wording.** The `Coming` and `Stopped` hints carry the
+    `kabelsalat: ` prefix of the `browser -g` hint: `kabelsalat: browser
+    '<name>' is starting; run "kabelsalat browser <sel>" again for its
+    endpoint` and `kabelsalat: starting browser '<name>'; …`. The quoted
+    name is `display_name` (so `browser 1234abcd` for an empty name); the
+    command repeats the selector the caller typed, which always resolves.
+    The failures (not found, ambiguous, being deleted) have no prefix, like
+    the group failures. `resolve_failure` delegates to
+    `unmatched(selector, err, what, list_hint)`.
+21. **Parsing.** `browser list -g x` gives the `--group` clash, not "browser
+    list takes no arguments". An empty positional (`browser ""`) is
+    `unknown argument ''`, as is any positional starting with `-`.
+22. **`list` origin column.** `-` when there is no origin or the group is
+    gone; the group's uuid when it exists but has no name (the module's
+    `display_name(group)`). An empty browser name still prints an empty
+    column.
+23. **Snapshot order** (`browsers::cli_browsers(models, strip, groups)`,
+    pure): the strip's browsers in strip order (a stopped browser still in
+    the strip, persistent stopping to stay, listed once there), then the
+    other stopped ones in `start_menu` order, then the rest (starting or
+    doomed outside the strip) by name, then uuid. `App::strip_browsers` is
+    shared with `open_browsers`. Every browser change republishes the
+    snapshot through `browser_run` → `refresh_browser_ui` →
+    `publish_snapshot`.
+24. **`browser <name>` during start-up maintenance.** `open_named_browser`
+    queues `PendingStart::Browser` with `QueuedStart::Cli` (kept if a `Key`
+    or `Menu` origin was queued first). The model stays `Stopped` until the
+    start runs, so `browser list` shows it `stopped` and every poll gets the
+    `Stopped` answer and sends `StartBrowser` again. That contradicts
+    "repeated polls never send a second start" above, but is harmless:
+    `queue_browser_spawn` deduplicates, and `open_named_browser` acts only
+    on a `Stopped` model.
+25. **No GUI.** A `StartBrowser` action without a window prints
+    "kabelsalat: no window to start a browser in" and exits 1
+    (`EXIT_NOT_RUNNING`), like the other request arms.
+26. **Exit codes.** `EXIT_GROUP` (3) is documented as "group or browser not
+    found or ambiguous"; `EXIT_FAILED` (4) also covers "browser being
+    deleted".
+27. **Docs.** The SKILL's poll loop is bounded and stops on a non-zero exit
+    (`for i in $(seq 20); do ep=$(kabelsalat browser web) || break; …`)
+    instead of the open-ended `until` loop above, which would spin forever
+    on exit 3 or 4. `CLAUDE.md` names `src/cli.rs`'s browser resolution and
+    the snapshot of groups and browsers in `src/control.rs`.

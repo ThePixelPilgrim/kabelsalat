@@ -1,5 +1,13 @@
 # Per-group CDP endpoint
 
+> **Note (2026-12-11):** A group's `KABELSALAT_CDP` is now the endpoint of
+> its *home* browser, which several groups may share; a browser's endpoint is
+> set in, and unset from, every group whose home it is (remote groups still
+> get none). Every other browser's endpoint comes from `kabelsalat browser
+> <name>`. The endpoint is shown in the header popover as "This group's
+> browser (KABELSALAT_CDP)", not in an overflow menu. See
+> [2026-12-11-shared-browser-tabs-design.md](2026-12-11-shared-browser-tabs-design.md).
+
 Publish the group browser's Chrome DevTools Protocol endpoint so an agent running
 in one of the group's terminals can drive the browser it can see, and show that
 endpoint in the browser overflow menu.

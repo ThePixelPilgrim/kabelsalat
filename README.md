@@ -22,13 +22,16 @@ colour-coded groups.
   ones.
 - **Tabs live in groups.** Colour-coded, nameable, drag-and-drop; the
   sidebar collapses to a compact tab bar.
-- **One browser per project.** `Alt+2` opens a per-group Chromium pane with
-  its own profile and start page. The profile is throwaway until you save a
-  baseline (see "Persistent browser profiles").
-- **Your AI agent sees the web page you see.** Each group's embedded browser
-  hands its CDP endpoint to the group's terminals automatically — an agent
-  running there inspects and drives the page in front of you, zero
-  configuration. One camera-button click hands it a screenshot of the pane
+- **Named browsers, shared by every group.** Each browser is a Chromium with
+  its own profile, shown as a tab in one pane strip that every group sees;
+  each group remembers which tab it shows. `Alt+2` opens the group's own
+  *home* browser, the strip's `+` menu creates more or starts a stopped one.
+  A profile is throwaway until you save a baseline (see "Shared browsers"
+  and "Persistent browser profiles").
+- **Your AI agent sees the web page you see.** A group's home browser hands
+  its CDP endpoint to the group's terminals automatically — an agent running
+  there inspects and drives the page in front of you, zero configuration;
+  any other browser is reachable by name. One camera-button click hands it a screenshot of the pane
   instead, pasted straight into the tab you took it from.
 - **A map of the work.** A group can show an overview in place of its
   terminals: a zoomable map of projects, decisions and themes read from
@@ -87,7 +90,8 @@ Written in Rust using [relm4](https://relm4.org/), [libadwaita] and
 | `Ctrl+Page Down` / `Ctrl+Page Up` | Next / previous tab |
 | `Alt+Page Down` / `Alt+Page Up` | Next / previous group |
 | `Alt+1` | Toggle the tab pane |
-| `Alt+2` | Toggle the browser pane |
+| `Alt+2` | Show the group's home browser, or hide the browser pane |
+| `Alt+3` | Open Android, or bring it to the front |
 | `F1` | Show the shortcut list |
 
 ## Command line
@@ -99,7 +103,9 @@ second window:
     kabelsalat run -g web -- npm run dev   # new tab in the "web" group
     kabelsalat run -g newproj --create -- claude   # create "newproj" if missing
     kabelsalat rename newproj proj2        # rename an existing group
-    kabelsalat browser -g web              # bring up "web"'s browser, or print its CDP endpoint
+    kabelsalat browser -g web              # bring up "web"'s home browser, or print its CDP endpoint
+    kabelsalat browser shop                # start the browser named "shop", or print its CDP endpoint
+    kabelsalat browser list                # uuid, name, origin group, state, kind, endpoint per browser
     kabelsalat android -g web              # bring up Android in "web"'s pane, or print its ctl=/adb= lines
     kabelsalat overview root -g web docs   # draw "web"'s overview from the *.md files below docs/
     kabelsalat overview issues -g web      # print the overview's data issues, one per line
@@ -114,10 +120,17 @@ reuses a unique existing match, or else creates a new group named exactly
 the given selector. `rename` refuses
 to create a duplicate name and is a no-op if the name is unchanged. `browser`
 takes the group from the caller's `KABELSALAT_GROUP` when `-g` is omitted; it
-prints the endpoint if the browser is already up, otherwise brings it up —
-hidden unless that group is the active one, never taking focus — and prints
-nothing, the endpoint then appearing in the group's sessions as
-`KABELSALAT_CDP`. `android` does the same for the group's Android pane
+prints the endpoint of the group's home browser if it is already up,
+otherwise brings it up — shown only if that group is the active one and no
+other pane was open, never taking focus or changing the selected tab — and
+prints nothing, the endpoint then appearing in the group's sessions as
+`KABELSALAT_CDP`. `browser <name|uuid>` does the same for any browser by
+name, except that it shows no pane area at all and the endpoint appears only
+on its stdout: while the browser starts it prints a hint on stderr and
+nothing on stdout, so run it again until it prints the endpoint. `browser
+list` prints one tab-separated line per browser: uuid, name, origin group
+(`-` when there is none), `running` or `stopped`, `persistent` or
+`ephemeral`, and the endpoint (`-` without one). `android` does the same for the group's Android pane
 (Waydroid) and, with a subcommand (`screenshot`, `tap`, `type`, `key`,
 `resize`), drives it. `overview root` sets the directory a group's overview is
 read from — resolved against the caller's directory, and it must exist —
@@ -125,10 +138,11 @@ or unsets it with `--clear`; `overview issues` prints the group's current data
 issues, tab-separated (kind, node ids, file, detail), nothing when there are
 none. Neither switches the group to its overview, changes the active group or
 takes focus. Exit codes: 0 success, 1 not running, 2 usage (also an
-`overview root` directory that does not exist), 3 no such group, ambiguous,
-remote (for `browser`, `android` and `overview`), or (for `rename`) name
-already in use, 4 (for `resume`) tmux unavailable or (for `android`) the
-pane refused the request.
+`overview root` directory that does not exist), 3 no such group or browser,
+ambiguous, remote (for `browser`, `android` and `overview`), or (for
+`rename`) name already in use, 4 (for `resume`) tmux unavailable, (for
+`android`) the pane refused the request, or (for `browser <name>`) the
+browser is being deleted.
 
 Claude Code learns this interface through the plugin below.
 
@@ -335,16 +349,70 @@ Editing that URL never touches a browser that is already running: it is a launch
 argument, not navigation, and a relaunched pane restores its own session instead
 of stacking another copy of the default tab on top of it. So a group that
 already has a browser picks up a new default only after **Close browser** and
-a fresh `Alt+2`. Closing an ephemeral browser deletes its profile (see
-"Persistent browser profiles").
+a fresh `Alt+2`. A browser starts on the default URL of a group whose home it
+is, else on that of the group it was created in. Closing an ephemeral browser
+deletes its profile (see "Persistent browser profiles").
+
+### Shared browsers
+
+Browsers are not tied to a group. Every running browser (and Android, once
+it runs) is a tab in one pane strip that every group shows, with one split
+width for the whole window. While the app runs, each group remembers which
+tab it shows and whether its pane area is visible; a group that has not
+picked a tab shows its home browser.
+
+- **Home browser.** A group's home is the browser its terminals get as
+  `KABELSALAT_CDP`. In the active group its tab reads `<name> · home`, with a
+  tooltip saying so. `Alt+2` shows the area with the home selected, and
+  starts the home if it is stopped. A group without a home gets one on its
+  first `Alt+2` (or `kabelsalat browser`): a persistent browser whose name is
+  the group's name is adopted, otherwise a new ephemeral browser is created
+  under the group's name (`web 2` and so on if that is taken). Several groups
+  can share a home this way.
+- **The `+` menu** at the end of the strip, and the same menu in the header
+  bar's browser popover (reachable while no pane is shown): **New browser…**
+  creates an ephemeral browser under a name you choose and shows it; below
+  it the stopped persistent browsers are listed by the group they were
+  created in ("No group" once that group is gone), each with **Start**,
+  **Rename…**, **Save baseline** / **Update baseline…**, **Reset to
+  baseline…** and **Delete completely…**. Neither **New browser…** nor
+  **Start** changes any group's home.
+- **The tab menu** (right-click a browser tab) acts on that tab's browser:
+  **Rename…**, **Save baseline** / **Update baseline…**, **Reset to
+  baseline…**, **Delete completely…** and **Close browser**.
+- **Names** are unique, case-sensitive, not empty, without tabs or line
+  breaks, do not start with `-`, and are not `list`; the dialogs say what is
+  wrong while you type. Renaming a group does not rename the browsers created
+  in it or its home. Older browsers keep whatever name they had until
+  renamed; an empty one shows as `browser <first 8 characters of its uuid>`.
+- **Markers.** The tab's icon is a dot in the colour of the group the browser
+  was created in (grey when there is none or it is gone); a lock next to the
+  title marks a persistent browser.
+- **Closing a browser** (its close button or **Close browser**) stops it for
+  every group, also when it is another group's home: that group's terminals
+  lose `KABELSALAT_CDP`, and its next `Alt+2` restarts a persistent home or
+  finds a new one for an ephemeral home. There is no confirmation.
+- **Removing a group** (closing its last tab) does not end a browser created
+  in it that another group still has as home or shows: that browser stays,
+  under "no group". Otherwise an ephemeral browser created there ends and a
+  persistent one is stopped.
+- **The header popover** shows the active group's home endpoint
+  ("This group's browser (KABELSALAT_CDP)") with a copy button, above the
+  start menu.
+- **At start-up** the persistent browsers that were open at exit come back in
+  their old strip order (the active group's first), together with the homes
+  of the groups that had their home open (an ephemeral home comes back as a
+  new browser; other ephemeral browsers do not come back); only the active
+  group's area is shown.
 
 ### Persistent browser profiles
 
-A new group browser is **ephemeral** until you save a baseline. Its profile
-is deleted when you choose **Close browser** or **Delete completely…**, when
+A new browser is **ephemeral** until you save a baseline. Its profile is
+deleted when you choose **Close browser** or **Delete completely…**, when
 Chromium dies, when it publishes no CDP endpoint within about 10 seconds,
-when its start fails, when its group is removed, and when the app exits.
-Nothing restarts a browser that died.
+when its start fails, when the group it was created in is removed while no
+other group uses it, and when the app exits. Nothing restarts a browser that
+died.
 
 Browsers from before this version (one profile per group) are kept as
 **persistent** browsers without a baseline when you upgrade: they show the
@@ -355,11 +423,11 @@ the notice names the old directory and its target,
 `…/browser-profiles/<uuid>/profile`, and moving the directory there by hand
 fixes it.
 
-Three actions live in the header-bar browser menu. While the browser runs they
-are also in the right-click menu of its Browser tab; a stopped browser has no
-tab, so then only the header menu offers them. Right after the app starts
-they are unavailable for a moment, until the leftover processes and files of
-the last run have been cleaned up.
+Three actions live in the right-click menu of a running browser's tab; a
+stopped persistent browser has no tab, so then its submenu in the `+` menu
+(or the header popover's start menu) offers them. Right after the app starts
+they, **New browser…** and **Start** are unavailable for a moment, until the
+leftover processes and files of the last run have been cleaned up.
 
 - **Save baseline** copies the profile (logins, cookies) aside as the
   baseline, and the browser becomes persistent at once. Once a baseline exists
@@ -372,20 +440,20 @@ the last run have been cleaned up.
   for, see above). If a persistent browser's directory
   cannot be moved aside, a notice names it.
 
-A lock icon on the Browser tab marks a persistent browser. **Close browser**
-stops a persistent browser but keeps its profile; `Alt+2` starts it again from
-where it left off. Only **Delete completely** removes a persistent profile; no
+A lock next to a browser tab's title marks a persistent browser. **Close
+browser** stops a persistent browser but keeps its profile; `Alt+2` (for a
+home) or **Start** in the `+` menu starts it again from where it left off. Only **Delete completely** removes a persistent profile; no
 crash, restart or removed group does. Save and reset restart Chromium, and the
 browser tab is gone while that happens. The profiles live under
 `$XDG_STATE_HOME/kabelsalat/browser-profiles/`.
 
 ### Screenshot into the terminal
 
-The camera button in the header bar captures the active group's browser pane
-and puts the image on the clipboard, then presses `Ctrl+V` in the tab it was
+The camera button in the header bar captures the page the active group shows
+(its selected browser, or Android) and puts the image on the clipboard, then presses `Ctrl+V` in the tab it was
 started from — so a `claude` running there stages the screenshot and you type
 your question next to it. It works while the pane is hidden, and is greyed out
-when the group has no running browser.
+when that page is not running.
 
 Two consequences worth knowing: it **replaces the clipboard contents**, like
 any other copy action, and the keystroke goes to whatever is running in that
@@ -438,16 +506,18 @@ without tab links, and the empty tab panels say that tagging is unavailable.
 
 ### Browser automation (CDP)
 
-Each group's browser exposes an **unauthenticated** Chrome DevTools Protocol
+Each browser exposes an **unauthenticated** Chrome DevTools Protocol
 endpoint on loopback. CDP grants full control of that browser profile —
 cookies, sessions, arbitrary navigation and script execution — and any process
 running as any user on this machine can connect to it. This is a deliberate,
 documented interim state; a token-authenticated broker is planned.
 
-Terminals in the group receive the endpoint as `KABELSALAT_CDP` and
-`PLAYWRIGHT_MCP_CDP_ENDPOINT` (both `http://127.0.0.1:<port>`), plus
-`KABELSALAT_GROUP` (the group's uuid). Because a running shell's environment
-is frozen at spawn, the live values are always available from tmux:
+Terminals in a group receive its home browser's endpoint as `KABELSALAT_CDP`
+and `PLAYWRIGHT_MCP_CDP_ENDPOINT` (both `http://127.0.0.1:<port>`), plus
+`KABELSALAT_GROUP` (the group's uuid); a remote group's terminals get no
+endpoint. Every other browser's endpoint is printed by `kabelsalat browser
+<name>`. Because a running shell's environment is frozen at spawn, the live
+values are always available from tmux:
 
     tmux show-environment KABELSALAT_CDP
 
@@ -458,8 +528,9 @@ session — save, reset, and for a persistent browser also **Close browser**
 and `Alt+2` or a restart after Chromium died (an ephemeral one is gone then,
 and its successor is a new browser) — but the port changes after an app
 restart or a CDP timeout (and can when another process takes it meanwhile);
-re-resolve the endpoint with `kabelsalat browser` when a connection fails. A persistent profile stays logged in, so the unauthenticated
-endpoint exposes those logins to any local process.
+re-resolve the endpoint with `kabelsalat browser` when a connection fails. A
+persistent profile stays logged in, so the unauthenticated endpoint exposes
+those logins to any local process.
 
 The tmux server keeps running after the last tab closes (this is what makes
 the crash and logout guarantees work). To stop it entirely:

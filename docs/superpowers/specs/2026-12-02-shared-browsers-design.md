@@ -15,6 +15,15 @@ sub-projects. Each has its own spec → plan → implementation cycle and leaves
 Supersedes the ownership and lifecycle parts of
 `2026-07-24-browser-pane-design.md` once sub-project 4 lands.
 
+> **Status (2026-12-11):** All five sub-projects are specified and
+> implemented: 1–3 in `2026-12-02-persistent-browser-profiles-design.md`, 4
+> and 5 in `2026-12-11-shared-browser-tabs-design.md`, each with
+> implementation notes at its end. Every item of "Carried over to
+> sub-projects 4 and 5" below is resolved there (its section "Carried-over
+> items, resolved"). One decision changed: the global host is not
+> reparented on a group switch. It is attached to and detached from the one
+> pane slot, and its pages never leave it.
+
 ## Decisions (agreed with the user, 2026-12-02)
 
 - **Unit.** One kabelsalat browser tab is one Chromium instance with its own

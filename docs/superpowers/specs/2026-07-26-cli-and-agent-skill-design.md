@@ -2,6 +2,14 @@
 
 Date: 2026-07-26
 
+> **Note (2026-12-11):** The CLI has since grown `kabelsalat browser`, whose
+> grammar is `browser [-g <group>]` (the group's home browser), `browser
+> <name|uuid>` and `browser list`; exit 3 now also means "no such browser".
+> The no-focus rule below is restated for the shared pane host in
+> `CLAUDE.md`. See
+> [2026-12-11-shared-browser-tabs-design.md](2026-12-11-shared-browser-tabs-design.md),
+> phase 5.
+
 ## Problem
 
 kabelsalat has no external control surface. An agent (Claude Code) working in a

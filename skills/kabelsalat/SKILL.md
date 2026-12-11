@@ -81,8 +81,8 @@ anything.
 | 0 | Tab created; (overview issues) the data is clean when nothing was printed | Tell the user which group it went to |
 | 1 | kabelsalat is not running | Report this to the user and stop. Do not retry, and do not try to start it — that is theirs to do |
 | 2 | Usage error, (overview root) `DIR` does not exist | Fix the invocation; check `--` is present, or create the directory first |
-| 3 | Group not found, ambiguous, (rename) name already in use, (browser, android, overview) a remote group, (android) Android owned by another group or not open, or its pane did not answer | Re-run `kabelsalat groups` and retry with a uuid, or pick a different name; for Android, tell the user which group has it |
-| 4 | (android subcommand) the pane refused the request | Read the message; fix the arguments |
+| 3 | Group or browser not found, ambiguous, (rename) name already in use, (browser, android, overview) a remote group, (android) Android owned by another group or not open, or its pane did not answer | Re-run `kabelsalat groups` or `kabelsalat browser list` and retry with a uuid, or pick a different name; for Android, tell the user which group has it |
+| 4 | (android subcommand) the pane refused the request; (`browser <name>`) the browser is being deleted | Read the message; fix the arguments, or pick another browser |
 
 ## After launching
 
@@ -97,11 +97,22 @@ its own — do not tell the user to go look for it.
 
 ## Driving the group's browser (CDP)
 
-Each group's embedded browser exposes a CDP endpoint. The workflow is
-co-browsing: the user steers the visible browser; you attach to inspect, and
-act only when asked. An attached client has full power over the profile
-(cookies, logins, script execution) — treat it as the user's browser, because
-it is.
+Each embedded browser exposes a CDP endpoint. The workflow is co-browsing:
+the user steers the visible browser; you attach to inspect, and act only
+when asked. An attached client has full power over the profile (cookies,
+logins, script execution) — treat it as the user's browser, because it is.
+
+Browsers are shared and named. Every running browser is a tab in one strip
+that every group shows, and each group shows the tab it last selected. A
+group's **home** browser is the one its terminals get as `KABELSALAT_CDP`;
+in the user's window its tab reads `<name> · home`. The tab the user is
+looking at may be another browser: the home is what you get, not
+necessarily what they see. Several groups can have the same home, and other
+groups' agents may use the same browser at the same time — open your own
+page in it (`context.new_page()`, a new Chromium tab the user can see) to
+act, rather than driving the page the user has in front of them, unless
+they ask you to, and close it when you are done. Other browsers are
+reachable by name (see "Other browsers by name" below).
 
 The endpoint is **unauthenticated**: any process running as any user on
 this machine can connect to the same browser. Do not treat it as a private
@@ -114,26 +125,31 @@ inherited environment may be stale; the tmux table is live):
     tmux show-environment KABELSALAT_CDP     # KABELSALAT_CDP=http://127.0.0.1:<port>
     tmux show-environment KABELSALAT_GROUP   # KABELSALAT_GROUP=<group-uuid>
 
-A leading `-` in the output means the variable is unset (no browser running).
+A leading `-` in the output means the variable is unset (the home browser is
+not running, or the group has none yet).
 If `show-environment` reports no `KABELSALAT_GROUP` at all, the tab predates
 the feature or lost its stamp — say so to the user instead of guessing a
 group.
 
 ### Bringing the browser up
 
-The browser may never have been opened, and a crashed one is not restarted
-by anything. When `KABELSALAT_CDP` is unset, ask for it:
+The home browser may never have been opened, it may have been closed (from
+any group: closing a browser stops it for every group), and a crashed one is
+not restarted by anything. When `KABELSALAT_CDP` is unset, ask for it:
 
     kabelsalat browser            # the group is taken from your KABELSALAT_GROUP
     kabelsalat browser -g <name|uuid>
 
-If the browser is already up, the endpoint is printed and you are done.
-Otherwise nothing is printed and the pane is being brought up — hidden
-unless the user is looking at that group, and without taking their focus.
-Poll `tmux show-environment KABELSALAT_CDP` about once a second for up to
-ten seconds until it is set. Exit 1 means kabelsalat's window is not running,
-and without it there can be no browser: tell the user and stop. Exit 3
-means a remote group, whose browser pane does not exist.
+If the home browser is already up, the endpoint is printed and you are done.
+Otherwise nothing is printed and the home is being brought up — a stopped
+persistent home is restarted; a group without one adopts a persistent browser
+named like the group, or gets a new browser. Its tab is shown only if that
+group is the active one and no other page was open, and the user's focus
+and selected tab never change. Poll `tmux show-environment KABELSALAT_CDP`
+about once a second for up to ten seconds until it is set. Exit 1 means
+kabelsalat's window is not running, and without it there can be no browser:
+tell the user and stop. Exit 3 means an unknown group or a remote group,
+whose terminals get no browser endpoint.
 
 Drive the browser from a script — Python or JavaScript against stock
 Playwright, connecting to `KABELSALAT_CDP`. **Do not use a Playwright MCP
@@ -173,30 +189,77 @@ failure:
         page = next((pg for pg in pages
                      if pg.evaluate("document.visibilityState") == "visible"),
                     pages[0] if pages else None)
-        # page is the tab the user is looking at: read, evaluate, screenshot.
+        # page is the one the browser shows: read, evaluate, screenshot.
+        # To act on your own, use a page of your own:
+        # mine = browser.contexts[0].new_page()
 
 A failed `connect_over_cdp` (connection refused) means the browser restarted:
 re-run the fetch and retry. The endpoint is kept across every restart of the
 browser within one app session (save, reset, and a persistent browser's
 close and reopen), but it changes after an app restart or a CDP timeout,
 and an ephemeral browser that was closed comes back as a new one with a
-new port, so on any connection error
-re-resolve it with `kabelsalat browser` before giving up.
+new port, so on any connection error re-resolve it with `kabelsalat
+browser` (or `kabelsalat browser <name>`) before giving up.
+
+### Other browsers by name
+
+    kabelsalat browser list
+
+One line per browser, tab-separated: `uuid`, `name`, origin group (the
+group it was created in; `-` when there is none or it is gone), `running`
+or `stopped`, `persistent` or `ephemeral`, and the CDP endpoint (`-` while
+there is none). Running browsers come first, in tab-strip order; a browser
+that is still starting counts as `running` with endpoint `-`. The name can
+be empty for an old browser; such a browser is reachable by uuid.
+
+    f3a9c0d1-...	web	web	running	persistent	http://127.0.0.1:41237
+    0b7e44a2-...	shop-admin	-	stopped	persistent	-
+
+    kabelsalat browser <name|uuid>
+
+prints that browser's endpoint. Matching is exact and case-sensitive, a uuid
+always wins, and several browsers of one name fail with exit 3 and their
+uuids, as for groups. If the browser is stopped, the command starts it
+quietly — no focus change, no group switch, no pane area shown or hidden —
+and prints only a hint on stderr; while it is starting it prints the same
+kind of hint. Both exit 0 with an empty stdout, so poll the command itself
+until it prints the endpoint:
+
+    for i in $(seq 20); do              # about ten seconds
+        ep=$(kabelsalat browser web) || break
+        [ -n "$ep" ] && break
+        sleep 0.5
+    done
+
+Stop at once on a non-zero exit: 3 means no such browser (or an ambiguous
+name), 4 means it is being deleted, 1 that kabelsalat's window is not
+running. A named browser has no environment variable; pass the endpoint to
+your script yourself, and re-resolve it with the same command when a
+connection fails. `list` is a reserved word, never a browser name, and a
+name never starts with `-`, so `kabelsalat browser list` always lists, and
+`-g` together with a name is a usage error (exit 2).
+
+Apart from bringing up your group's home with `kabelsalat browser`, you
+cannot create a browser, and you cannot rename, save, reset or delete one:
+those actions are the user's, in a browser tab's menu and in the strip's
+`+` menu.
 
 ### Logins and persistence
 
 The browser is ephemeral unless the user saved a baseline: its profile —
 logins and cookies included — is deleted when the browser is closed, dies,
-publishes no CDP endpoint within about 10 seconds, or its group is removed,
-and when the app exits. You cannot save a baseline; only the user can, from the browser
-menu. When a workflow needs a login to last, ask the user to log in in the
-browser and choose "Save baseline", then carry on. Do not try to log in on
+publishes no CDP endpoint within about 10 seconds, or the group it was
+created in is removed while no other group has it as home or selected, and
+when the app exits. You cannot save a baseline; only the user can, from the
+browser's tab menu. When a workflow needs a login to last, ask the user to
+log in in the browser and choose "Save baseline", then carry on. Do not try to log in on
 their behalf or to keep the profile some other way.
 
 ## Driving Firefox for Android (Waydroid)
 
-A group can own the machine's one Android: Waydroid running in a pane next
-to the group's browser, shown as an "Android" tab. You drive Firefox for
+A group can own the machine's one Android: Waydroid running in a pane in the
+shared pane strip, shown as an "Android" tab in every group (only the
+owner's terminals get its variables). You drive Firefox for
 Android (Fenix) in it with geckodriver and WebDriver BiDi over adb.
 kabelsalat only starts Android; adb authorisation, Fenix and geckodriver are
 yours to set up, as below. The co-browsing rule is the browser's: the user

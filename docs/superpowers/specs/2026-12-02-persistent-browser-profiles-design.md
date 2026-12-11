@@ -1015,7 +1015,9 @@ above:
 7. Links: `plan_links` also clears duplicate links (the first group keeps the
    browser). `effective_links` runs before `plan_migration` and drops the same
    links. Both go by one rule, `yields_model`: not trash, a readable meta
-   naming the directory's uuid, and `load` makes a model.
+   naming the directory's uuid, and `load` makes a model. (Phase 4 drops
+   the duplicate rule from both: several groups may link one browser. See
+   `2026-12-11-shared-browser-tabs-design.md`.)
 8. The fresh-start branch of `restore_or_fresh` sends `OriginRemoved` to the
    browsers of the saved groups it drops.
 9. The source check's needles are listed under "Enforcing exhaustiveness";
@@ -1029,9 +1031,9 @@ above:
     gone or doomed (`meta_to_retry`).
 11. Save, Reset and Delete are held until start-up maintenance is done
     (`Menu::gated`, `action_allowed`).
-12. New pure helpers: `MenuEntry`, `save_entry`, `action_event`,
-    `NoticeChannel`/`notice_show`, `startup_models` (it also reports a
-    directory with content but no meta), `profile_old_path`,
+12. New pure helpers: `MenuEntry`, `save_entry` (removed again in phase 4),
+    `action_event`, `NoticeChannel`/`notice_show`, `startup_models` (it also
+    reports a directory with content but no meta), `profile_old_path`,
     `valid_old_name`, `owed_old_dir`, `delete_failure_notice`,
     `migration_failure_text`, `commit`, `meta_to_retry`;
     `state::browser_key_step` with `BrowserKeyStep::Show`, `state::PageFacts`
