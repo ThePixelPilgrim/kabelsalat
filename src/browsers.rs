@@ -411,6 +411,24 @@ pub fn start_step(meta: &BrowserMeta, has_profile: bool, old_exists: bool) -> St
     }
 }
 
+/// The browser's CDP endpoint, read from `DevToolsActivePort` in its profile.
+///
+/// Runtime state only — a port is meaningless across a browser restart, so
+/// this is never persisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CdpEndpoint {
+    pub port: u16,
+    pub browser_ws_path: String,
+}
+
+impl CdpEndpoint {
+    /// The HTTP form consumers need: Playwright resolves the websocket URL by
+    /// fetching `/json/version` from here.
+    pub fn url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+}
+
 // lifecycle:begin
 // Only exhaustive `match` decides in here: no `_` or bare-binding arm, no
 // tuple match, no `matches!`, `if let`, `while let` or `let … else`.
@@ -437,6 +455,163 @@ pub enum Baseline {
     #[default]
     None,
     Saved,
+}
+
+/// Who a browser is. Holds no persistence, so it cannot disagree with the
+/// [`BrowserModel`] variant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub uuid: String,
+    pub name: String,
+    pub origin_group: Option<String>,
+    pub migrated_from: Option<String>,
+    pub binary: Option<String>,
+    /// This app session's CDP port; never serialized.
+    pub port: Option<u16>,
+}
+
+/// The only owner of one browser's runtime state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BrowserModel {
+    Ephemeral {
+        id: Identity,
+        life: EphemeralLife,
+    },
+    Persistent {
+        id: Identity,
+        baseline: Baseline,
+        life: PersistentLife,
+    },
+}
+
+/// An ephemeral browser has no `Stopped` state and never copies: stopping
+/// one ends it, and "Save baseline" turns it into a persistent one first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EphemeralLife {
+    Starting {
+        token: Token,
+    },
+    Ready {
+        token: Token,
+        endpoint: CdpEndpoint,
+    },
+    /// Always disposes.
+    Stopping {
+        token: Token,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PersistentLife {
+    Stopped,
+    Starting { token: Token },
+    Ready { token: Token, endpoint: CdpEndpoint },
+    Stopping { token: Token, then: AfterStop },
+    Copying { op: CopyOp, then: AfterCopy },
+}
+
+/// What a copy does, run by [`swap_copy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyOp {
+    /// `profile/` → `baseline/`.
+    SaveBaseline,
+    /// `baseline/` → `profile/`.
+    ResetToBaseline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterStop {
+    Stay,
+    Restart,
+    Delete,
+    Copy { op: CopyOp, then: AfterCopy },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AfterCopy {
+    Restart,
+    Stay,
+    Delete,
+}
+
+/// What [`BrowserModel::load`] makes of a meta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Load {
+    /// A stopped browser; `rewrite`: write its meta once (a phase-2 meta).
+    Model { model: BrowserModel, rewrite: bool },
+    /// No model: an ephemeral (swept) or `Unknown` (kept) browser.
+    Skip,
+}
+
+impl BrowserModel {
+    /// The model of a browser found on disk at start-up: always stopped.
+    pub fn load(meta: BrowserMeta) -> Load {
+        let BrowserMeta {
+            uuid,
+            name,
+            origin_group,
+            migrated_from,
+            binary,
+            persistence,
+        } = meta;
+        let id = Identity {
+            uuid,
+            name,
+            origin_group,
+            migrated_from,
+            binary,
+            port: None,
+        };
+        match persistence {
+            None => Load::Model {
+                model: BrowserModel::Persistent {
+                    id,
+                    baseline: Baseline::None,
+                    life: PersistentLife::Stopped,
+                },
+                rewrite: true,
+            },
+            Some(persistence) => match persistence {
+                PersistenceMeta::Persistent { baseline } => Load::Model {
+                    model: BrowserModel::Persistent {
+                        id,
+                        baseline,
+                        life: PersistentLife::Stopped,
+                    },
+                    rewrite: false,
+                },
+                PersistenceMeta::Ephemeral | PersistenceMeta::Unknown => Load::Skip,
+            },
+        }
+    }
+
+    pub fn id(&self) -> &Identity {
+        match self {
+            BrowserModel::Ephemeral { id, .. } | BrowserModel::Persistent { id, .. } => id,
+        }
+    }
+
+    /// The `meta.json` to write: the identity without its port, persistence
+    /// from the variant.
+    pub fn meta(&self) -> BrowserMeta {
+        let (id, persistence) = match self {
+            BrowserModel::Ephemeral { id, .. } => (id, PersistenceMeta::Ephemeral),
+            BrowserModel::Persistent { id, baseline, .. } => (
+                id,
+                PersistenceMeta::Persistent {
+                    baseline: *baseline,
+                },
+            ),
+        };
+        BrowserMeta {
+            uuid: id.uuid.clone(),
+            name: id.name.clone(),
+            origin_group: id.origin_group.clone(),
+            migrated_from: id.migrated_from.clone(),
+            binary: id.binary.clone(),
+            persistence: Some(persistence),
+        }
+    }
 }
 
 // lifecycle:end
@@ -1182,5 +1357,108 @@ mod tests {
     fn start_step_of_a_browser_never_migrated_spawns() {
         let m = meta("u", "n", Some("g"), None);
         assert_eq!(start_step(&m, false, true), StartStep::Spawn);
+    }
+
+    // --- phase 3: model ----------------------------------------------------
+
+    fn identity() -> Identity {
+        Identity {
+            uuid: "u1".into(),
+            name: "n".into(),
+            origin_group: Some("g1".into()),
+            migrated_from: None,
+            binary: Some("chromium".into()),
+            port: None,
+        }
+    }
+
+    fn stopped(baseline: Baseline) -> BrowserModel {
+        BrowserModel::Persistent {
+            id: identity(),
+            baseline,
+            life: PersistentLife::Stopped,
+        }
+    }
+
+    #[test]
+    fn load_of_a_phase_two_meta_is_a_stopped_persistent_browser_to_rewrite() {
+        assert_eq!(
+            BrowserModel::load(meta_with(None)),
+            Load::Model {
+                model: stopped(Baseline::None),
+                rewrite: true,
+            }
+        );
+    }
+
+    #[test]
+    fn load_of_a_persistent_meta_keeps_its_baseline() {
+        for baseline in [Baseline::None, Baseline::Saved] {
+            assert_eq!(
+                BrowserModel::load(meta_with(Some(PersistenceMeta::Persistent { baseline }))),
+                Load::Model {
+                    model: stopped(baseline),
+                    rewrite: false,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn load_skips_ephemeral_and_unknown_metas() {
+        for persistence in [PersistenceMeta::Ephemeral, PersistenceMeta::Unknown] {
+            assert_eq!(BrowserModel::load(meta_with(Some(persistence))), Load::Skip);
+        }
+    }
+
+    #[test]
+    fn meta_of_every_model_kind_carries_its_persistence_and_no_port() {
+        let mut tokens = TokenSource::new();
+        let endpoint = CdpEndpoint {
+            port: 9222,
+            browser_ws_path: "/devtools/browser/x".into(),
+        };
+        let with_port = Identity {
+            port: Some(9222),
+            ..identity()
+        };
+        let ephemeral = BrowserModel::Ephemeral {
+            id: with_port.clone(),
+            life: EphemeralLife::Ready {
+                token: tokens.next(),
+                endpoint: endpoint.clone(),
+            },
+        };
+        assert_eq!(
+            ephemeral.meta(),
+            meta_with(Some(PersistenceMeta::Ephemeral))
+        );
+        assert_eq!(ephemeral.id(), &with_port);
+        for baseline in [Baseline::None, Baseline::Saved] {
+            let persistent = BrowserModel::Persistent {
+                id: with_port.clone(),
+                baseline,
+                life: PersistentLife::Copying {
+                    op: CopyOp::SaveBaseline,
+                    then: AfterCopy::Restart,
+                },
+            };
+            assert_eq!(
+                persistent.meta(),
+                meta_with(Some(PersistenceMeta::Persistent { baseline }))
+            );
+            assert_eq!(persistent.id(), &with_port);
+        }
+    }
+
+    #[test]
+    fn a_loaded_model_writes_back_the_meta_it_came_from() {
+        let m = meta_with(Some(PersistenceMeta::Persistent {
+            baseline: Baseline::Saved,
+        }));
+        let Load::Model { model, .. } = BrowserModel::load(m.clone()) else {
+            panic!("skipped");
+        };
+        assert_eq!(model.meta(), m);
     }
 }

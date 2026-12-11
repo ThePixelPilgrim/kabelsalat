@@ -1281,23 +1281,8 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// The browser's CDP endpoint, read from `DevToolsActivePort` in its profile.
-///
-/// Runtime state only — a port is meaningless across a browser restart, so
-/// this is never persisted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CdpEndpoint {
-    pub port: u16,
-    pub browser_ws_path: String,
-}
-
-impl CdpEndpoint {
-    /// The HTTP form consumers need: Playwright resolves the websocket URL by
-    /// fetching `/json/version` from here.
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
-    }
-}
+/// Defined in the pure module, where the lifecycle model holds it.
+pub use crate::browsers::CdpEndpoint;
 
 /// Parse the two-line `DevToolsActivePort` file Chromium writes with
 /// `--remote-debugging-port=0`: the chosen port, then the browser websocket
