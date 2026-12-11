@@ -1590,11 +1590,20 @@ fn rename_all_to_trash(dirs: &[PathBuf]) -> Vec<PathBuf> {
 // Task 9 calls it from `shutdown`.
 #[allow(dead_code)]
 pub fn remove_all_at_exit(dirs: Vec<PathBuf>, deadline: Instant) {
-    remove_trash_by(rename_all_to_trash(&dirs), deadline, |trash| {
+    remove_all_by(&dirs, deadline, |trash| {
         if let Err(err) = remove_profile(trash) {
             eprintln!("kabelsalat: could not remove {}: {err}", trash.display());
         }
     });
+}
+
+/// [`remove_all_at_exit`] with the deletion of one trash path injected, so a
+/// test can watch what is on disk when deleting starts, or make it slow.
+fn remove_all_by<F>(dirs: &[PathBuf], deadline: Instant, remove: F)
+where
+    F: Fn(&Path) + Send + Sync + 'static,
+{
+    remove_trash_by(rename_all_to_trash(dirs), deadline, remove);
 }
 
 /// The delete-and-wait half of [`remove_all_at_exit`], with the deletion
@@ -3189,6 +3198,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn resolve_pinned_skips_a_pinned_name_that_is_not_executable() {
+        let dir = tmp_dir("pinned-not-executable");
+        std::fs::write(dir.join("google-chrome"), b"not a program").unwrap();
+        touch_exec(&dir.join("chromium-browser"));
+        let path = std::env::join_paths([&dir]).unwrap();
+        assert_eq!(
+            resolve_pinned_in(Some("google-chrome"), &path),
+            Some(("chromium-browser".to_string(), dir.join("chromium-browser")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn resolve_pinned_finds_nothing_in_an_empty_path() {
         assert_eq!(resolve_pinned_in(None, &OsString::from("")), None);
@@ -3237,24 +3260,62 @@ mod tests {
     }
 
     #[test]
-    fn remove_all_at_exit_with_an_expired_deadline_leaves_the_trash_on_disk() {
-        let dir = tmp_dir("exit-expired");
-        let a = dir.join("a");
-        std::fs::create_dir_all(&a).unwrap();
-        std::fs::write(a.join("f"), b"x").unwrap();
-        let trash = rename_all_to_trash(std::slice::from_ref(&a));
-        // A deletion slower than the deadline: it must not be waited for.
+    fn remove_all_at_exit_stops_waiting_at_the_deadline_and_leaves_the_rest_as_trash() {
+        let dir = tmp_dir("exit-deadline");
+        let fast = dir.join("fast");
+        let slow = dir.join("slow");
+        for d in [&fast, &slow] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f"), b"x").unwrap();
+        }
+        // The slow deletion blocks until released (or, should the call
+        // wrongly wait for it, gives up after HANG without deleting).
+        const HANG: Duration = Duration::from_secs(10);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let budget = Duration::from_secs(1);
         let started = Instant::now();
-        remove_trash_by(trash.clone(), Instant::now(), |_| {
-            std::thread::sleep(Duration::from_millis(400));
-        });
-        assert!(started.elapsed() < Duration::from_millis(300));
-        assert!(!a.exists());
-        assert!(trash[0].is_dir(), "the trash must still be on disk");
+        remove_all_by(
+            &[fast.clone(), slow.clone()],
+            started + budget,
+            move |trash| {
+                let name = trash.file_name().unwrap().to_string_lossy().into_owned();
+                if name.contains("slow") {
+                    let held = held.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = held.recv_timeout(HANG);
+                } else {
+                    std::fs::remove_dir_all(trash).unwrap();
+                }
+            },
+        );
+        let took = started.elapsed();
+        assert!(took >= budget, "returned before the deadline: {took:?}");
+        assert!(
+            took < budget + HANG / 2,
+            "waited past the deadline: {took:?}"
+        );
+        let left = trash_entries(&dir);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            left[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("slow"),
+            "{left:?}"
+        );
+        assert!(
+            left[0].join("f").exists(),
+            "the cut-off trash is not on disk"
+        );
+        assert!(!fast.exists() && !slow.exists());
+        drop(release);
         // The public entry point also returns at once on a deadline in the past.
         let b = dir.join("b");
         std::fs::create_dir_all(&b).unwrap();
+        let started = Instant::now();
         remove_all_at_exit(vec![b.clone()], Instant::now());
+        assert!(started.elapsed() < HANG / 2);
         assert!(!b.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3266,19 +3327,21 @@ mod tests {
         for d in &dirs {
             std::fs::create_dir_all(d).unwrap();
         }
-        let trash = rename_all_to_trash(&dirs);
-        assert_eq!(trash.len(), 3);
-        for d in &dirs {
-            assert!(!d.exists(), "{} still at its path", d.display());
-        }
-        for t in &trash {
-            assert!(
-                t.is_dir(),
-                "{} not on disk before any deletion",
-                t.display()
-            );
-        }
-        assert_eq!(trash_entries(&dir).len(), 3);
+        // What each deletion saw when it began; it deletes nothing, so each
+        // sees the whole picture.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let (originals, root) = (dirs.clone(), dir.clone());
+        remove_all_by(&dirs, Instant::now() + Duration::from_secs(30), move |_| {
+            let originals_gone = originals.iter().all(|d| !d.exists());
+            let trash = trash_entries(&root).len();
+            record
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((originals_gone, trash));
+        });
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen, vec![(true, 3); 3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
