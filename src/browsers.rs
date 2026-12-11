@@ -168,6 +168,85 @@ pub fn read_meta(dir: &Path) -> MetaRead {
     }
 }
 
+/// Entry names starting with this are trash (as `browser::TRASH_PREFIX`):
+/// a renamed-away directory waiting to be deleted.
+const TRASH_PREFIX: &str = ".trash-";
+
+fn is_trash(name: &str) -> bool {
+    name.starts_with(TRASH_PREFIX)
+}
+
+/// One entry of [`ROOT`]: its directory name, its meta and the names of its
+/// children (sorted).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanEntry {
+    pub name: String,
+    pub meta: MetaRead,
+    pub children: Vec<String>,
+}
+
+/// What [`scan`] found below a state directory, sorted by name.
+///
+/// `browsers` holds the directories of [`ROOT`], `old` the directory names of
+/// [`OLD_ROOT`]. In both, `.trash-*` entries are listed like any other (and
+/// whatever their file type): [`plan_sweep`] removes them,
+/// [`plan_migration`] skips them. Other non-directories and names that are
+/// not UTF-8 are not ours and are left out.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Scan {
+    pub browsers: Vec<ScanEntry>,
+    pub old: Vec<String>,
+}
+
+/// Scan both roots of `state_dir`. A missing or unreadable root scans as
+/// empty, so nothing is planned for it. A browser directory whose children
+/// cannot be listed scans with no children.
+pub fn scan(state_dir: &Path) -> Scan {
+    let browsers = our_entries(&root(state_dir))
+        .into_iter()
+        .map(|(name, path)| ScanEntry {
+            meta: read_meta(&path),
+            children: child_names(&path),
+            name,
+        })
+        .collect();
+    let old = our_entries(&state_dir.join(OLD_ROOT))
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    Scan { browsers, old }
+}
+
+/// The directories and trash entries of `dir`, sorted by name.
+fn our_entries(dir: &Path) -> Vec<(String, PathBuf)> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut found: Vec<(String, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let is_dir = entry.file_type().is_ok_and(|t| t.is_dir());
+            (is_dir || is_trash(&name)).then(|| (name, entry.path()))
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The child names of `dir`, sorted; empty if it cannot be listed.
+fn child_names(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -378,5 +457,63 @@ mod tests {
         let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o700);
         assert_eq!(names_in(&dir), vec!["meta.json".to_string()]);
+    }
+
+    #[test]
+    fn scan_without_roots_is_empty() {
+        let state = temp_dir("scan-none");
+        assert_eq!(scan(&state), Scan::default());
+    }
+
+    #[test]
+    fn scan_reads_both_roots_sorted() {
+        let state = temp_dir("scan-both");
+        let b = browser_dir(&state, "b2");
+        write_meta(&b, &meta("b2", "n", None, None)).unwrap();
+        fs::create_dir(profile_path(&b)).unwrap();
+        fs::create_dir_all(browser_dir(&state, "b1")).unwrap();
+        fs::create_dir_all(browser_dir(&state, ".trash-b3-1-0")).unwrap();
+        fs::write(root(&state).join("stray-file"), "x").unwrap();
+        let old = state.join(OLD_ROOT);
+        fs::create_dir_all(old.join("g2")).unwrap();
+        fs::create_dir_all(old.join("g1")).unwrap();
+        fs::create_dir_all(old.join(".trash-g0-1-0")).unwrap();
+        fs::write(old.join("stray-file"), "x").unwrap();
+
+        let got = scan(&state);
+        assert_eq!(
+            got.browsers,
+            vec![
+                ScanEntry {
+                    name: ".trash-b3-1-0".into(),
+                    meta: MetaRead::Missing,
+                    children: vec![],
+                },
+                ScanEntry {
+                    name: "b1".into(),
+                    meta: MetaRead::Missing,
+                    children: vec![],
+                },
+                ScanEntry {
+                    name: "b2".into(),
+                    meta: MetaRead::Ok(meta("b2", "n", None, None)),
+                    children: vec!["meta.json".into(), "profile".into()],
+                },
+            ]
+        );
+        assert_eq!(got.old, vec![".trash-g0-1-0", "g1", "g2"]);
+    }
+
+    #[test]
+    fn scan_entry_with_unreadable_meta() {
+        let state = temp_dir("scan-unreadable");
+        let b = browser_dir(&state, "b1");
+        fs::create_dir_all(&b).unwrap();
+        fs::write(meta_path(&b), "{").unwrap();
+        let got = scan(&state);
+        assert_eq!(got.browsers.len(), 1);
+        assert!(matches!(got.browsers[0].meta, MetaRead::Unreadable(_)));
+        assert_eq!(got.browsers[0].children, vec!["meta.json".to_string()]);
+        assert!(got.old.is_empty());
     }
 }
