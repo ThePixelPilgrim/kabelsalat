@@ -34,8 +34,8 @@ use crate::overview::tagger::{self, ENV_LINKS, ENV_TAG_MARK, NodeSummary, Tags, 
 use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
 use crate::state::{
-    self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, SavedGroup, SavedState, SavedTab,
-    SidebarOrder,
+    self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, PendingStart, RestoreStart,
+    SavedGroup, SavedState, SavedTab, SidebarOrder,
 };
 use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl, TmuxError};
 
@@ -1003,14 +1003,14 @@ pub struct App {
     cdp_copy: gtk::Button,
     /// Whether the pane host is currently the paned's end child.
     host_attached: bool,
-    /// Groups still waiting for their browser to be restored after a restart,
-    /// active group first, and groups whose browser was asked for before
-    /// start-up maintenance was done. Drained one per idle callback once
-    /// `browser_maintenance_done`.
-    pending_browser_restore: Vec<usize>,
-    /// The groups of `pending_browser_restore` the user queued (Alt-2, the
-    /// CLI) rather than the start-up restore.
-    queued_by_user: HashMap<usize, QueuedStart>,
+    /// Browser starts waiting for start-up maintenance: the start-up
+    /// restore's (`state::restore_starts`, the active group's first) and
+    /// those asked for before maintenance was done. Drained one per idle
+    /// callback once `browser_maintenance_done`.
+    pending_browser_restore: Vec<PendingStart>,
+    /// The starts of `pending_browser_restore` the user queued (Alt-2, the
+    /// `+` menu, the CLI) rather than the start-up restore.
+    queued_by_user: HashMap<PendingStart, QueuedStart>,
     /// Dialog notices of the start-up restore batch, shown as one dialog
     /// once its queue is drained (`hold_dialog`).
     held_notices: Vec<String>,
@@ -1310,8 +1310,9 @@ pub enum Msg {
     BrowserSplitChanged,
     /// Timer tick: reap exited Chromium processes.
     PollBrowsers,
-    /// Restart restore: bring up this group's browser, then queue the next.
-    RestoreBrowser(usize),
+    /// Restart restore, or a start queued behind start-up maintenance: run
+    /// this start, then queue the next.
+    RestoreBrowser(PendingStart),
     /// Restart restore: bring this group's Android back, hidden.
     RestoreAndroid(usize),
     /// CDP discovery finished for incarnation `token` of browser `uuid`:
@@ -2409,7 +2410,7 @@ impl SimpleComponent for App {
                 self.poll_browsers();
                 return;
             }
-            Msg::RestoreBrowser(group) => self.restore_browser(group),
+            Msg::RestoreBrowser(start) => self.restore_browser(start),
             Msg::RestoreAndroid(group) => self.restore_android(group),
             // The model ignores a stale token; a timeout stops the browser.
             Msg::CdpReady {
@@ -3080,7 +3081,7 @@ impl App {
             }
             // No group gets a browser back here, but the trash sweep must
             // still run.
-            self.start_browser_maintenance(&scan);
+            self.start_browser_maintenance(&scan, Vec::new());
             self.save_state();
             return;
         }
@@ -3246,8 +3247,10 @@ impl App {
         // the state written below already records every restored group as
         // browser_open (see `browser_open_desired`). Reversing the order would
         // persist browser_open=false for all of them until the first
-        // RestoreBrowser save.
-        self.start_browser_maintenance(&scan);
+        // RestoreBrowser save. The links are checked (`plan_links` above),
+        // so a home without a model is no home here.
+        let starts = state::restore_starts(&saved, |uuid| self.browsers.contains_key(uuid));
+        self.start_browser_maintenance(&scan, starts);
         self.queue_android_restore();
         self.save_state();
     }
@@ -3298,15 +3301,11 @@ impl App {
                 name: g.name.clone(),
                 palette: GROUP_PALETTE.iter().position(|c| *c == g.css).unwrap_or(0),
                 // The DESIRED state, not the live one: restore is sequential
-                // and idle-driven, so a group still queued in
-                // `pending_browser_restore` has no `Browser` yet but must
+                // and idle-driven, so a group whose home start is still
+                // queued in `pending_browser_restore` has no `Browser` yet but must
                 // still be written as open — otherwise any save inside the
                 // restore window silently forgets it.
-                browser_open: browser_open_desired(
-                    self.linked_model(g),
-                    &self.pending_browser_restore,
-                    g.id,
-                ),
+                browser_open: browser_open_desired(self.linked_model(g), self.home_queued(g)),
                 // The global split in every group too, so a downgrade to a
                 // per-group split keeps the width.
                 browser_split: split,
@@ -3365,12 +3364,50 @@ impl App {
             pending_kills: self.pending_kills.clone(),
             android_owner: state::android_owner_desired(live_owner, pending_owner),
             browser_split: Some(split),
-            open_browsers: None,
+            open_browsers: Some(self.open_browsers()),
         };
         self.persist(&state);
         // Same choke point as the save, so the CLI always sees what was last
         // written rather than a separately maintained copy.
         self.publish_groups();
+    }
+
+    /// The browsers to restore at the next start (`state::open_browsers`):
+    /// those that want to run, in tab-strip order with a restarting one at
+    /// its restart slot, then the queued browser starts — desired, like
+    /// `browser_open`.
+    fn open_browsers(&self) -> Vec<String> {
+        let strip: Vec<String> = self
+            .panes
+            .kinds()
+            .into_iter()
+            .filter_map(|kind| match kind {
+                PaneKind::Browser(uuid) => Some(uuid),
+                PaneKind::Android => None,
+            })
+            .collect();
+        let slots: Vec<(String, u32)> = self
+            .restart_slots
+            .iter()
+            .map(|(uuid, slot)| (uuid.clone(), *slot))
+            .collect();
+        let home_of = |id: usize| {
+            self.groups
+                .iter()
+                .find(|g| g.id == id)
+                .and_then(|g| g.browser_uuid.clone())
+        };
+        state::open_browsers(
+            &strip,
+            &slots,
+            &self.pending_browser_restore,
+            home_of,
+            |uuid| {
+                self.browsers
+                    .get(uuid)
+                    .is_some_and(BrowserModel::wants_running)
+            },
+        )
     }
 
     /// Publish the groups for the CLI: on every save, and on `CdpReady`/
@@ -4000,8 +4037,45 @@ impl App {
         state::PageFacts {
             has_page: self.group_handle(group).is_some(),
             linked_wants_running: self.linked_model(group).map(BrowserModel::wants_running),
-            queued: self.pending_browser_restore.contains(&group.id),
+            queued: self.home_queued(group),
         }
+    }
+
+    /// Whether a queued start brings `group`'s home up: its own home start
+    /// or a start of its home browser (`state::start_serves`, without the
+    /// selection).
+    fn home_queued(&self, group: &Group) -> bool {
+        self.pending_browser_restore
+            .iter()
+            .any(|start| self.start_serves(start, group, false))
+    }
+
+    /// `state::start_serves` for `group`, with its selection if
+    /// `with_selection`: whether `start` brings up its home (or that page).
+    fn start_serves(&self, start: &PendingStart, group: &Group, with_selection: bool) -> bool {
+        let start_home = match start {
+            PendingStart::Home(id) => self
+                .groups
+                .iter()
+                .find(|g| g.id == *id)
+                .and_then(|g| g.browser_uuid.as_deref()),
+            PendingStart::Browser(_) => None,
+        };
+        state::start_serves(
+            start,
+            start_home,
+            group.id,
+            group.browser_uuid.as_deref(),
+            group.selected.as_ref().filter(|_| with_selection),
+        )
+    }
+
+    /// Whether a queued start brings up a page `group` waits for: its home
+    /// or the browser it selected (`state::start_serves`).
+    fn start_queued_for(&self, group: &Group) -> bool {
+        self.pending_browser_restore
+            .iter()
+            .any(|start| self.start_serves(start, group, true))
     }
 
     /// Does the active group have a home, running or not? Drives the
@@ -4361,7 +4435,7 @@ impl App {
             BrowserKeyStep::Hide => {
                 // Hiding an area whose browser is only queued cancels the
                 // spawn: nothing should come up behind the user's back.
-                self.cancel_queued(id);
+                self.cancel_queued_for(id);
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
                     group.panes_visible = false;
                 }
@@ -4391,8 +4465,9 @@ impl App {
                     // Start-up maintenance may still be ending an orphan on
                     // this very profile: the spawn waits for it.
                     SpawnGate::Queue => {
-                        queue_browser_spawn(&mut self.pending_browser_restore, id);
-                        self.queued_by_user.insert(id, QueuedStart::Key);
+                        let start = PendingStart::Home(id);
+                        queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
+                        self.queued_by_user.insert(start, QueuedStart::Key);
                     }
                 }
             }
@@ -4686,9 +4761,10 @@ impl App {
         }
     }
 
-    /// Whether a browser may spawn now (`browsers::spawn_gate`); the `+`
-    /// menu offers no spawn before start-up maintenance is done, so one that
-    /// arrives anyway is dropped with a toast.
+    /// Whether a new browser may spawn now (`browsers::spawn_gate`); the
+    /// `+` menu offers no "New browser…" before start-up maintenance is
+    /// done, so one that arrives anyway is dropped with a toast (there is no
+    /// queued start for a browser that does not exist yet).
     fn may_spawn(&self) -> bool {
         match browsers::spawn_gate(self.browser_maintenance_done) {
             SpawnGate::Now => true,
@@ -4747,17 +4823,26 @@ impl App {
     }
 
     /// The `+` menu's Start: `Event::Start` to stopped browser `uuid`, shown
-    /// in the active group. It is no group's home unless it was one.
+    /// in the active group. It is no group's home unless it was one. Before
+    /// start-up maintenance is done (the menu offers no Start then, but one
+    /// may arrive anyway) the start is queued, the area already showing it.
     fn start_browser(&mut self, uuid: &str) {
         let stopped = self
             .browsers
             .get(uuid)
             .is_some_and(|model| model.run_state() == RunState::Stopped);
-        if !stopped || !self.may_spawn() {
+        if !stopped {
             return;
         }
         self.show_in_active(PaneKind::Browser(uuid.to_string()));
-        self.browser_event(uuid, Event::Start);
+        match browsers::spawn_gate(self.browser_maintenance_done) {
+            SpawnGate::Now => self.browser_event(uuid, Event::Start),
+            SpawnGate::Queue => {
+                let start = PendingStart::Browser(uuid.to_string());
+                queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
+                self.queued_by_user.insert(start, QueuedStart::Menu);
+            }
+        }
         self.sync_pane_host();
         self.focus_panes_or_terminal();
     }
@@ -4950,7 +5035,7 @@ impl App {
                             .get(uuid)
                             .is_some_and(BrowserModel::wants_running)
                     });
-                let queued = self.pending_browser_restore.contains(&g.id);
+                let queued = self.start_queued_for(g);
                 (
                     g.id,
                     settled_area(g.panes_visible, has_panes, wants_running, queued),
@@ -5586,7 +5671,7 @@ impl App {
     /// spawns before that; the restored ones are queued here and come up on
     /// its arrival, sequentially, the active group first, one per idle
     /// callback so the window is interactive immediately.
-    fn start_browser_maintenance(&mut self, scan: &browsers::Scan) {
+    fn start_browser_maintenance(&mut self, scan: &browsers::Scan, starts: Vec<RestoreStart>) {
         // Neither depends on `state.json`: a corrupt state file cannot cause
         // a deletion.
         let orphans = browser::orphan_candidates(&self.state_dir, scan);
@@ -5608,24 +5693,39 @@ impl App {
             let _ = self.input.send(Msg::BrowserMaintenanceDone);
         }
 
-        let active = self.active_group();
-        let mut pending: Vec<usize> = self
-            .groups
-            .iter()
-            .filter(|g| g.panes_visible && self.group_handle(g).is_none())
-            .map(|g| g.id)
+        let mut pending: Vec<PendingStart> = starts
+            .into_iter()
+            .filter_map(|start| match start {
+                RestoreStart::Browser(uuid) => Some(PendingStart::Browser(uuid)),
+                // A group pruned meanwhile has nothing to restore.
+                RestoreStart::Home(group) => self
+                    .groups
+                    .iter()
+                    .find(|g| g.uuid == group)
+                    .map(|g| PendingStart::Home(g.id)),
+            })
             .collect();
+        let active = self.active_group();
         // The browser the user can actually see becomes usable first.
-        pending.sort_by_key(|id| Some(*id) != active);
-        // Only the active group's browser is shown; the rest come back hidden
-        // and announce themselves with the header-bar icon.
+        let active_group = self.groups.iter().find(|g| Some(g.id) == active);
+        pending
+            .sort_by_key(|start| !active_group.is_some_and(|g| self.start_serves(start, g, false)));
+        // Only the active group's browser is shown, and only if one comes
+        // for it; the rest come back hidden and announce themselves with the
+        // header-bar icon.
+        let shown = active_group.filter(|g| {
+            pending
+                .iter()
+                .any(|start| self.start_serves(start, g, false))
+        });
+        let shown = shown.map(|g| g.id);
         for group in self.groups.iter_mut() {
-            if Some(group.id) != active {
+            if Some(group.id) != shown {
                 group.panes_visible = false;
             }
         }
-        for id in pending {
-            queue_browser_spawn(&mut self.pending_browser_restore, id);
+        for start in pending {
+            queue_browser_spawn(&mut self.pending_browser_restore, start);
         }
     }
 
@@ -5636,43 +5736,72 @@ impl App {
             SpawnGate::Now => {}
             SpawnGate::Queue => return,
         }
-        let Some(id) = self.pending_browser_restore.first().copied() else {
+        let Some(start) = self.pending_browser_restore.first().cloned() else {
             return;
         };
         let input = self.input.clone();
         gtk::glib::idle_add_local_once(move || {
-            let _ = input.send(Msg::RestoreBrowser(id));
+            let _ = input.send(Msg::RestoreBrowser(start));
         });
     }
 
-    /// Take group `id` out of the spawn queue, with the record of who queued
-    /// it; returns whether it was queued.
-    fn cancel_queued(&mut self, id: usize) -> bool {
-        self.queued_by_user.remove(&id);
-        cancel_queued_spawn(&mut self.pending_browser_restore, id)
+    /// Take the starts `cancelled` picks out of the spawn queue, with the
+    /// record of who queued them.
+    fn cancel_queued(&mut self, cancelled: impl Fn(&PendingStart) -> bool) {
+        for start in cancel_queued_spawns(&mut self.pending_browser_restore, cancelled) {
+            self.queued_by_user.remove(&start);
+        }
     }
 
-    /// Bring one restored group's home up (`start_home`, quiet) — its linked
-    /// browser, or one `home_choice` adopts or creates — then queue
-    /// the next. The area keeps its visibility; a failed start hides it
-    /// again if it is empty (`settle_area`). A group that vanished, or
-    /// whose browser runs or is about to meanwhile, is simply skipped.
-    fn restore_browser(&mut self, id: usize) {
-        self.pending_browser_restore.retain(|&g| g != id);
-        let wanted = self
-            .groups
+    /// Take the starts group `id` waits for — its home's, or its selected
+    /// browser's (`state::start_serves`) — out of the spawn queue.
+    fn cancel_queued_for(&mut self, id: usize) {
+        let Some(group) = self.groups.iter().find(|g| g.id == id) else {
+            return;
+        };
+        let cancelled: Vec<PendingStart> = self
+            .pending_browser_restore
             .iter()
-            .find(|g| g.id == id)
-            .is_some_and(|g| !self.page_facts(g).coming());
-        let plan = queued_start_plan(
-            self.queued_by_user.remove(&id),
-            self.active_group() == Some(id),
-        );
+            .filter(|start| self.start_serves(start, group, true))
+            .cloned()
+            .collect();
+        self.cancel_queued(|start| cancelled.contains(start));
+    }
+
+    /// Run one queued start, then queue the next: a group's home
+    /// (`start_home`, quiet) — its linked browser, or one `home_choice`
+    /// adopts or creates — or a stopped browser (`Event::Start`), whose page
+    /// joins quietly (`open_selections`). The area keeps its visibility; a
+    /// failed start hides it again if it is empty (`settle_areas`). A group
+    /// that vanished, or whose home runs or is about to meanwhile, and a
+    /// browser no longer stopped, are simply skipped.
+    fn restore_browser(&mut self, start: PendingStart) {
+        self.pending_browser_restore.retain(|s| *s != start);
+        let wanted = match &start {
+            PendingStart::Home(id) => self
+                .groups
+                .iter()
+                .find(|g| g.id == *id)
+                .is_some_and(|g| !self.page_facts(g).coming()),
+            PendingStart::Browser(uuid) => self
+                .browsers
+                .get(uuid)
+                .is_some_and(|model| model.run_state() == RunState::Stopped),
+        };
+        // "Active": the start brings up a page the active group waits for.
+        let active = self
+            .active_group()
+            .and_then(|id| self.groups.iter().find(|g| g.id == id))
+            .is_some_and(|g| self.start_serves(&start, g, true));
+        let plan = queued_start_plan(self.queued_by_user.remove(&start), active);
         if wanted {
             // One dialog for the whole start-up batch, however many groups
             // fail; a start the user asked for always reports its failure.
             self.restoring_browser = plan.batch;
-            self.start_home(id, false);
+            match &start {
+                PendingStart::Home(id) => self.start_home(*id, false),
+                PendingStart::Browser(uuid) => self.browser_event(uuid, Event::Start),
+            }
             self.restoring_browser = false;
         }
         self.browser_restore_error_shown = restore_failure_shown_after(
@@ -5902,8 +6031,9 @@ impl App {
             // Start-up maintenance first; the browser comes up with the
             // restores, quietly, the area decided now as it would be then.
             SpawnGate::Queue => {
-                queue_browser_spawn(&mut self.pending_browser_restore, id);
-                self.queued_by_user.entry(id).or_insert(QueuedStart::Cli);
+                let start = PendingStart::Home(id);
+                queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
+                self.queued_by_user.entry(start).or_insert(QueuedStart::Cli);
             }
         }
         let coming = self
@@ -5983,15 +6113,38 @@ impl App {
         Ok(())
     }
 
-    /// Alt+3: open Android in the active group, or bring it to the front;
-    /// either way the area becomes visible and gets the keyboard.
+    /// Alt+3: open Android in the active group, or — running here or in
+    /// another group (`android::key_step`) — select its page without
+    /// changing its owner; either way the area becomes visible and gets the
+    /// keyboard.
     fn toggle_android(&mut self) {
         let Some(id) = self.active_group() else {
             return;
         };
-        if let Err(message) = self.spawn_android(id) {
-            self.show_notice(&message);
+        let Some(requester) = self
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.uuid.clone())
+        else {
             return;
+        };
+        let owner = self
+            .groups
+            .iter()
+            .find(|g| g.android.is_some())
+            .map(|g| g.uuid.clone());
+        match android::key_step(owner.as_deref(), &requester) {
+            // Running here or in another group: its page is in the shared
+            // host; the owner keeps it (and its env).
+            android::KeyStep::Select => {}
+            android::KeyStep::Spawn => {
+                // Refused only if a claim raced, or a remote group.
+                if let Err(message) = self.spawn_android(id) {
+                    self.show_notice(&message);
+                    return;
+                }
+            }
         }
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
             // Open now, freshly or already: the key selects it.
@@ -6707,8 +6860,15 @@ impl App {
             .filter(|g| !live.contains(&g.id))
             .map(|g| g.id)
             .collect();
-        for id in dropped {
-            self.cancel_queued(id);
+        for id in &dropped {
+            self.cancel_queued(|start| *start == PendingStart::Home(*id));
+        }
+        // Nor its Android restore.
+        if self
+            .pending_android_restore
+            .is_some_and(|id| dropped.contains(&id))
+        {
+            self.pending_android_restore = None;
         }
         self.groups.retain(|g| live.contains(&g.id));
     }
@@ -7939,16 +8099,13 @@ fn android_env(android: &Android) -> Option<[(&'static str, String); 2]> {
 
 /// Should a group be persisted as having its browser open? True while its
 /// linked browser wants to run (also while it is stopped for a save or reset
-/// it restarts from), and also while the group is still queued for restore —
+/// it restarts from), and also while a start of its home is still `queued`
+/// (`state::start_serves` without the selection) —
 /// restore is sequential and idle-driven, so several groups are legitimately
 /// "open but not yet spawned" at once, and a save in that window must not
 /// forget them. Pure.
-fn browser_open_desired(
-    linked: Option<&BrowserModel>,
-    pending_restore: &[usize],
-    id: usize,
-) -> bool {
-    linked.is_some_and(BrowserModel::wants_running) || pending_restore.contains(&id)
+fn browser_open_desired(linked: Option<&BrowserModel>, queued: bool) -> bool {
+    linked.is_some_and(BrowserModel::wants_running) || queued
 }
 
 /// Whether a failed browser start is shown: always, except within a
@@ -7967,6 +8124,8 @@ fn start_failure_shown(in_restore: bool, shown: &mut bool) -> bool {
 enum QueuedStart {
     /// Alt-2.
     Key,
+    /// The `+` menu's Start of a stopped browser.
+    Menu,
     /// `kabelsalat browser`.
     Cli,
 }
@@ -7982,14 +8141,17 @@ struct QueuedPlan {
 }
 
 /// The plan of a queued start from `origin` (`None`: the start-up restore)
-/// for a group that is (`active`) or is not the active one now. Pure.
+/// that does (`active`) or does not bring up a page of the active group
+/// now (`state::start_serves`). Pure.
 fn queued_start_plan(origin: Option<QueuedStart>, active: bool) -> QueuedPlan {
     match origin {
         None => QueuedPlan {
             batch: true,
             focus: false,
         },
-        Some(QueuedStart::Key) => QueuedPlan {
+        // Focus follows as on the direct path, if the start still brings
+        // up a page of the active group.
+        Some(QueuedStart::Key | QueuedStart::Menu) => QueuedPlan {
             batch: false,
             focus: active,
         },
@@ -8003,7 +8165,7 @@ fn queued_start_plan(origin: Option<QueuedStart>, active: bool) -> QueuedPlan {
 /// `browser_restore_error_shown` once a queued start ran, with `pending`
 /// left in the queue: a drained queue ends the batch, so the next batch
 /// shows its first failure again. Pure.
-fn restore_failure_shown_after(pending: &[usize], shown: bool) -> bool {
+fn restore_failure_shown_after(pending: &[PendingStart], shown: bool) -> bool {
     shown && !pending.is_empty()
 }
 
@@ -8062,20 +8224,24 @@ fn linked_browsers(groups: &[SavedGroup]) -> Vec<String> {
     groups.iter().filter_map(|g| g.browser.clone()).collect()
 }
 
-/// Queue group `id` for a browser spawn once start-up maintenance is done:
-/// appended to `pending`, unless it is already waiting there. Pure.
-fn queue_browser_spawn(pending: &mut Vec<usize>, id: usize) {
-    if !pending.contains(&id) {
-        pending.push(id);
+/// Queue `start` for once start-up maintenance is done: appended to
+/// `pending`, unless it is already waiting there. Pure.
+fn queue_browser_spawn(pending: &mut Vec<PendingStart>, start: PendingStart) {
+    if !pending.contains(&start) {
+        pending.push(start);
     }
 }
 
-/// Take group `id` out of the spawn queue; returns whether it was queued.
-/// Pure.
-fn cancel_queued_spawn(pending: &mut Vec<usize>, id: usize) -> bool {
-    let queued = pending.contains(&id);
-    pending.retain(|&g| g != id);
-    queued
+/// Take every start `cancelled` picks out of the spawn queue; returns them,
+/// in queue order. Pure.
+fn cancel_queued_spawns(
+    pending: &mut Vec<PendingStart>,
+    cancelled: impl Fn(&PendingStart) -> bool,
+) -> Vec<PendingStart> {
+    let (gone, kept): (Vec<PendingStart>, Vec<PendingStart>) =
+        pending.drain(..).partition(|start| cancelled(start));
+    *pending = kept;
+    gone
 }
 
 /// The groups as the migration and the link check see them. Pure.
@@ -9882,29 +10048,31 @@ mod tests {
         let starting = browser_model(browsers::PersistentLife::Starting {
             token: tokens.next(),
         });
-        assert!(browser_open_desired(Some(&starting), &[], 1));
+        assert!(browser_open_desired(Some(&starting), false));
         // Stopped for a save, to be restarted: still open.
         let saving = browser_model(browsers::PersistentLife::Copying {
             op: browsers::CopyOp::SaveBaseline,
             then: browsers::AfterCopy::Restart,
         });
-        assert!(browser_open_desired(Some(&saving), &[], 1));
+        assert!(browser_open_desired(Some(&saving), false));
     }
 
     #[test]
     fn a_browser_that_does_not_want_to_run_is_persisted_as_closed() {
         let stopped = browser_model(browsers::PersistentLife::Stopped);
-        assert!(!browser_open_desired(Some(&stopped), &[2, 3], 4));
-        assert!(!browser_open_desired(None, &[], 1));
+        assert!(!browser_open_desired(Some(&stopped), false));
+        assert!(!browser_open_desired(None, false));
     }
 
     #[test]
     fn group_queued_for_restore_is_persisted_as_open() {
         // The regression: a save inside the sequential restore window must
         // not write browser_open=false for groups not spawned yet.
+        // `queued`: a start serving the group's home waits in the queue
+        // (`state::start_serves`).
         let stopped = browser_model(browsers::PersistentLife::Stopped);
-        assert!(browser_open_desired(Some(&stopped), &[2, 3], 3));
-        assert!(browser_open_desired(None, &[2, 3], 2));
+        assert!(browser_open_desired(Some(&stopped), true));
+        assert!(browser_open_desired(None, true));
     }
 
     #[test]
@@ -9954,6 +10122,21 @@ mod tests {
                 focus: false
             }
         );
+        // The `+` menu's Start: as the key.
+        assert_eq!(
+            queued_start_plan(Some(QueuedStart::Menu), true),
+            QueuedPlan {
+                batch: false,
+                focus: true
+            }
+        );
+        assert_eq!(
+            queued_start_plan(Some(QueuedStart::Menu), false),
+            QueuedPlan {
+                batch: false,
+                focus: false
+            }
+        );
         // The CLI never moves focus.
         for active in [false, true] {
             assert_eq!(
@@ -9969,8 +10152,11 @@ mod tests {
     #[test]
     fn the_restore_batch_forgets_its_shown_failure_once_the_queue_is_drained() {
         assert!(!restore_failure_shown_after(&[], true));
-        assert!(restore_failure_shown_after(&[3], true));
-        assert!(!restore_failure_shown_after(&[3], false));
+        assert!(restore_failure_shown_after(&[PendingStart::Home(3)], true));
+        assert!(!restore_failure_shown_after(
+            &[PendingStart::Home(3)],
+            false
+        ));
         // A later batch shows its first failure again.
         let mut shown = restore_failure_shown_after(&[], true);
         assert!(start_failure_shown(true, &mut shown));
@@ -10063,17 +10249,23 @@ mod tests {
 
     #[test]
     fn a_spawn_before_maintenance_joins_the_restore_queue_at_the_end() {
-        let mut pending = vec![3, 1];
-        queue_browser_spawn(&mut pending, 7);
-        assert_eq!(pending, vec![3, 1, 7]);
+        use PendingStart::*;
+        let mut pending = vec![Home(3), Browser("b".into())];
+        queue_browser_spawn(&mut pending, Home(7));
+        queue_browser_spawn(&mut pending, Browser("c".into()));
+        assert_eq!(
+            pending,
+            vec![Home(3), Browser("b".into()), Home(7), Browser("c".into())]
+        );
     }
 
     #[test]
-    fn a_group_already_queued_is_not_queued_twice() {
-        let mut pending = vec![3, 1];
-        queue_browser_spawn(&mut pending, 3);
-        queue_browser_spawn(&mut pending, 1);
-        assert_eq!(pending, vec![3, 1]);
+    fn a_start_already_queued_is_not_queued_twice() {
+        use PendingStart::*;
+        let mut pending = vec![Home(3), Browser("b".into())];
+        queue_browser_spawn(&mut pending, Home(3));
+        queue_browser_spawn(&mut pending, Browser("b".into()));
+        assert_eq!(pending, vec![Home(3), Browser("b".into())]);
     }
 
     // --- captured frames -------------------------------------------------
@@ -10173,12 +10365,21 @@ mod tests {
     }
 
     #[test]
-    fn cancelling_a_queued_spawn_takes_the_group_out_of_the_queue() {
-        let mut pending = vec![3, 1, 2];
-        assert!(cancel_queued_spawn(&mut pending, 1));
-        assert_eq!(pending, vec![3, 2]);
-        assert!(!cancel_queued_spawn(&mut pending, 1), "not queued twice");
-        assert_eq!(pending, vec![3, 2]);
+    fn cancelling_queued_spawns_takes_the_matching_starts_out_of_the_queue() {
+        use PendingStart::*;
+        let mut pending = vec![Home(3), Browser("b".into()), Home(1), Home(2)];
+        let serves_1 =
+            |start: &PendingStart| matches!(start, Home(1)) || *start == Browser("b".into());
+        assert_eq!(
+            cancel_queued_spawns(&mut pending, serves_1),
+            vec![Browser("b".into()), Home(1)]
+        );
+        assert_eq!(pending, vec![Home(3), Home(2)]);
+        assert!(
+            cancel_queued_spawns(&mut pending, serves_1).is_empty(),
+            "not queued twice"
+        );
+        assert_eq!(pending, vec![Home(3), Home(2)]);
     }
 
     fn session(uuid: &str) -> SessionInfo {

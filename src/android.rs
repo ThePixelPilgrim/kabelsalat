@@ -213,6 +213,25 @@ pub fn claim(owner: Option<&str>, requester: &str) -> Claim {
     }
 }
 
+/// What `Alt-3` does in a group, Android being one page of the shared host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyStep {
+    /// Android runs (here or in another group): select its page and show
+    /// the area; the owner stays the owner.
+    Select,
+    /// Nobody runs it: this group spawns it and becomes its owner.
+    Spawn,
+}
+
+/// `Alt-3` in group `requester`, with `owner` the group running Android, if
+/// any. Pure.
+pub fn key_step(owner: Option<&str>, requester: &str) -> KeyStep {
+    match claim(owner, requester) {
+        Claim::Free => KeyStep::Spawn,
+        Claim::Mine | Claim::Taken(_) => KeyStep::Select,
+    }
+}
+
 /// `<state_dir>/android/session.log` — pure path derivation.
 pub fn log_path(state_dir: &Path) -> PathBuf {
     state_dir.join(ANDROID_SUBDIR).join(SESSION_LOG)
@@ -868,6 +887,15 @@ mod tests {
             boot_step(&WaydroidStatus::NotInitialised, "wayland-7"),
             BootStep::NotInitialised
         );
+    }
+
+    #[test]
+    fn the_android_key_selects_a_running_android_in_any_group() {
+        // Running in this group or another: select it, no ownership change.
+        assert_eq!(key_step(Some("aaa"), "aaa"), KeyStep::Select);
+        assert_eq!(key_step(Some("bbb"), "aaa"), KeyStep::Select);
+        // Not running: this group spawns it.
+        assert_eq!(key_step(None, "aaa"), KeyStep::Spawn);
     }
 
     #[test]

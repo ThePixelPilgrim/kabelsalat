@@ -980,7 +980,8 @@ pub enum RestoreStart {
 ///
 /// A file without `open_browsers` (written before browsers were shared)
 /// restores the home of every group with `browser_open`, as before.
-/// Duplicates are dropped. Ephemeral browsers other than homes are not
+/// Duplicates are dropped, and so is the `Home` of a group whose home (with
+/// a model) an earlier `Home` already starts: one browser starts once. Ephemeral browsers other than homes are not
 /// recreated: their identity ended with them. Pure.
 pub fn restore_starts(saved: &SavedState, has_model: impl Fn(&str) -> bool) -> Vec<RestoreStart> {
     let mut starts: Vec<RestoreStart> = Vec::new();
@@ -989,6 +990,9 @@ pub fn restore_starts(saved: &SavedState, has_model: impl Fn(&str) -> bool) -> V
             starts.push(start);
         }
     };
+    // The homes with a model a `Home` already starts: a second group of the
+    // same home must not start it again.
+    let mut homes_started: Vec<&str> = Vec::new();
     let listed: Vec<&str> = saved
         .open_browsers
         .iter()
@@ -1004,11 +1008,96 @@ pub fn restore_starts(saved: &SavedState, has_model: impl Fn(&str) -> bool) -> V
             (None, _) | (Some(_), None) => false,
             (Some(_), Some(home)) => listed.contains(&home) || has_model(home),
         };
-        if !covered {
-            push(RestoreStart::Home(group.uuid.clone()));
+        if covered {
+            continue;
         }
+        let shared = group.browser.as_deref().filter(|home| has_model(home));
+        if let Some(home) = shared {
+            if homes_started.contains(&home) {
+                continue;
+            }
+            homes_started.push(home);
+        }
+        push(RestoreStart::Home(group.uuid.clone()));
     }
     starts
+}
+
+/// A browser start waiting for start-up maintenance: the start-up restore's
+/// and those asked for before maintenance was done.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum PendingStart {
+    /// Group (by id) `id`'s home, through `start_home`.
+    Home(usize),
+    /// This browser (by uuid), which has a model.
+    Browser(String),
+}
+
+/// Whether `start` brings up the page group `id` waits for: its own home
+/// start, another group's home start of the same `home` (`start_home`: the
+/// home of the group a `Home` start is for), or a start of its `home` or of
+/// the browser it has `selected`. Pure.
+pub fn start_serves(
+    start: &PendingStart,
+    start_home: Option<&str>,
+    id: usize,
+    home: Option<&str>,
+    selected: Option<&PaneKind>,
+) -> bool {
+    match start {
+        PendingStart::Home(group) => {
+            *group == id || start_home.is_some_and(|start_home| home == Some(start_home))
+        }
+        PendingStart::Browser(uuid) => {
+            home == Some(uuid.as_str())
+                || selected.is_some_and(|kind| *kind == PaneKind::Browser(uuid.clone()))
+        }
+    }
+}
+
+/// `SavedState.open_browsers`: the browsers that want to run, in tab-strip
+/// order — `strip` (the host's browser pages in order) with each browser
+/// restarting from a save or reset put back at its restart slot (`slots`),
+/// those that do not `wanting` to run dropped — then the browsers of queued
+/// starts not yet there, in queue order: a `Browser` start's, and a `Home`
+/// start's group's home (`home_of`), if it has one. Pure.
+pub fn open_browsers(
+    strip: &[String],
+    slots: &[(String, u32)],
+    pending: &[PendingStart],
+    home_of: impl Fn(usize) -> Option<String>,
+    wanting: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let mut order: Vec<&str> = strip.iter().map(String::as_str).collect();
+    let mut slots: Vec<(&str, u32)> = slots
+        .iter()
+        .map(|(uuid, slot)| (uuid.as_str(), *slot))
+        .collect();
+    // Lowest slot first, so each later one lands where it was.
+    slots.sort_by_key(|(_, slot)| *slot);
+    for (uuid, slot) in slots {
+        if !order.contains(&uuid) {
+            let at = usize::try_from(slot).unwrap_or(usize::MAX).min(order.len());
+            order.insert(at, uuid);
+        }
+    }
+    let mut open: Vec<String> = order
+        .into_iter()
+        .filter(|uuid| wanting(uuid))
+        .map(str::to_string)
+        .collect();
+    for start in pending {
+        let queued = match start {
+            PendingStart::Browser(uuid) => Some(uuid.clone()),
+            PendingStart::Home(id) => home_of(*id),
+        };
+        if let Some(uuid) = queued
+            && !open.contains(&uuid)
+        {
+            open.push(uuid);
+        }
+    }
+    open
 }
 
 /// The pixels of a group's origin dot: a `size`×`size` filled circle in
@@ -2557,6 +2646,99 @@ mod tests {
         assert_eq!(
             restore_starts(&saved, has_model),
             vec![Home("g-e".into()), Home("g-n".into())]
+        );
+    }
+
+    #[test]
+    fn two_groups_sharing_a_home_in_an_old_file_start_it_once() {
+        use RestoreStart::*;
+        // A pre-phase-4 file names no open browsers, so both groups of the
+        // shared home `p` would get a `Home`: the second one is dropped,
+        // since its home is the same browser with a model.
+        let mut saved = restore_state(None);
+        saved.groups[3].browser = Some("p".into());
+        saved.groups[3].browser_open = true;
+        assert_eq!(
+            restore_starts(&saved, has_model),
+            vec![Home("g-p".into()), Home("g-e".into()), Home("g-n".into())]
+        );
+        // Two groups whose shared home has no model each choose a new one.
+        let mut saved = restore_state(None);
+        saved.groups[2].browser = Some("e".into());
+        assert_eq!(
+            restore_starts(&saved, has_model),
+            vec![Home("g-p".into()), Home("g-e".into()), Home("g-n".into())]
+        );
+    }
+
+    #[test]
+    fn a_pending_home_start_serves_its_own_group() {
+        let start = PendingStart::Home(3);
+        assert!(start_serves(&start, None, 3, None, None));
+        assert!(start_serves(&start, None, 3, Some("b"), None));
+        assert!(!start_serves(&start, None, 4, None, None));
+    }
+
+    #[test]
+    fn a_pending_home_start_serves_the_groups_sharing_that_home() {
+        // Group 3's home start brings up `b`, which group 4 has as its home
+        // too (a restore deduplicated by home, `restore_starts`).
+        let start = PendingStart::Home(3);
+        assert!(start_serves(&start, Some("b"), 4, Some("b"), None));
+        assert!(!start_serves(&start, Some("b"), 4, Some("c"), None));
+        assert!(!start_serves(&start, Some("b"), 4, None, None));
+        // A group without a home shares nothing.
+        assert!(!start_serves(&start, None, 4, None, None));
+    }
+
+    #[test]
+    fn a_pending_browser_start_serves_the_groups_whose_home_or_selection_it_is() {
+        let start = PendingStart::Browser("b".into());
+        let b = PaneKind::Browser("b".into());
+        let c = PaneKind::Browser("c".into());
+        assert!(start_serves(&start, None, 1, Some("b"), None));
+        assert!(start_serves(&start, None, 1, None, Some(&b)));
+        assert!(start_serves(&start, None, 1, Some("a"), Some(&b)));
+        assert!(!start_serves(&start, None, 1, Some("a"), Some(&c)));
+        assert!(!start_serves(
+            &start,
+            None,
+            1,
+            None,
+            Some(&PaneKind::Android)
+        ));
+        assert!(!start_serves(&start, None, 1, None, None));
+    }
+
+    #[test]
+    fn the_open_browsers_follow_the_strip_with_restarting_ones_in_their_slots() {
+        let strip = ["a".to_string(), "b".into(), "c".into()];
+        // `r` restarts from a save at position 1, `s` at the end.
+        let slots = [("s".to_string(), 9), ("r".to_string(), 1)];
+        let wanting = |uuid: &str| uuid != "c";
+        assert_eq!(
+            open_browsers(&strip, &slots, &[], |_| None, wanting),
+            vec!["a", "r", "b", "s"]
+        );
+    }
+
+    #[test]
+    fn the_open_browsers_include_the_queued_starts_after_the_strip() {
+        let strip = ["a".to_string()];
+        let pending = [
+            PendingStart::Home(2),
+            PendingStart::Home(5),
+            PendingStart::Browser("q".into()),
+            PendingStart::Browser("a".into()),
+        ];
+        // Group 2's home is `h`; group 5 has none yet (its `browser_open`
+        // brings it back as a `Home`).
+        let home_of = |id: usize| (id == 2).then(|| "h".to_string());
+        // A queued start is open even though its model does not want to run
+        // yet: a crash before it ran must not lose it.
+        assert_eq!(
+            open_browsers(&strip, &[], &pending, home_of, |uuid| uuid == "a"),
+            vec!["a", "h", "q"]
         );
     }
 
