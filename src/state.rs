@@ -756,6 +756,26 @@ pub enum BrowserKeyStep {
     Hide,
 }
 
+/// Whether a group's browser page is there or on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageFacts {
+    /// The group's browser has a running Chromium, so a page.
+    pub has_page: bool,
+    /// Whether the linked browser wants to run; `None` without a link.
+    pub linked_wants_running: Option<bool>,
+    /// A spawn for the group waits for start-up maintenance.
+    pub queued: bool,
+}
+
+impl PageFacts {
+    /// A page is there or coming: it has one, its linked browser wants to
+    /// run (starting, or restarting after a save or reset), or a spawn
+    /// waits for start-up maintenance. Pure.
+    pub fn coming(self) -> bool {
+        self.has_page || self.linked_wants_running == Some(true) || self.queued
+    }
+}
+
 /// What Alt+2 looks at in the active group.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrowserKeyFacts {
@@ -768,6 +788,19 @@ pub struct BrowserKeyFacts {
     pub panes_visible: bool,
     /// Any pane is open in the area.
     pub has_panes: bool,
+}
+
+impl BrowserKeyFacts {
+    /// The facts of a group whose page is as `page` says.
+    pub fn new(page: PageFacts, panes_visible: bool, has_panes: bool) -> Self {
+        BrowserKeyFacts {
+            has_page: page.has_page,
+            linked_wants_running: page.linked_wants_running,
+            queued: page.queued,
+            panes_visible,
+            has_panes,
+        }
+    }
 }
 
 /// Alt+2 toggles the pane area as a whole: a visible area that shows
@@ -1976,6 +2009,29 @@ mod tests {
     }
 
     /// A group with no pane, no browser and a hidden area.
+    #[test]
+    fn a_page_is_coming_while_there_is_one_its_browser_wants_to_run_or_a_spawn_waits() {
+        for has_page in [false, true] {
+            for linked_wants_running in [None, Some(false), Some(true)] {
+                for queued in [false, true] {
+                    let page = PageFacts {
+                        has_page,
+                        linked_wants_running,
+                        queued,
+                    };
+                    let want = has_page || linked_wants_running == Some(true) || queued;
+                    assert_eq!(page.coming(), want, "{page:?}");
+                    let key = BrowserKeyFacts::new(page, true, false);
+                    assert_eq!(
+                        (key.has_page, key.linked_wants_running, key.queued),
+                        (has_page, linked_wants_running, queued)
+                    );
+                    assert!(key.panes_visible && !key.has_panes);
+                }
+            }
+        }
+    }
+
     fn key_facts() -> BrowserKeyFacts {
         BrowserKeyFacts {
             has_page: false,

@@ -1872,6 +1872,15 @@ pub fn save_entry(model: &BrowserModel) -> MenuEntry {
     }
 }
 
+/// The meta to write again for a browser whose last `WriteMeta` failed:
+/// `None` for one that is gone or doomed — it needs none, and writing would
+/// make its directory again. Pure.
+pub fn meta_to_retry(model: Option<&BrowserModel>) -> Option<BrowserMeta> {
+    model
+        .filter(|model| !model.doomed())
+        .map(BrowserModel::meta)
+}
+
 /// The event a menu action feeds the browser's model.
 pub fn action_event(action: UserAction) -> Event {
     match action {
@@ -5419,6 +5428,15 @@ mod tests {
                 Ok(_) | Err((Baseline::None, _)) => MenuEntry::SaveBaseline,
             };
             assert_eq!(save_entry(&model), want, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_meta_write_is_retried_only_for_a_browser_that_stays() {
+        assert_eq!(meta_to_retry(None), None);
+        for (model, _) in every_state() {
+            let want = (!model.doomed()).then(|| model.meta());
+            assert_eq!(meta_to_retry(Some(&model)), want, "{model:?}");
         }
     }
 

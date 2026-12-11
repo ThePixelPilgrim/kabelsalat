@@ -3750,6 +3750,17 @@ impl App {
         Some((uuid, model))
     }
 
+    /// Whether `group`'s browser page is there or on its way
+    /// (`state::PageFacts::coming`): the one reading of it Alt-2, the
+    /// start-up restore and `kabelsalat browser` share.
+    fn page_facts(&self, group: &Group) -> state::PageFacts {
+        state::PageFacts {
+            has_page: self.group_handle(group).is_some(),
+            linked_wants_running: self.linked_model(group).map(BrowserModel::wants_running),
+            queued: self.pending_browser_restore.contains(&group.id),
+        }
+    }
+
     /// Is the active group linked to a browser, running or not? Drives the
     /// header's browser menu button.
     fn active_group_linked(&self) -> bool {
@@ -4022,13 +4033,11 @@ impl App {
         let Some(group) = self.groups.iter().find(|g| g.id == id) else {
             return;
         };
-        let facts = state::BrowserKeyFacts {
-            has_page: self.group_handle(group).is_some(),
-            linked_wants_running: self.linked_model(group).map(BrowserModel::wants_running),
-            queued: self.pending_browser_restore.contains(&id),
-            panes_visible: group.panes_visible,
-            has_panes: group.has_panes(),
-        };
+        let facts = state::BrowserKeyFacts::new(
+            self.page_facts(group),
+            group.panes_visible,
+            group.has_panes(),
+        );
         match state::browser_key_step(facts) {
             BrowserKeyStep::Hide => {
                 // Hiding an area whose browser is only queued cancels the
@@ -4570,12 +4579,7 @@ impl App {
         if !self.meta_unwritten.contains(uuid) {
             return;
         }
-        let meta = self
-            .browsers
-            .get(uuid)
-            .filter(|model| !model.doomed())
-            .map(BrowserModel::meta);
-        let written = match meta {
+        let written = match browsers::meta_to_retry(self.browsers.get(uuid)) {
             None => true,
             Some(meta) => {
                 let dir = browsers::browser_dir(&self.state_dir, uuid);
@@ -5020,13 +5024,11 @@ impl App {
     /// whose browser runs or is about to meanwhile, is simply skipped.
     fn restore_browser(&mut self, id: usize) {
         self.pending_browser_restore.retain(|&g| g != id);
-        let wanted = self.groups.iter().any(|g| {
-            g.id == id
-                && self.group_handle(g).is_none()
-                && !self
-                    .linked_model(g)
-                    .is_some_and(BrowserModel::wants_running)
-        });
+        let wanted = self
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .is_some_and(|g| !self.page_facts(g).coming());
         if wanted {
             // One dialog for the whole batch, however many groups fail.
             self.restoring_browser = true;
@@ -5248,13 +5250,11 @@ impl App {
             // restores, quietly, the area decided now as it would be then.
             SpawnGate::Queue => queue_browser_spawn(&mut self.pending_browser_restore, id),
         }
-        let coming = self.pending_browser_restore.contains(&id)
-            || self
-                .groups
-                .iter()
-                .find(|g| g.id == id)
-                .and_then(|g| self.linked_model(g))
-                .is_some_and(BrowserModel::wants_running);
+        let coming = self
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .is_some_and(|g| self.page_facts(g).coming());
         if coming && let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
             // Quiet: the front pane and the area only change when this is
             // the group's first pane (see the state.rs tests).
