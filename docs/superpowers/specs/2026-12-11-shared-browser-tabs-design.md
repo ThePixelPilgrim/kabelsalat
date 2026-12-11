@@ -175,8 +175,12 @@ pub fn selection_after_close(selected: Option<PaneKind>, closed: &PaneKind,
                              coming_back: bool) -> Option<PaneKind>;
 ```
 
-- **Opening a page** applies `selection_after_open` to every group. Only the
-  acting group passes `interactive`.
+- **Opening a page** applies `selection_after_open` to the acting group
+  (`interactive`) and, quietly, to the opened browser's home groups (for
+  Android: its owner). Other groups keep `None` and resolve through
+  `resolve_selection` (home, else first page). Applying it to every group
+  would let the first page restored at start-up become every group's
+  selection instead of its own home. (Implementation note, 2026-12-11.)
 - **Closing a page** applies `selection_after_close` to every group.
 - **Area visibility after a quiet open.** `quiet_open_visible(panes_visible,
   group_active, other_open)` keeps its body and meaning, but now only for the
@@ -766,8 +770,8 @@ case-sensitive name. Several matching names give `Ambiguous(uuids)`.
   The start is **quiet**:
   - no focus, no raise, no group switch;
   - no group's `panes_visible` changes;
-  - `selection_after_open(…, interactive: false)` for every group, so only a
-    group without a selection takes it;
+  - `selection_after_open(…, interactive: false)` for the browser's home
+    groups, so only a home group without a selection takes it;
   - the page is seen only where an area is already visible in the active group.
 - **`browser [-g G]`.** The contract is unchanged:
   - it prints G's home endpoint, or starts the home (`home_choice` when there
