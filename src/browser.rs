@@ -409,8 +409,6 @@ impl Browser {
     }
 
     /// The candidate name of the Chromium binary actually used.
-    // Task 9 records it in the browser's meta.
-    #[allow(dead_code)]
     pub fn binary(&self) -> &str {
         &self.binary
     }
@@ -1580,8 +1578,6 @@ fn debugging_port_arg(port: Option<u16>) -> String {
 
 /// Total time the app may spend on exit: stopping the browsers and removing
 /// the directories owed removal. What is left is the next start's sweep.
-// Task 9 wires `shutdown` to it.
-#[allow(dead_code)]
 pub const EXIT_BUDGET: Duration = Duration::from_secs(5);
 
 /// Rename every directory in `dirs` to a `.trash-*` sibling and return the
@@ -1596,8 +1592,6 @@ fn rename_all_to_trash(dirs: &[PathBuf]) -> Vec<PathBuf> {
 /// Remove `dirs` within `deadline`: first rename them all to trash (cheap),
 /// then delete the trash on worker threads, waiting for them until `deadline`.
 /// What the deadline cuts off stays as `.trash-*` for the next start's sweep.
-// Task 9 calls it from `shutdown`.
-#[allow(dead_code)]
 pub fn remove_all_at_exit(dirs: Vec<PathBuf>, deadline: Instant) {
     remove_all_by(&dirs, deadline, |trash| {
         if let Err(err) = remove_profile(trash) {

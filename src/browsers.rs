@@ -38,11 +38,6 @@ impl TokenSource {
     }
 }
 
-/// Whether a message stamped `got` belongs to the group's current browser.
-pub fn token_current(current: Option<Token>, got: Token) -> bool {
-    current == Some(got)
-}
-
 /// The pid owning a profile's `SingletonLock`, if it is ours and alive.
 ///
 /// `link_target` is the symlink's target, `<hostname>-<pid>`. The owner counts
@@ -2131,27 +2126,6 @@ mod tests {
         assert_ne!(a, b);
         assert_ne!(b, c);
         assert_ne!(a, c);
-    }
-
-    #[test]
-    fn token_current_equal_is_true() {
-        let mut src = TokenSource::new();
-        let t = src.next();
-        assert!(token_current(Some(t), t));
-    }
-
-    #[test]
-    fn token_current_different_is_false() {
-        let mut src = TokenSource::new();
-        let a = src.next();
-        let b = src.next();
-        assert!(!token_current(Some(a), b));
-    }
-
-    #[test]
-    fn token_current_without_browser_is_false() {
-        let mut src = TokenSource::new();
-        assert!(!token_current(None, src.next()));
     }
 
     #[test]
