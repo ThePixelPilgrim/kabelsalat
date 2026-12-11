@@ -2570,6 +2570,55 @@ pub fn start_entries<'a>(
         .collect()
 }
 
+/// Every browser as the CLI snapshot carries it: the browsers in the tab
+/// strip in `strip` order (a uuid without a model is skipped), then the
+/// other stopped ones in [`start_menu`] order (`groups` = `(uuid, name)` in
+/// sidebar order), then any other (starting or doomed outside the strip) by
+/// name, then uuid. Doomed browsers are included, as `Going`. Pure.
+pub fn cli_browsers(
+    models: &std::collections::HashMap<String, BrowserModel>,
+    strip: &[String],
+    groups: &[(String, String)],
+) -> Vec<crate::cli::BrowserInfo> {
+    let mut listed: Vec<String> = strip
+        .iter()
+        .filter(|uuid| models.contains_key(*uuid))
+        .cloned()
+        .collect();
+    let stopped: Vec<String> = start_menu(start_entries(models), groups)
+        .into_iter()
+        .flat_map(|section| section.entries)
+        .map(|entry| entry.uuid)
+        .filter(|uuid| !listed.contains(uuid))
+        .collect();
+    listed.extend(stopped);
+    let mut rest: Vec<(&String, &BrowserModel)> = models
+        .iter()
+        .filter(|(uuid, _)| !listed.contains(uuid))
+        .collect();
+    rest.sort_by(|(a, ma), (b, mb)| (&ma.id().name, a).cmp(&(&mb.id().name, b)));
+    listed.extend(rest.into_iter().map(|(uuid, _)| uuid.clone()));
+    listed
+        .iter()
+        .filter_map(|uuid| models.get(uuid).map(|model| (uuid, model)))
+        .map(|(uuid, model)| crate::cli::BrowserInfo {
+            uuid: uuid.clone(),
+            name: model.id().name.clone(),
+            origin: model.id().origin_group.clone(),
+            persistent: match model {
+                BrowserModel::Persistent { .. } => true,
+                BrowserModel::Ephemeral { .. } => false,
+            },
+            run: match model.run_state() {
+                RunState::Ready(endpoint) => crate::cli::BrowserRun::Ready(endpoint.url()),
+                RunState::Coming => crate::cli::BrowserRun::Coming,
+                RunState::Stopped => crate::cli::BrowserRun::Stopped,
+                RunState::Going => crate::cli::BrowserRun::Going,
+            },
+        })
+        .collect()
+}
+
 /// The entries of a stopped browser's `+` submenu after "Start": what the
 /// tab menu would offer for `menu`, without "Close browser". Pure.
 pub fn submenu_entries(menu: &Menu) -> Vec<MenuEntry> {
@@ -7360,6 +7409,119 @@ mod tests {
             origin_group: origin.map(Into::into),
             ..named(name)
         }
+    }
+
+    fn info(
+        uuid: &str,
+        name: &str,
+        origin: Option<&str>,
+        persistent: bool,
+        run: crate::cli::BrowserRun,
+    ) -> crate::cli::BrowserInfo {
+        crate::cli::BrowserInfo {
+            uuid: uuid.into(),
+            name: name.into(),
+            origin: origin.map(Into::into),
+            persistent,
+            run,
+        }
+    }
+
+    #[test]
+    fn cli_browsers_maps_each_run_state() {
+        use crate::cli::BrowserRun;
+        let models = models_of(vec![
+            p_model(with_uuid("a", "web", Some("g1")), Baseline::None, ready()),
+            e_model(
+                with_uuid("b", "doc", None),
+                EphemeralLife::Starting { token: T },
+            ),
+            p_model(
+                with_uuid("c", "old", Some("g1")),
+                Baseline::None,
+                stopping(AfterStop::Delete),
+            ),
+            p_model(
+                with_uuid("d", "kept", None),
+                Baseline::None,
+                PersistentLife::Stopped,
+            ),
+        ]);
+        let strip = ["a".to_string(), "b".to_string(), "c".to_string()];
+        let groups = groups_of(&[("g1", "first")]);
+        assert_eq!(
+            cli_browsers(&models, &strip, &groups),
+            vec![
+                info(
+                    "a",
+                    "web",
+                    Some("g1"),
+                    true,
+                    BrowserRun::Ready("http://127.0.0.1:9222".into())
+                ),
+                info("b", "doc", None, false, BrowserRun::Coming),
+                info("c", "old", Some("g1"), true, BrowserRun::Going),
+                info("d", "kept", None, true, BrowserRun::Stopped),
+            ]
+        );
+    }
+
+    #[test]
+    fn cli_browsers_lists_the_strip_then_the_start_menu_then_the_rest() {
+        let models = models_of(vec![
+            p_model(with_uuid("s1", "z", None), Baseline::None, ready()),
+            e_model(with_uuid("s2", "a", None), e_ready()),
+            p_model(
+                with_uuid("m1", "b", None),
+                Baseline::None,
+                PersistentLife::Stopped,
+            ),
+            p_model(
+                with_uuid("m2", "y", Some("g1")),
+                Baseline::None,
+                PersistentLife::Stopped,
+            ),
+            // Neither in the strip nor stopped: after both, by name.
+            p_model(
+                with_uuid("r2", "r", None),
+                Baseline::None,
+                stopping(AfterStop::Delete),
+            ),
+            e_model(
+                with_uuid("r1", "q", None),
+                EphemeralLife::Starting { token: T },
+            ),
+        ]);
+        // The strip order wins over names; a strip entry without a model is
+        // skipped.
+        let strip = ["s1".to_string(), "gone".to_string(), "s2".to_string()];
+        let groups = groups_of(&[("g1", "first")]);
+        let order: Vec<String> = cli_browsers(&models, &strip, &groups)
+            .into_iter()
+            .map(|b| b.uuid)
+            .collect();
+        assert_eq!(order, vec!["s1", "s2", "m2", "m1", "r1", "r2"]);
+    }
+
+    #[test]
+    fn cli_browsers_lists_a_stopping_browser_in_the_strip_once() {
+        let models = models_of(vec![
+            p_model(
+                with_uuid("s1", "web", None),
+                Baseline::None,
+                stopping(AfterStop::Stay),
+            ),
+            p_model(
+                with_uuid("m1", "b", None),
+                Baseline::None,
+                PersistentLife::Stopped,
+            ),
+        ]);
+        let order: Vec<String> = cli_browsers(&models, &["s1".to_string()], &[])
+            .into_iter()
+            .map(|b| b.uuid)
+            .collect();
+        assert_eq!(order, vec!["s1", "m1"]);
     }
 
     #[test]

@@ -272,13 +272,6 @@ pub struct BrowserInfo {
 }
 
 /// A browser's run state, as `browsers::RunState` reduced to text.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "constructed by the GUI's snapshot publisher, which Task 10 wires"
-    )
-)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserRun {
     /// Up, with this CDP endpoint url.

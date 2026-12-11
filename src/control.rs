@@ -5,7 +5,7 @@
 //! same thread that drives the component. It therefore cannot ask the
 //! component a question and wait for the reply — that would block the loop
 //! that has to produce it. So `App` pushes a read-only snapshot of its groups
-//! here whenever it saves state, and the handler reads that snapshot
+//! and browsers here whenever it saves state or a browser changes, and the handler reads that snapshot
 //! synchronously. Spawning is one-way: everything is validated against the
 //! snapshot *before* the message is sent, so the exit code is meaningful
 //! without a reply channel.
@@ -22,14 +22,14 @@ use relm4::gtk::glib;
 use relm4::gtk::prelude::*;
 
 use crate::app::Msg;
-use crate::cli::{self, Action, Cli, GroupInfo, GroupTarget};
+use crate::cli::{self, Action, Cli, GroupTarget, Snapshot};
 
 /// How long one control-socket round trip may stall the GUI's main thread:
 /// a `screenshot` renders a frame and writes a PNG.
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 
 struct Control {
-    groups: Arc<Mutex<Vec<GroupInfo>>>,
+    snapshot: Arc<Mutex<Snapshot>>,
     sender: relm4::Sender<Msg>,
 }
 
@@ -39,28 +39,30 @@ static CONTROL: OnceLock<Control> = OnceLock::new();
 /// one component in a process.
 pub fn register(sender: relm4::Sender<Msg>) {
     let _ = CONTROL.set(Control {
-        groups: Arc::new(Mutex::new(Vec::new())),
+        snapshot: Arc::new(Mutex::new(Snapshot::default())),
         sender,
     });
 }
 
-/// Called from `App::save_state`, i.e. on every change to groups or tabs.
-pub fn publish(groups: Vec<GroupInfo>) {
+/// Called from `App::save_state`, i.e. on every change to groups or tabs,
+/// and whenever a browser's name, run state, endpoint or origin changes.
+pub fn publish(snapshot: Snapshot) {
     let Some(control) = CONTROL.get() else {
         return;
     };
     // A poisoned lock would mean a panic while holding it; there is nothing to
     // do but leave the previous snapshot in place.
-    if let Ok(mut slot) = control.groups.lock() {
-        *slot = groups;
+    if let Ok(mut slot) = control.snapshot.lock() {
+        *slot = snapshot;
     }
 }
 
-/// The groups of the running instance. Empty when no GUI has published yet.
-pub fn snapshot() -> Vec<GroupInfo> {
+/// The groups and browsers of the running instance. Empty when no GUI has
+/// published yet.
+pub fn snapshot() -> Snapshot {
     CONTROL
         .get()
-        .and_then(|control| control.groups.lock().ok().map(|slot| slot.clone()))
+        .and_then(|control| control.snapshot.lock().ok().map(|slot| slot.clone()))
         .unwrap_or_default()
 }
 
@@ -106,6 +108,15 @@ pub fn request_open_browser(group_uuid: String) -> bool {
         return false;
     };
     control.sender.send(Msg::OpenBrowser { group_uuid }).is_ok()
+}
+
+/// Ask the component to start a stopped browser, quietly. Returns false
+/// when there is no component to ask, or when it has already shut down.
+pub fn request_start_browser(uuid: String) -> bool {
+    let Some(control) = CONTROL.get() else {
+        return false;
+    };
+    control.sender.send(Msg::OpenNamedBrowser { uuid }).is_ok()
 }
 
 /// Ask the component to bring up Android in a group. Returns false when
@@ -197,12 +208,7 @@ pub fn handle_command_line(
     let cwd = command_line
         .cwd()
         .unwrap_or_else(|| std::path::PathBuf::from("/"));
-    // Task 10 publishes browsers too; until then the snapshot carries groups
-    // only.
-    let snapshot = cli::Snapshot {
-        groups: snapshot(),
-        browsers: Vec::new(),
-    };
+    let snapshot = snapshot();
     let outcome = cli::dispatch(&parsed, &snapshot, &cwd);
 
     if !outcome.stdout.is_empty() {
@@ -240,9 +246,14 @@ pub fn handle_command_line(
                 return glib::ExitCode::new(cli::EXIT_NOT_RUNNING);
             }
         }
-        // Not produced until Task 10 publishes browsers in the snapshot; the
-        // request to the GUI is wired there.
-        Some(Action::StartBrowser { .. }) => {}
+        // As for the home browser: the caller polls `browser <name>` for the
+        // endpoint, so nothing more is printed.
+        Some(Action::StartBrowser { uuid }) => {
+            if !request_start_browser(uuid) {
+                command_line.printerr_literal("kabelsalat: no window to start a browser in\n");
+                return glib::ExitCode::new(cli::EXIT_NOT_RUNNING);
+            }
+        }
         // As for the browser: the endpoints arrive in the group's tmux
         // sessions once Android has booted, so nothing is printed.
         Some(Action::OpenAndroid { group_uuid }) => {
@@ -304,7 +315,7 @@ mod tests {
     #[test]
     fn snapshot_is_empty_before_any_gui_publishes() {
         // No App has run in a unit-test process, so nothing was ever published.
-        assert!(snapshot().is_empty());
+        assert_eq!(snapshot(), cli::Snapshot::default());
     }
 
     #[test]
@@ -409,6 +420,11 @@ mod tests {
     fn a_missing_control_socket_is_an_error() {
         let missing = Path::new("/nonexistent/kabelsalat-test/ctl.sock");
         assert!(send_control(missing, "ping", Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn a_start_browser_request_without_a_gui_is_refused() {
+        assert!(!request_start_browser("bbb-222".into()));
     }
 
     #[test]

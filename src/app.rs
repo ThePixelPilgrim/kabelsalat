@@ -1398,6 +1398,13 @@ pub enum Msg {
     OpenBrowser {
         group_uuid: String,
     },
+    /// A `kabelsalat browser <name>` invocation: start browser `uuid` if it
+    /// is stopped. Quiet: no focus, no raise, no group switch, no group's
+    /// area shown or hidden; only its home groups without a selection select
+    /// it when its page joins.
+    OpenNamedBrowser {
+        uuid: String,
+    },
     /// A `kabelsalat android` invocation: bring up Android in the group if
     /// nobody has it. Like `OpenBrowser` it takes no focus, raises no window
     /// and changes no active group; the group selects it only when it has no
@@ -2664,6 +2671,7 @@ impl SimpleComponent for App {
                 }
             }
             Msg::OpenBrowser { group_uuid } => self.open_browser(&group_uuid),
+            Msg::OpenNamedBrowser { uuid } => self.open_named_browser(&uuid),
             Msg::OpenAndroid { group_uuid } => self.open_android(&group_uuid),
             Msg::SpawnCommand {
                 group,
@@ -3406,7 +3414,19 @@ impl App {
         self.persist(&state);
         // Same choke point as the save, so the CLI always sees what was last
         // written rather than a separately maintained copy.
-        self.publish_groups();
+        self.publish_snapshot();
+    }
+
+    /// The uuids of the browsers in the tab strip, in strip order.
+    fn strip_browsers(&self) -> Vec<String> {
+        self.panes
+            .kinds()
+            .into_iter()
+            .filter_map(|kind| match kind {
+                PaneKind::Browser(uuid) => Some(uuid),
+                PaneKind::Android => None,
+            })
+            .collect()
     }
 
     /// The browsers to restore at the next start (`state::open_browsers`):
@@ -3414,15 +3434,7 @@ impl App {
     /// its restart slot, then the queued browser starts — desired, like
     /// `browser_open`.
     fn open_browsers(&self) -> Vec<String> {
-        let strip: Vec<String> = self
-            .panes
-            .kinds()
-            .into_iter()
-            .filter_map(|kind| match kind {
-                PaneKind::Browser(uuid) => Some(uuid),
-                PaneKind::Android => None,
-            })
-            .collect();
+        let strip = self.strip_browsers();
         let slots: Vec<(String, u32)> = self
             .restart_slots
             .iter()
@@ -3447,44 +3459,56 @@ impl App {
         )
     }
 
-    /// Publish the groups for the CLI: on every save, and on `CdpReady`/
-    /// `AndroidReady`, which change nothing the state file records but are
-    /// exactly what `kabelsalat browser`/`kabelsalat android` ask about. The
-    /// adb serial is published only while the pane reported ready and still
-    /// runs: an `Android` torn down at shutdown stays on its group.
-    fn publish_groups(&self) {
-        control::publish(
-            self.groups
-                .iter()
-                .map(|g| crate::cli::GroupInfo {
-                    uuid: g.uuid.clone(),
-                    name: g.name.clone(),
-                    tabs: self.tabs.iter().filter(|t| t.group == g.id).count(),
-                    host: g.host.clone(),
-                    cdp: self.group_cdp_url(g),
-                    android: g.android.as_ref().map(|a| crate::cli::AndroidInfo {
-                        ctl: a.control_socket_path().to_path_buf(),
-                        adb: a.adb().filter(|_| a.is_running()).map(str::to_string),
-                    }),
-                    overview_root: g.overview_root.clone(),
-                    issues: g
-                        .overview
-                        .as_ref()
-                        .map(|data| {
-                            data.issues
-                                .iter()
-                                .map(|issue| crate::cli::IssueLine {
-                                    kind: issue.kind.label().to_string(),
-                                    nodes: issue.nodes.clone(),
-                                    file: issue.file.clone(),
-                                    detail: issue.detail.clone(),
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default(),
-                })
-                .collect(),
-        );
+    /// Publish the groups and browsers for the CLI: on every save, on every
+    /// browser step (`refresh_browser_ui`: a name, run state, endpoint or
+    /// origin changed), and on `AndroidReady` and overview changes, which
+    /// change nothing the state file records but are exactly what
+    /// `kabelsalat browser`/`android`/`overview issues` ask about. The adb
+    /// serial is published only while the pane reported ready and still
+    /// runs: an `Android` torn down at shutdown stays on its group. The
+    /// browsers are ordered by `browsers::cli_browsers`.
+    fn publish_snapshot(&self) {
+        let groups = self
+            .groups
+            .iter()
+            .map(|g| crate::cli::GroupInfo {
+                uuid: g.uuid.clone(),
+                name: g.name.clone(),
+                tabs: self.tabs.iter().filter(|t| t.group == g.id).count(),
+                host: g.host.clone(),
+                cdp: self.group_cdp_url(g),
+                android: g.android.as_ref().map(|a| crate::cli::AndroidInfo {
+                    ctl: a.control_socket_path().to_path_buf(),
+                    adb: a.adb().filter(|_| a.is_running()).map(str::to_string),
+                }),
+                overview_root: g.overview_root.clone(),
+                issues: g
+                    .overview
+                    .as_ref()
+                    .map(|data| {
+                        data.issues
+                            .iter()
+                            .map(|issue| crate::cli::IssueLine {
+                                kind: issue.kind.label().to_string(),
+                                nodes: issue.nodes.clone(),
+                                file: issue.file.clone(),
+                                detail: issue.detail.clone(),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let strip = self.strip_browsers();
+        let sidebar: Vec<(String, String)> = self
+            .groups
+            .iter()
+            .map(|g| (g.uuid.clone(), g.name.clone()))
+            .collect();
+        control::publish(crate::cli::Snapshot {
+            groups,
+            browsers: browsers::cli_browsers(&self.browsers, &strip, &sidebar),
+        });
     }
 
     /// Write `state` to disk; returns whether it landed. A failure is told
@@ -5101,7 +5125,7 @@ impl App {
     /// (`sync_pane_host`), and the CLI snapshot.
     fn refresh_browser_ui(&mut self) {
         self.sync_pane_host();
-        self.publish_groups();
+        self.publish_snapshot();
     }
 
     // lifecycle:begin
@@ -6105,6 +6129,32 @@ impl App {
         self.sync_pane_host();
     }
 
+    /// `kabelsalat browser <name>`: start browser `uuid` if it is stopped,
+    /// the way a restore does — quietly. It touches no group's area and
+    /// selection (only its home groups without a selection select it when
+    /// its page joins, `open_selections`), takes no focus, raises no window
+    /// and changes no active group. Before start-up maintenance is done the
+    /// start is queued as a CLI start. A browser that is not stopped (the
+    /// CLI decided against a snapshot copy) is left alone.
+    fn open_named_browser(&mut self, uuid: &str) {
+        let stopped = self
+            .browsers
+            .get(uuid)
+            .is_some_and(|model| model.run_state() == RunState::Stopped);
+        if !stopped {
+            return;
+        }
+        match browsers::spawn_gate(self.browser_maintenance_done) {
+            SpawnGate::Now => self.browser_event(uuid, Event::Start),
+            SpawnGate::Queue => {
+                let start = PendingStart::Browser(uuid.to_string());
+                queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
+                self.queued_by_user.entry(start).or_insert(QueuedStart::Cli);
+            }
+        }
+        self.sync_pane_host();
+    }
+
     /// A group's name for messages, or its uuid when it has none.
     fn group_label(&self, uuid: &str) -> String {
         self.groups
@@ -6278,7 +6328,7 @@ impl App {
         self.sync_pane_host();
         android.teardown();
         drop(android);
-        self.publish_groups();
+        self.publish_snapshot();
         self.refocus_after_close(had_focus);
     }
 
@@ -6296,7 +6346,7 @@ impl App {
         };
         android.set_ready(serial);
         self.android_env_set(group_id);
-        self.publish_groups();
+        self.publish_snapshot();
     }
 
     /// Boot failure or session exit: tear down like Stop, and say why. A
@@ -9162,7 +9212,7 @@ impl App {
         if self.active_group() == Some(group_id) {
             self.sync_overview();
         }
-        self.publish_groups();
+        self.publish_snapshot();
     }
 
     /// A monitored `*.md` file changed or went away: rebuild the graph with
