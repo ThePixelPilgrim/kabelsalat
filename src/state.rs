@@ -2190,13 +2190,21 @@ mod tests {
     }
 
     #[test]
-    fn old_group_without_browser_link_loads_as_none() {
-        let json = r#"{
-            "groups": [{"id": 1, "name": "w", "palette": 0, "browser_open": true}],
-            "tabs": [], "active": null, "sidebar_visible": true
-        }"#;
-        let state: SavedState = serde_json::from_str(json).unwrap();
-        assert_eq!(state.groups[0].browser, None);
+    fn a_group_browser_link_loads_as_written_and_as_none_when_absent_or_null() {
+        let load = |link: &str| {
+            let json = format!(
+                r#"{{
+                    "groups": [{{"id": 1, "name": "w", "palette": 0, "browser_open": true{link}}}],
+                    "tabs": [], "active": null, "sidebar_visible": true
+                }}"#
+            );
+            let state: SavedState = serde_json::from_str(&json).unwrap();
+            state.groups[0].browser.clone()
+        };
+        // An old state file, without the field.
+        assert_eq!(load(""), None);
+        assert_eq!(load(r#", "browser": null"#), None);
+        assert_eq!(load(r#", "browser": "b1""#), Some("b1".to_string()));
     }
 
     #[test]
