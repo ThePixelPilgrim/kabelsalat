@@ -418,9 +418,14 @@ pub fn tab_title(name: &str, uuid: &str, home: bool) -> String;
   `Msg::NewBrowser { name }`: `BrowserModel::create` with origin = active
   group, ephemeral, behind `spawn_gate`. The page opens interactively:
   selected in the active group, area visible.
-- **A stopped entry** sends `Msg::StartBrowser { uuid }`: `Event::Start`
-  behind `spawn_gate`. It is selected in the active group, and the area is
-  visible.
+- **A stopped entry** is a submenu named after the browser:
+  - **Start** sends `Msg::StartBrowser { uuid }`: `Event::Start` behind
+    `spawn_gate`. It is selected in the active group, and the area is visible.
+  - **Rename…, Save/Update baseline, Reset to baseline…, Delete completely…**
+    — the same entries, dialogs, confirmations and messages as the tab menu
+    (taken from `BrowserModel::menu`, which already covers `Stopped`; phase 3
+    allows these actions on a stopped persistent browser and it stays
+    stopped). There is no Close entry.
 - Unknown or unreadable metas never appear (they have no model).
 
 #### Tab menu and markers
@@ -627,7 +632,7 @@ Manual check (GTK):
   the split is the same in both.
 - `Alt-2` selects and marks the home.
 - `+` → New browser, and starting a stopped persistent browser of another
-  group.
+  group; Rename, Reset and Delete on a stopped one from its `+` submenu.
 - Rename.
 - Close A's home from B: A's `tmux show-environment KABELSALAT_CDP` is unset,
   then restored by A's `Alt-2`.
@@ -919,8 +924,10 @@ existing arms), then `resolve_browser`, `Named`, `List`, then `control.rs` and
    tooltip. The lock moves to the tab's indicator, and the origin dot is the
    tab icon (grey for no group).
 8. **The header popover loses the lifecycle actions.** It keeps only the home
-   CDP endpoint and its copy button. A stopped persistent browser must be
-   started (from `+`) before it can be reset or deleted.
+   CDP endpoint and its copy button. The actions live in the tab menu for a
+   running browser and in the `+` menu's per-browser submenu for a stopped
+   persistent one (amended 2026-12-11 by the coordinating session: no
+   start-before-delete detour).
 9. **Selection is runtime only.** It is not saved, and restarts resolve it to
    the home.
 10. **Restore** starts the persistent browsers that ran at exit (in tab order)
