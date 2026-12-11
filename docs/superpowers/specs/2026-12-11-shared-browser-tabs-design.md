@@ -454,6 +454,14 @@ pub fn tab_title(name: &str, uuid: &str, home: bool) -> String;
   - It keeps the CDP endpoint of the active group's *home* and its copy button,
     labelled "This group's browser (KABELSALAT_CDP)".
   - It is visible when the active group has a home.
+  - **Start menu (user decision 2026-12-11).** Below the CDP block the popover
+    carries the same start menu as the strip's `+` ("New browser…" and the
+    stopped browsers by group, each with its submenu), built from the same
+    `start_menu` / `submenu_entries` and routed through the same messages. It
+    is always reachable, also when the host has no page and the strip is
+    hidden; the strip's `+` stays. The popover button is therefore shown for
+    every local group, not only one with a home; the CDP block is hidden
+    without a home.
   - `active_browser`, `active_browser_offers` and `active_save_entry` are
     removed.
 - **Lock.** It moves from `TabPage::set_icon` to `set_indicator_icon`
@@ -928,7 +936,8 @@ existing arms), then `resolve_browser`, `Named`, `List`, then `control.rs` and
    tooltip. The lock moves to the tab's indicator, and the origin dot is the
    tab icon (grey for no group).
 8. **The header popover loses the lifecycle actions.** It keeps only the home
-   CDP endpoint and its copy button. The actions live in the tab menu for a
+   CDP endpoint and its copy button, plus the start menu (user decision
+   2026-12-11: the strip's `+` is unreachable while no page is shown). The actions live in the tab menu for a
    running browser and in the `+` menu's per-browser submenu for a stopped
    persistent one (amended 2026-12-11 by the coordinating session: no
    start-before-delete detour).
