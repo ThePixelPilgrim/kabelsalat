@@ -2,7 +2,7 @@
 //! process hosted inside it, owned as one unit.
 //!
 //! Nothing else in the codebase touches `WaylandPane` or spawns a browser.
-//! Every fallible path returns `Result`; teardown never panics.
+//! Every fallible path returns `Result`; stopping a browser never panics.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 
 use klamottenkiste::WaylandPane;
 use relm4::gtk::prelude::WidgetExt;
+
+use crate::browsers::Token;
 
 /// A captured pane frame and why a capture failed. Re-exported so the rest of
 /// the app can name them without reaching into klamottenkiste itself.
@@ -69,13 +71,6 @@ const DEFAULT_PREFERENCES: &str = r#"{
 /// exit ([`stop_all_at_exit`]), where the window is closing anyway.
 pub const BROWSER_STOP_GRACE: Duration = Duration::from_secs(3);
 
-/// The old 300 ms grace, kept only for the callers that still block the GTK
-/// thread (`Browser::teardown`, `shutdown_all` from app exit and
-/// `prune_empty_groups`): giving them [`BROWSER_STOP_GRACE`] would freeze the
-/// UI for 3 s. Temporary: Task 3 moves those callers to the non-blocking
-/// helpers and removes this constant.
-pub const BLOCKING_TERM_GRACE: Duration = Duration::from_millis(300);
-
 /// Poll interval while waiting out a grace period.
 const TERM_POLL: Duration = Duration::from_millis(5);
 
@@ -83,16 +78,6 @@ const TERM_POLL: Duration = Duration::from_millis(5);
 /// in the background. Never equals a group uuid, so the startup sweep treats
 /// leftovers as stale and finishes the job.
 pub const TRASH_PREFIX: &str = ".trash-";
-
-/// What happens to the profile directory when a [`Browser`] is torn down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileDisposition {
-    /// Deliberate close: the profile is garbage, delete it.
-    Remove,
-    /// Unexpected death or app exit: keep it so the next launch restores the
-    /// session, cookies and logins.
-    Keep,
-}
 
 /// Everything that can go wrong bringing a browser up.
 #[derive(Debug)]
@@ -238,21 +223,32 @@ pub fn normalize_default_url(input: &str) -> Result<Option<String>, DefaultUrlEr
 }
 
 /// A live browser: the pane widget, the Chromium process, and its profile dir.
+///
+/// The only way to stop one is [`Browser::into_parts`], whose parts go to
+/// [`stop_in_background`], [`reap_dead`] or [`stop_all_at_exit`]. Dropping a
+/// `Browser` whole is a bug path: `Drop` kills it at once ([`kill_now`]) and
+/// deletes nothing.
 pub struct Browser {
     pane: WaylandPane,
     child: Child,
     profile: PathBuf,
+    /// This incarnation; messages about the browser carry it back.
+    token: Token,
+    /// The registry `spawn` put the child's pid in; `Drop` takes it out.
+    pids: LivePids,
     /// CDP endpoint, once discovery has read `DevToolsActivePort`. Runtime
     /// state only; `None` until discovery completes, and forever if it fails.
     cdp: Option<CdpEndpoint>,
-    /// Set once the child has been killed and reaped, so `Drop` does not retry.
-    torn_down: bool,
-    /// Decided by the first [`Browser::teardown`] call; `Drop` obeys it.
-    /// Defaults to `Remove` for a browser that is dropped without one.
-    disposition: ProfileDisposition,
-    /// Set once the profile has been handed to the removal worker, so `Drop`
-    /// does not queue it a second time.
-    profile_handled: bool,
+}
+
+/// A [`Browser`] taken apart to be stopped: the pane must outlive the process
+/// (closing it first would crash Chromium instead of letting it exit cleanly),
+/// so the caller closes it only once `child` is gone.
+pub struct BrowserParts {
+    pub pane: WaylandPane,
+    pub child: Child,
+    pub profile: PathBuf,
+    pub token: Token,
 }
 
 impl Browser {
@@ -267,10 +263,15 @@ impl Browser {
     /// launch into a profile this call creates, and an unusable value is dropped
     /// rather than turned into an error: a bad default URL costs a start page,
     /// never a browser.
+    ///
+    /// `token` names this incarnation; the child's pid goes into `pids` until
+    /// it is reaped.
     pub fn spawn(
         group_uuid: &str,
         state_dir: &Path,
         default_url: Option<&str>,
+        token: Token,
+        pids: &LivePids,
     ) -> Result<Self, BrowserError> {
         let pane = WaylandPane::new();
         // `wayland_socket() == None` is the startup-failure signal; the message
@@ -320,10 +321,11 @@ impl Browser {
             // the user wanted, not on a welcome flow.
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            // Teardown gives Chromium `BLOCKING_TERM_GRACE` and then kills it, so it usually
-            // records an unclean exit and offers to restore pages on the next start.
-            // That prompt is an artefact of how this app stops it, not something the
-            // user did — and `--restore-last-session` already brings the tabs back.
+            // A stop gives Chromium `BROWSER_STOP_GRACE` and then kills it, and a death
+            // or a crash of this app ends it uncleanly, so it can record an unclean exit
+            // and offer to restore pages on the next start. That prompt is an artefact
+            // of how this app stops it, not something the user did — and
+            // `--restore-last-session` already brings the tabs back.
             .arg("--hide-crash-restore-bubble")
             // Port 0: Chromium binds a free port and writes it (plus the
             // browser websocket path) to <profile>/DevToolsActivePort.
@@ -345,7 +347,7 @@ impl Browser {
         // Chromium is a process *tree* (zygote, GPU process, one renderer per
         // tab). Signalling the direct pid alone leaves those behind, so the
         // whole tree gets its own process group and is signalled with
-        // `killpg` at teardown.
+        // `killpg` when it is stopped.
         isolate_process_group(&mut command);
 
         // The file outlives the process that wrote it, so a stale copy cannot
@@ -366,6 +368,7 @@ impl Browser {
             }
         };
 
+        pids.insert(child.id());
         pane.set_hexpand(true);
         pane.set_vexpand(true);
 
@@ -373,11 +376,41 @@ impl Browser {
             pane,
             child,
             profile,
+            token,
+            pids: pids.clone(),
             cdp: None,
-            torn_down: false,
-            disposition: ProfileDisposition::Remove,
-            profile_handled: false,
         })
+    }
+
+    /// This browser's incarnation token.
+    pub fn token(&self) -> Token {
+        self.token
+    }
+
+    /// Take the browser apart without stopping anything: the caller now owns
+    /// the process and the pane and must stop the one before closing the other.
+    pub fn into_parts(self) -> BrowserParts {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used again and its `Drop` never runs, so
+        // every field is read out exactly once; the fields not handed on are
+        // dropped here, so nothing leaks.
+        let (pane, child, profile, token, pids, cdp) = unsafe {
+            (
+                std::ptr::read(&this.pane),
+                std::ptr::read(&this.child),
+                std::ptr::read(&this.profile),
+                std::ptr::read(&this.token),
+                std::ptr::read(&this.pids),
+                std::ptr::read(&this.cdp),
+            )
+        };
+        drop((pids, cdp));
+        BrowserParts {
+            pane,
+            child,
+            profile,
+            token,
+        }
     }
 
     /// The widget to parent into the layout.
@@ -410,9 +443,6 @@ impl Browser {
     /// klamottenkiste cannot report this (`is_running()` describes the
     /// compositor only), so the caller polls this on a timer.
     pub fn has_exited(&mut self) -> Result<bool, std::io::Error> {
-        if self.torn_down {
-            return Ok(true);
-        }
         Ok(self.child.try_wait()?.is_some())
     }
 
@@ -429,79 +459,6 @@ impl Browser {
     /// The endpoint's HTTP URL, if discovery has completed.
     pub fn cdp_url(&self) -> Option<String> {
         self.cdp.as_ref().map(CdpEndpoint::url)
-    }
-
-    /// Terminate Chromium, close the pane, and dispose of the profile as asked.
-    /// Idempotent, and the first call decides the disposition `Drop` obeys.
-    ///
-    /// Order matters and is guaranteed: the child is asked to exit (`SIGTERM`,
-    /// then `SIGKILL` after [`BLOCKING_TERM_GRACE`]) and reaped *before* the pane — i.e.
-    /// the compositor it renders into — is closed.
-    ///
-    /// With [`ProfileDisposition::Remove`] the profile directory is renamed out
-    /// of the way immediately and deleted on a worker thread, so no multi-
-    /// hundred-megabyte `remove_dir_all` runs on the GTK main thread.
-    pub fn teardown(&mut self, disposition: ProfileDisposition) {
-        if !self.torn_down {
-            self.torn_down = true;
-            self.disposition = disposition;
-            terminate_child(&mut self.child, BLOCKING_TERM_GRACE);
-        }
-        // `close()` is idempotent and infallible upstream.
-        self.pane.close();
-        if self.disposition == ProfileDisposition::Remove && !self.profile_handled {
-            self.profile_handled = true;
-            remove_profile_in_background(&self.profile);
-        }
-    }
-
-    /// Terminate Chromium and close the pane, but keep the profile directory so
-    /// the next start can restore the session. For app exit, where the group
-    /// still exists and its browser is meant to come back, and for an
-    /// unexpected Chromium death, where wiping the profile would lose the
-    /// user's cookies, logins and tabs.
-    pub fn detach(&mut self) {
-        self.teardown(ProfileDisposition::Keep);
-    }
-}
-
-/// Tear down MANY browsers against ONE shared grace period.
-///
-/// Serial teardown costs `n * grace` of frozen UI at app exit. This signals
-/// every child with `SIGTERM` first, then polls all of them against a single
-/// overall deadline, and only `SIGKILL`s whatever is still alive when it
-/// expires — so the whole shutdown costs at most `grace`, no matter how many
-/// browsers there are. Every child is always reaped.
-///
-/// The teardown order is preserved: all children are dead and reaped before
-/// any pane is closed. Browsers already torn down are skipped (and their pane
-/// close / profile disposal re-run idempotently).
-pub fn shutdown_all<'a, I>(browsers: I, grace: Duration, disposition: ProfileDisposition)
-where
-    I: IntoIterator<Item = &'a mut Browser>,
-{
-    let mut all: Vec<&mut Browser> = browsers.into_iter().collect();
-
-    // Phase 1: mark, then kill every still-running child against one deadline.
-    let mut children: Vec<&mut Child> = Vec::new();
-    for browser in &mut all {
-        if browser.torn_down {
-            continue;
-        }
-        browser.torn_down = true;
-        browser.disposition = disposition;
-        children.push(&mut browser.child);
-    }
-    terminate_children(&mut children, grace);
-    drop(children);
-
-    // Phase 2: only now the compositors go away, and the profiles are disposed.
-    for browser in &mut all {
-        browser.pane.close();
-        if browser.disposition == ProfileDisposition::Remove && !browser.profile_handled {
-            browser.profile_handled = true;
-            remove_profile_in_background(&browser.profile);
-        }
     }
 }
 
@@ -647,11 +604,14 @@ pub fn terminate_children(children: &mut [&mut Child], grace: Duration) {
 }
 
 impl Drop for Browser {
+    /// Only reached when a `Browser` is dropped without [`Browser::into_parts`]
+    /// — a bug or a panic path. Never blocks and deletes nothing.
     fn drop(&mut self) {
-        // A browser dropped without an explicit teardown belongs to a group
-        // that is gone for good, so its profile is garbage.
-        let disposition = self.disposition;
-        self.teardown(disposition);
+        eprintln!(
+            "kabelsalat: browser for {} dropped without a stop; killing it",
+            self.profile.display()
+        );
+        kill_now(&mut self.child, &self.pids);
     }
 }
 
@@ -908,6 +868,21 @@ pub fn reap_orphans(profiles: &[(PathBuf, Vec<PathBuf>)], grace: Duration) {
     }
     #[cfg(not(unix))]
     let _ = (profiles, grace);
+}
+
+/// The [`reap_orphans`] input for the profile root `root`: every directory in
+/// it, each with its own path as the only `--user-data-dir` that counts. A
+/// missing or unreadable root has none.
+pub fn orphan_candidates(root: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir())
+        .map(|path| (path.clone(), vec![path]))
+        .collect()
 }
 
 /// This machine's hostname, as Chromium writes it into `SingletonLock`.
@@ -1482,6 +1457,30 @@ mod tests {
     fn sweep_without_browsers_dir_is_ok() {
         let dir = tmp_dir("sweep-missing");
         assert!(sweep_profiles(&dir, &HashSet::new()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_are_every_profile_directory_with_its_own_path() {
+        let dir = tmp_dir("orphan-candidates");
+        let root = profiles_root(&dir);
+        std::fs::create_dir_all(root.join("uuid-a")).unwrap();
+        std::fs::create_dir_all(root.join(".trash-uuid-b-1-0")).unwrap();
+        std::fs::write(root.join("stray-file"), b"").unwrap();
+        let mut got = orphan_candidates(&root);
+        got.sort();
+        let a = root.join("uuid-a");
+        let b = root.join(".trash-uuid-b-1-0");
+        let mut want = vec![(a.clone(), vec![a]), (b.clone(), vec![b])];
+        want.sort();
+        assert_eq!(got, want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_without_a_profile_root_are_empty() {
+        let dir = tmp_dir("orphan-candidates-missing");
+        assert!(orphan_candidates(&profiles_root(&dir)).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
