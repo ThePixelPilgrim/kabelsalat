@@ -22,7 +22,7 @@ use relm4::gtk::prelude::WidgetExt;
 
 use crate::browsers::{
     MetaRead, MigrationStep, OLD_ROOT, Scan, StartFacts, StartStep, SweepStep, TRASH_PREFIX, Token,
-    browser_dir, profile_old_path, profile_path, read_meta, start_step, write_meta,
+    browser_dir, profile_old_path, profile_path, read_meta, start_step, valid_old_name, write_meta,
 };
 
 /// A captured pane frame and why a capture failed. Re-exported so the rest of
@@ -82,9 +82,14 @@ pub enum BrowserError {
     NoBinary,
     /// The profile directory could not be created.
     Profile(std::io::Error),
-    /// A migration rename still owed for this browser failed; it was not
-    /// started, so its old profile is not cut off by a fresh one.
-    Migration(std::io::Error),
+    /// A migration rename still owed for this browser, `old` to `target`,
+    /// failed; it was not started, so its old profile is not cut off by a
+    /// fresh one.
+    Migration {
+        old: PathBuf,
+        target: PathBuf,
+        error: std::io::Error,
+    },
     /// The browser directory (the path) holds `profile.old` without
     /// `profile/`, and renaming it back failed; the browser was not started,
     /// so no fresh profile is made next to the set-aside one.
@@ -110,10 +115,8 @@ impl fmt::Display for BrowserError {
                     "The browser profile directory could not be created: {err}"
                 )
             }
-            Self::Migration(err) => write!(
-                f,
-                "The browser's profile could not be moved to its new place: {err}. \
-                 It was left where it was, and the browser was not started."
+            Self::Migration { old, target, error } => f.write_str(
+                &crate::browsers::migration_failure_text(old, target, &error.to_string()),
             ),
             Self::Restore(dir, err) => write!(
                 f,
@@ -909,7 +912,7 @@ pub fn orphan_candidates(state_dir: &Path, scan: &Scan) -> Vec<(PathBuf, Vec<Pat
     let mut out = Vec::new();
     for entry in live {
         let old = match &entry.meta {
-            MetaRead::Ok(meta) => meta.migrated_from.as_ref(),
+            MetaRead::Ok(meta) => valid_old_name(meta.migrated_from.as_deref()),
             MetaRead::Missing | MetaRead::Unreadable(_) => None,
         };
         let old_path = old.map(|old| state_dir.join(OLD_ROOT).join(old));
@@ -919,7 +922,7 @@ pub fn orphan_candidates(state_dir: &Path, scan: &Scan) -> Vec<(PathBuf, Vec<Pat
             paths.extend(old_path);
             out.push((profile, paths));
         } else if let (Some(old), Some(path)) = (old, old_path)
-            && scan.old.contains(old)
+            && scan.old.iter().any(|name| name == old)
         {
             // Migration still owes this browser its profile: a Chromium
             // started before it holds `browsers/<old>`, and the rename must
@@ -1018,37 +1021,61 @@ fn proc_alive(proc_root: &Path, pid: u32) -> bool {
     }
 }
 
-/// Get `profile` out of the way now and delete it on a worker thread.
+/// What [`remove_dir_in_background`] did with a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// Moved aside; a worker deletes it (or, without a thread, the next
+    /// start's sweep).
+    Started,
+    /// There was nothing at that path.
+    Missing,
+    /// It could not be moved aside and stays where it is, undeleted.
+    Failed(String),
+}
+
+/// Get the browser directory `dir` out of the way now and delete it on a
+/// worker thread; says whether it was moved aside.
 ///
 /// The rename is a cheap directory operation, so the main thread never walks
 /// the profile's thousands of files. It is also the *only* thing that makes
 /// background deletion safe: once renamed, the worker owns a path nobody else
 /// can ever ask for again.
 ///
-/// If the profile cannot be moved aside, nothing is deleted here. Deleting it
-/// under its original name would race a browser that re-occupies exactly that
-/// path (the caller has already released the group's browser slot, so an
-/// immediate re-spawn is legal). Leaving it costs a directory that stays on
-/// disk — strictly better than deleting a live profile underneath a running
-/// Chromium.
-pub fn remove_profile_in_background(profile: &Path) {
-    let Some(target) = move_profile_aside(profile) else {
-        return;
+/// If the directory cannot be moved aside, nothing is deleted here
+/// ([`Removal::Failed`]). Deleting it under its original name would race a
+/// browser that re-occupies exactly that path (the caller has already
+/// released the group's browser slot, so an immediate re-spawn is legal).
+/// Leaving it costs a directory that stays on disk — strictly better than
+/// deleting a live profile underneath a running Chromium; the caller tells
+/// the user where that matters.
+pub fn remove_dir_in_background(dir: &Path) -> Removal {
+    let target = match move_aside(dir) {
+        Ok(Some(target)) => target,
+        Ok(None) => return Removal::Missing,
+        Err(err) => {
+            eprintln!(
+                "kabelsalat: could not move browser directory {} aside ({err}); \
+                 leaving it in place",
+                dir.display()
+            );
+            return Removal::Failed(err.to_string());
+        }
     };
     let spawned = std::thread::Builder::new()
         .name("kabelsalat-profile-rm".to_string())
         .spawn(move || {
             if let Err(err) = remove_profile(&target) {
                 eprintln!(
-                    "kabelsalat: could not remove browser profile {}: {err}",
+                    "kabelsalat: could not remove browser directory {}: {err}",
                     target.display()
                 );
             }
         });
     if spawned.is_err() {
         // Out of threads: the trash is the start-up sweep's next time.
-        eprintln!("kabelsalat: could not start the browser profile removal thread");
+        eprintln!("kabelsalat: could not start the browser directory removal thread");
     }
+    Removal::Started
 }
 
 /// Rename `profile` to a sibling trash name so it can be deleted safely in the
@@ -1058,19 +1085,27 @@ pub fn remove_profile_in_background(profile: &Path) {
 /// A profile that does not exist at all is nothing to move and nothing to
 /// delete, so that is `None` too.
 pub fn move_profile_aside(profile: &Path) -> Option<PathBuf> {
-    let trash = trash_path(profile)?;
-    match std::fs::rename(profile, &trash) {
-        Ok(()) => Some(trash),
+    match move_aside(profile) {
+        Ok(moved) => moved,
         Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "kabelsalat: could not move browser profile {} aside ({err}); \
-                     leaving it in place",
-                    profile.display()
-                );
-            }
+            eprintln!(
+                "kabelsalat: could not move browser profile {} aside ({err}); \
+                 leaving it in place",
+                profile.display()
+            );
             None
         }
+    }
+}
+
+/// Rename `path` to its [`trash_path`]: `Ok(Some(trash))`, `Ok(None)` when
+/// there is nothing at `path`, an error when it stays where it is.
+fn move_aside(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let trash = trash_path(path).ok_or_else(|| std::io::Error::other("no file name"))?;
+    match std::fs::rename(path, &trash) {
+        Ok(()) => Ok(Some(trash)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -1134,27 +1169,30 @@ fn spawn_existing_by<T>(
 ) -> Result<T, BrowserError> {
     let dir = browser_dir(state_dir, uuid);
     let profile = profile_path(&dir);
-    let migrated_from = match read_meta(&dir) {
-        MetaRead::Ok(meta) => meta.migrated_from,
+    let meta = read_meta(&dir);
+    let migrated_from = match &meta {
+        MetaRead::Ok(meta) => valid_old_name(meta.migrated_from.as_deref()),
         MetaRead::Missing | MetaRead::Unreadable(_) => None,
     };
     let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
     let facts = StartFacts {
         profile: present(&profile),
         profile_old: present(&profile_old_path(&dir)),
-        old_dir: migrated_from
-            .as_ref()
-            .is_some_and(|old| present(&state_dir.join(OLD_ROOT).join(old))),
+        old_dir: migrated_from.is_some_and(|old| present(&state_dir.join(OLD_ROOT).join(old))),
     };
-    match start_step(migrated_from.as_deref(), facts) {
+    match start_step(migrated_from, facts) {
         StartStep::Spawn => {}
         StartStep::RestoreOld => {
             rename(&profile_old_path(&dir), &profile)
                 .map_err(|err| BrowserError::Restore(dir.clone(), err))?;
         }
         StartStep::RenameFirst { old } => {
-            rename(&state_dir.join(OLD_ROOT).join(&old), &profile)
-                .map_err(BrowserError::Migration)?;
+            let old = state_dir.join(OLD_ROOT).join(&old);
+            rename(&old, &profile).map_err(|error| BrowserError::Migration {
+                old,
+                target: profile.clone(),
+                error,
+            })?;
         }
     }
     spawn(&profile)
@@ -1221,7 +1259,11 @@ pub fn run_migration(
                     continue;
                 }
                 if let Err(err) = migrate_profile(state_dir, old, browser_uuid) {
-                    problems.push(format!("{OLD_ROOT}/{old}: {err}"));
+                    problems.push(crate::browsers::migration_failure_text(
+                        &state_dir.join(OLD_ROOT).join(old),
+                        &profile_path(&browser_dir(state_dir, browser_uuid)),
+                        &err.to_string(),
+                    ));
                 }
             }
             MigrationStep::CreateMeta(_) | MigrationStep::Link { .. } => {}
@@ -1825,7 +1867,7 @@ mod tests {
         let profile = browser_dir(&dir, UUID_A);
         std::fs::create_dir_all(profile.join("Default")).unwrap();
         std::fs::write(profile.join("Default").join("Cookies"), b"x").unwrap();
-        remove_profile_in_background(&profile);
+        assert_eq!(remove_dir_in_background(&profile), Removal::Started);
         // The rename happens synchronously, so the group's path is free at once.
         assert!(!profile.exists());
         // And the trash is emptied shortly after, by the worker.
@@ -1920,7 +1962,7 @@ mod tests {
         std::fs::create_dir_all(dir.join(ROOT)).unwrap();
         let profile = browser_dir(&dir, UUID_A);
         assert_eq!(move_profile_aside(&profile), None);
-        remove_profile_in_background(&profile);
+        assert_eq!(remove_dir_in_background(&profile), Removal::Missing);
         assert!(
             std::fs::read_dir(dir.join(ROOT)).unwrap().next().is_none(),
             "a missing profile must not create trash"
@@ -1945,7 +1987,10 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
 
         assert_eq!(move_profile_aside(&profile), None);
-        remove_profile_in_background(&profile);
+        assert!(
+            matches!(remove_dir_in_background(&profile), Removal::Failed(_)),
+            "a directory left in place must be reported"
+        );
         // Give any (wrongly) spawned worker a chance to do damage.
         std::thread::sleep(Duration::from_millis(50));
 
@@ -3512,6 +3557,84 @@ mod tests {
     }
 
     #[test]
+    fn spawn_existing_never_renames_a_migrated_from_that_leaves_the_old_root() {
+        let dir = tmp_dir("spawn-bad-old-name");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("../x"))).unwrap();
+        // `browsers/../x` names this directory: it must not become the profile.
+        full_dir(&dir, "x");
+        std::fs::create_dir_all(dir.join(OLD_ROOT)).unwrap();
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
+        assert!(
+            !got.unwrap(),
+            "a directory outside the old root was moved in"
+        );
+        assert!(dir.join("x").join("f").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_ignore_a_migrated_from_that_leaves_the_old_root() {
+        let state = Path::new("/s");
+        let scan = crate::browsers::Scan {
+            browsers: vec![
+                crate::browsers::ScanEntry {
+                    name: "a".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("a", Some("../x"))),
+                    children: vec!["meta.json".into(), "profile".into()],
+                },
+                crate::browsers::ScanEntry {
+                    name: "b".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("b", Some("a/b"))),
+                    children: vec!["meta.json".into()],
+                },
+            ],
+            old: vec!["a/b".to_string()],
+        };
+        let a = profile_path(&browser_dir(state, "a"));
+        assert_eq!(orphan_candidates(state, &scan), vec![(a.clone(), vec![a])]);
+    }
+
+    #[test]
+    fn a_failed_owed_rename_names_both_directories() {
+        let err = BrowserError::Migration {
+            old: PathBuf::from("/s/browsers/g1"),
+            target: PathBuf::from("/s/browser-profiles/u1/profile"),
+            error: std::io::Error::from_raw_os_error(libc::EXDEV),
+        };
+        let text = err.to_string();
+        assert!(text.contains("/s/browsers/g1"), "{text}");
+        assert!(text.contains("/s/browser-profiles/u1/profile"), "{text}");
+        assert!(text.contains("by hand"), "{text}");
+    }
+
+    #[test]
+    fn run_migration_reports_a_failed_rename_with_both_directories() {
+        let dir = tmp_dir("migrate-rename-text");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        // The target's parent is a file: the rename cannot land.
+        std::fs::create_dir_all(dir.join(ROOT)).unwrap();
+        std::fs::write(browser_dir(&dir, "u1"), b"").unwrap();
+        let steps = vec![crate::browsers::MigrationStep::Rename {
+            old: "g1".to_string(),
+            browser_uuid: "u1".to_string(),
+        }];
+        let problems = run_migration(&dir, &steps, |_| true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let old = dir.join(OLD_ROOT).join("g1");
+        let target = profile_path(&browser_dir(&dir, "u1"));
+        assert!(
+            problems[0].contains(&old.display().to_string()),
+            "{problems:?}"
+        );
+        assert!(
+            problems[0].contains(&target.display().to_string()),
+            "{problems:?}"
+        );
+        assert!(problems[0].contains("by hand"), "{problems:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn spawn_existing_with_the_old_profile_gone_spawns_fresh() {
         let dir = tmp_dir("spawn-old-gone");
         write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
@@ -3539,7 +3662,7 @@ mod tests {
             Ok(())
         });
         std::fs::set_permissions(&old_root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(matches!(got, Err(BrowserError::Migration(_))));
+        assert!(matches!(got, Err(BrowserError::Migration { .. })));
         assert!(
             !spawned,
             "spawned on a fresh profile while the old one waits"
@@ -3639,7 +3762,7 @@ mod tests {
             },
             |_, _| Err(std::io::Error::other("EXDEV")),
         );
-        assert!(matches!(got, Err(BrowserError::Migration(_))));
+        assert!(matches!(got, Err(BrowserError::Migration { .. })));
         assert!(!spawned);
         assert!(dir.join(OLD_ROOT).join("g1/f").exists());
         let _ = std::fs::remove_dir_all(&dir);

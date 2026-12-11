@@ -2761,7 +2761,7 @@ impl App {
             }
             self.show_notice(&format!(
                 "Some browser profiles could not be moved to their new place:\n\n{}\n\n\
-                 They were left where they were; the next start tries again.",
+                 Nothing was deleted; the next start tries again.",
                 problems.join("\n")
             ));
         }
@@ -4470,9 +4470,47 @@ impl App {
     }
 
     /// `Effect::RemoveDir`: the whole browser directory, renamed to trash
-    /// now and deleted on a thread.
+    /// now and deleted on a thread. If it cannot be moved aside it stays,
+    /// and a persistent browser, which would come back at the next start,
+    /// is reported (`browsers::delete_failure_notice`). Once it is gone, an
+    /// old directory still owed its migration rename goes too
+    /// (`browsers::owed_old_dir`): it is this browser's profile, and the
+    /// next start would make a browser of it again.
     fn exec_remove_dir(&self, uuid: &str) {
-        browser::remove_profile_in_background(&browsers::browser_dir(&self.state_dir, uuid));
+        let dir = browsers::browser_dir(&self.state_dir, uuid);
+        let meta = browsers::read_meta(&dir);
+        let owed = browsers::owed_old_dir(
+            &meta,
+            browsers::profile_path(&dir).symlink_metadata().is_ok(),
+            |old| {
+                self.state_dir
+                    .join(browsers::OLD_ROOT)
+                    .join(old)
+                    .symlink_metadata()
+                    .is_ok()
+            },
+        );
+        match browser::remove_dir_in_background(&dir) {
+            browser::Removal::Started | browser::Removal::Missing => {}
+            browser::Removal::Failed(err) => {
+                if let Some(text) = browsers::delete_failure_notice(&meta, &dir, &err) {
+                    self.show_notice(&text);
+                }
+                return;
+            }
+        }
+        let Some(old) = owed.map(|rel| self.state_dir.join(rel)) else {
+            return;
+        };
+        match browser::remove_dir_in_background(&old) {
+            browser::Removal::Started | browser::Removal::Missing => {}
+            browser::Removal::Failed(err) => self.show_notice(&format!(
+                "The browser's old profile {} could not be moved aside ({err}). \
+                 The next start makes a browser of it again; remove that directory \
+                 by hand to delete it.",
+                old.display()
+            )),
+        }
     }
 
     /// `Effect::WriteMeta`: the model's meta as it is after the step; a

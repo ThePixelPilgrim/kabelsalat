@@ -533,6 +533,77 @@ pub fn start_step(migrated_from: Option<&str>, facts: StartFacts) -> StartStep {
     }
 }
 
+/// `migrated_from` as read from a `meta.json`, if it may be joined below
+/// [`OLD_ROOT`]: exactly one normal path component, and not a trash name.
+/// Anything else (`..`, `a/b`, an empty name, `.`) counts as no migration.
+/// Pure.
+pub fn valid_old_name(migrated_from: Option<&str>) -> Option<&str> {
+    let name = migrated_from?;
+    let mut components = Path::new(name).components();
+    let one_normal = match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(first)), None) => first == name,
+        _ => false,
+    };
+    (one_normal && !is_trash(name)).then_some(name)
+}
+
+/// The old directory `browsers/<d>` (relative to the state directory) that
+/// a "Delete completely" of the browser with meta `meta` also removes: its
+/// migration rename is still owed — `migrated_from = d` is valid
+/// ([`valid_old_name`]), the browser directory has no `profile/`
+/// (`profile` false) and `old_dir_exists(d)`. That directory is the
+/// browser's profile; left behind, the next start would migrate it into a
+/// browser again. Pure.
+pub fn owed_old_dir(
+    meta: &MetaRead,
+    profile: bool,
+    old_dir_exists: impl Fn(&str) -> bool,
+) -> Option<PathBuf> {
+    let migrated_from = match meta {
+        MetaRead::Ok(meta) => meta.migrated_from.as_deref(),
+        MetaRead::Missing | MetaRead::Unreadable(_) => None,
+    };
+    let old = valid_old_name(migrated_from)?;
+    (!profile && old_dir_exists(old)).then(|| Path::new(OLD_ROOT).join(old))
+}
+
+/// What the user is told when the directory `dir` of the browser with meta
+/// `meta` could not be moved aside for removal (`error`): `None` unless the
+/// meta loads as a persistent browser, which would come back at the next
+/// start. An ephemeral browser's directory is the next start's sweep's.
+/// Pure.
+pub fn delete_failure_notice(meta: &MetaRead, dir: &Path, error: &str) -> Option<String> {
+    let persistent = match meta {
+        MetaRead::Ok(meta) => match BrowserModel::load(meta.clone()) {
+            Load::Model { .. } => true,
+            Load::Skip => false,
+        },
+        MetaRead::Missing | MetaRead::Unreadable(_) => false,
+    };
+    persistent.then(|| {
+        format!(
+            "The browser could not be deleted: its directory {} could not be moved \
+             aside ({error}). It is still on disk and comes back at the next start; \
+             remove that directory by hand to delete it.",
+            dir.display()
+        )
+    })
+}
+
+/// The text for a migration rename of `old` to `target` that failed with
+/// `error`: it names both paths and how to fix it by hand, since a rename
+/// across file systems fails at every start again. Pure.
+pub fn migration_failure_text(old: &Path, target: &Path, error: &str) -> String {
+    format!(
+        "{} could not be moved to {} ({error}). Nothing was deleted, and the browser \
+         does not start until it is there: move that directory there by hand (for \
+         example with `mv`, which also works across file systems) and start the \
+         browser again.",
+        old.display(),
+        target.display()
+    )
+}
+
 /// The browser's CDP endpoint, read from `DevToolsActivePort` in its profile.
 ///
 /// Runtime state only — a port is meaningless across a browser restart, so
@@ -3193,6 +3264,110 @@ mod tests {
             start_step(Some("g"), facts(false, true, true)),
             StartStep::RestoreOld
         );
+    }
+
+    #[test]
+    fn only_one_normal_component_is_a_valid_old_name() {
+        let uuid = "0b9f6c1e-2d3a-4b5c-8d7e-1f2a3b4c5d6e";
+        assert_eq!(valid_old_name(Some(uuid)), Some(uuid));
+        for bad in ["../x", "a/b", "", ".", "..", "/abs", "a/", ".trash-g-1-0"] {
+            assert_eq!(valid_old_name(Some(bad)), None, "{bad:?}");
+        }
+        assert_eq!(valid_old_name(None), None);
+    }
+
+    fn migrated_meta(from: &str, persistence: Option<PersistenceMeta>) -> MetaRead {
+        MetaRead::Ok(BrowserMeta {
+            persistence,
+            ..meta("b1", "n", None, Some(from))
+        })
+    }
+
+    #[test]
+    fn delete_completely_also_removes_an_old_directory_still_owed_its_rename() {
+        let meta = migrated_meta("g", None);
+        assert_eq!(
+            owed_old_dir(&meta, false, |d| d == "g"),
+            Some(Path::new(OLD_ROOT).join("g"))
+        );
+    }
+
+    #[test]
+    fn delete_completely_leaves_an_old_directory_that_is_not_owed() {
+        let owed = migrated_meta("g", None);
+        // The browser has its profile: the old directory is not its own.
+        assert_eq!(owed_old_dir(&owed, true, |_| true), None);
+        // No old directory.
+        assert_eq!(owed_old_dir(&owed, false, |_| false), None);
+        // Never migrated, or a meta that cannot be read.
+        assert_eq!(
+            owed_old_dir(&MetaRead::Ok(meta("b1", "n", None, None)), false, |_| true),
+            None
+        );
+        assert_eq!(owed_old_dir(&MetaRead::Missing, false, |_| true), None);
+        assert_eq!(
+            owed_old_dir(&MetaRead::Unreadable("x".into()), false, |_| true),
+            None
+        );
+        // A `migrated_from` that is not one plain name is never joined.
+        for bad in ["..", "../g", "a/b", ""] {
+            assert_eq!(
+                owed_old_dir(&migrated_meta(bad, None), false, |_| true),
+                None,
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_persistent_browser_that_could_not_be_deleted_is_reported_with_its_directory() {
+        let dir = Path::new("/s/browser-profiles/b1");
+        for persistence in [
+            None,
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::None,
+            }),
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::Saved,
+            }),
+        ] {
+            let meta = MetaRead::Ok(BrowserMeta {
+                persistence: persistence.clone(),
+                ..meta("b1", "n", None, None)
+            });
+            let text = delete_failure_notice(&meta, dir, "Permission denied")
+                .unwrap_or_else(|| panic!("{persistence:?}: no notice"));
+            assert!(text.contains("/s/browser-profiles/b1"), "{text}");
+            assert!(text.contains("Permission denied"), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_ephemeral_browser_that_could_not_be_deleted_stays_quiet() {
+        let dir = Path::new("/s/browser-profiles/b1");
+        for meta in [
+            MetaRead::Ok(BrowserMeta {
+                persistence: Some(PersistenceMeta::Ephemeral),
+                ..meta("b1", "n", None, None)
+            }),
+            MetaRead::Missing,
+            MetaRead::Unreadable("x".into()),
+        ] {
+            assert_eq!(delete_failure_notice(&meta, dir, "e"), None, "{meta:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_migration_rename_says_where_to_move_the_directory_by_hand() {
+        let text = migration_failure_text(
+            Path::new("/s/browsers/g"),
+            Path::new("/s/browser-profiles/b1/profile"),
+            "Invalid cross-device link (os error 18)",
+        );
+        assert!(text.contains("/s/browsers/g"), "{text}");
+        assert!(text.contains("/s/browser-profiles/b1/profile"), "{text}");
+        assert!(text.contains("by hand"), "{text}");
+        assert!(text.contains("cross-device"), "{text}");
     }
 
     // --- phase 3: model ----------------------------------------------------
