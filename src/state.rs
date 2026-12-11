@@ -66,6 +66,11 @@ pub struct SavedGroup {
     /// mode.
     #[serde(default)]
     pub overview_mode: bool,
+    /// The uuid of the browser this group shows, a directory under
+    /// `<state_dir>/browser-profiles/`. `None` = no browser linked yet.
+    /// `serde(default)` so older state files load unlinked.
+    #[serde(default)]
+    pub browser: Option<String>,
 }
 
 fn default_browser_split() -> f64 {
@@ -86,6 +91,7 @@ impl SavedGroup {
             host: None,
             overview_root: None,
             overview_mode: false,
+            browser: None,
         }
     }
 }
@@ -878,6 +884,7 @@ mod tests {
                     host: None,
                     overview_root: None,
                     overview_mode: false,
+                    browser: None,
                 },
                 SavedGroup {
                     uuid: "g-bbb".into(),
@@ -890,6 +897,7 @@ mod tests {
                     host: None,
                     overview_root: None,
                     overview_mode: false,
+                    browser: None,
                 },
             ],
             tabs: vec![
@@ -1826,6 +1834,7 @@ mod tests {
             host: Some("me@box".into()),
             overview_root: None,
             overview_mode: false,
+            browser: None,
         });
         // aaa/bbb/ccc are plain shells. Add a resumable claude, a claude that
         // is still live, and a claude on a remote host.
@@ -2045,6 +2054,32 @@ mod tests {
         assert!(!back.groups[0].overview_mode);
         assert_eq!(back, state);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- browser link ---
+
+    #[test]
+    fn browser_link_survives_save_and_load() {
+        let dir = tmp_dir("browser-link");
+        let path = dir.join("state.json");
+        let mut state = sample_state();
+        state.groups[1].browser = Some("b-uuid".into());
+        save(&state, &path).unwrap();
+        let back = load(&path);
+        assert_eq!(back.groups[1].browser.as_deref(), Some("b-uuid"));
+        assert_eq!(back.groups[0].browser, None);
+        assert_eq!(back, state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn old_group_without_browser_link_loads_as_none() {
+        let json = r#"{
+            "groups": [{"id": 1, "name": "w", "palette": 0, "browser_open": true}],
+            "tabs": [], "active": null, "sidebar_visible": true
+        }"#;
+        let state: SavedState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.groups[0].browser, None);
     }
 
     #[test]

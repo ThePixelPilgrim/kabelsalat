@@ -2854,6 +2854,7 @@ impl App {
                 host: g.host.clone(),
                 overview_root: g.overview_root.clone(),
                 overview_mode: g.overview_mode,
+                browser: None,
             })
             .collect();
         let tabs = self
