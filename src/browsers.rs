@@ -2,6 +2,11 @@
 //! the SingletonLock owner check, the spawn gate, and the disk layout of
 //! `<state_dir>/browser-profiles/` with its start-up plans (sweep, migration,
 //! links). File I/O happens only below a directory the caller passes in.
+#![deny(
+    clippy::wildcard_enum_match_arm,
+    clippy::match_wildcard_for_single_variants,
+    clippy::wildcard_in_or_patterns
+)]
 
 use std::fs;
 use std::io::{self, Write as _};
@@ -621,6 +626,88 @@ pub enum Load {
     Skip,
 }
 
+/// What happens to a browser: a user action, or a report from a process,
+/// the CDP poll or a copy worker. A token event applies only when its token
+/// is the current variant's; otherwise [`BrowserModel::step`] ignores it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    Start,
+    /// The spawn worked, with the `BROWSER_CANDIDATES` name it used.
+    Spawned {
+        token: Token,
+        binary: String,
+    },
+    SpawnFailed {
+        token: Token,
+        error: String,
+    },
+    CdpReady {
+        token: Token,
+        endpoint: CdpEndpoint,
+    },
+    /// No CDP endpoint within the poll's time.
+    CdpTimeout {
+        token: Token,
+    },
+    /// Chromium exited on its own.
+    Died {
+        token: Token,
+    },
+    /// A stop the model asked for is complete.
+    Stopped {
+        token: Token,
+    },
+    CopyDone {
+        result: Result<(), CopyError>,
+    },
+    Close,
+    SaveBaseline,
+    ResetToBaseline,
+    Delete,
+    /// The browser's group is gone.
+    OriginRemoved,
+}
+
+/// What the app does for a step, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Effect {
+    /// Launch Chromium as incarnation `token`; `port: None` lets it pick one.
+    Spawn {
+        token: Token,
+        port: Option<u16>,
+        binary: Option<String>,
+    },
+    Stop {
+        token: Token,
+    },
+    /// Run [`swap_copy`] on a worker; it reports [`Event::CopyDone`].
+    Copy(CopyOp),
+    /// Remove the whole browser directory.
+    RemoveDir,
+    /// Write [`BrowserModel::meta`] to `meta.json`.
+    WriteMeta,
+    PublishEndpoint,
+    /// Idempotent: also emitted when nothing was published.
+    UnpublishEndpoint,
+    Notice(Notice),
+}
+
+/// Something the user is told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    SpawnFailed(String),
+    CdpTimeout,
+    CopyFailed {
+        op: CopyOp,
+        error: String,
+    },
+    /// The pinned binary was missing; logins saved with `from` are gone.
+    BinaryChanged {
+        from: String,
+        to: String,
+    },
+}
+
 impl BrowserModel {
     /// The model of a browser found on disk at start-up: always stopped.
     pub fn load(meta: BrowserMeta) -> Load {
@@ -689,6 +776,596 @@ impl BrowserModel {
             binary: id.binary.clone(),
             persistence: Some(persistence),
         }
+    }
+
+    /// A new ephemeral browser, starting: [WriteMeta, Spawn].
+    pub fn create(id: Identity, tokens: &mut TokenSource) -> (BrowserModel, Vec<Effect>) {
+        let token = tokens.next();
+        let spawn = spawn_effect(token, &id);
+        (
+            BrowserModel::Ephemeral {
+                id,
+                life: EphemeralLife::Starting { token },
+            },
+            vec![Effect::WriteMeta, spawn],
+        )
+    }
+
+    /// One transition of the spec's tables; `None`: the browser is gone. A
+    /// token event whose token is not the current variant's changes nothing.
+    pub fn step(self, event: Event, tokens: &mut TokenSource) -> Step {
+        match event.token() {
+            Some(token) if self.token() != Some(token) => return unchanged(self),
+            Some(_) | None => {}
+        }
+        match event {
+            Event::Start => self.on_start(tokens),
+            Event::Spawned { binary, .. } => self.on_spawned(binary),
+            Event::SpawnFailed { error, .. } => self.on_spawn_failed(error),
+            Event::CdpReady { endpoint, .. } => self.on_cdp_ready(endpoint),
+            Event::CdpTimeout { .. } => self.on_cdp_timeout(),
+            Event::Died { .. } => self.on_died(),
+            Event::Stopped { .. } => self.on_stopped(tokens),
+            Event::CopyDone { result } => self.on_copy_done(result, tokens),
+            Event::Close => self.on_close(),
+            Event::SaveBaseline => self.on_save_baseline(),
+            Event::ResetToBaseline => self.on_reset_to_baseline(),
+            Event::Delete => self.on_delete(),
+            Event::OriginRemoved => self.on_origin_removed(),
+        }
+    }
+
+    /// The token of the current incarnation; none while stopped or copying.
+    fn token(&self) -> Option<Token> {
+        match self {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Starting { token }
+                | EphemeralLife::Ready { token, .. }
+                | EphemeralLife::Stopping { token } => Some(*token),
+            },
+            BrowserModel::Persistent { life, .. } => match life {
+                PersistentLife::Starting { token }
+                | PersistentLife::Ready { token, .. }
+                | PersistentLife::Stopping { token, .. } => Some(*token),
+                PersistentLife::Stopped | PersistentLife::Copying { .. } => None,
+            },
+        }
+    }
+
+    fn on_start(self, tokens: &mut TokenSource) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => ephemeral(id, life, Vec::new()),
+            BrowserModel::Persistent { id, baseline, life } => match life {
+                PersistentLife::Stopped => start(id, baseline, tokens, Vec::new()),
+                PersistentLife::Stopping { token, then } => {
+                    let then = match then {
+                        AfterStop::Stay => AfterStop::Restart,
+                        AfterStop::Copy { op, then } => AfterStop::Copy {
+                            op,
+                            then: restart_if_stay(then),
+                        },
+                        then @ (AfterStop::Restart | AfterStop::Delete) => then,
+                    };
+                    persistent(
+                        id,
+                        baseline,
+                        PersistentLife::Stopping { token, then },
+                        Vec::new(),
+                    )
+                }
+                PersistentLife::Copying { op, then } => {
+                    let then = restart_if_stay(then);
+                    persistent(
+                        id,
+                        baseline,
+                        PersistentLife::Copying { op, then },
+                        Vec::new(),
+                    )
+                }
+                life @ (PersistentLife::Starting { .. } | PersistentLife::Ready { .. }) => {
+                    persistent(id, baseline, life, Vec::new())
+                }
+            },
+        }
+    }
+
+    fn on_spawned(self, binary: String) -> Step {
+        match self {
+            BrowserModel::Ephemeral { mut id, life } => match life {
+                EphemeralLife::Starting { token } => {
+                    let effects = record_binary(&mut id, binary);
+                    ephemeral(id, EphemeralLife::Starting { token }, effects)
+                }
+                life @ (EphemeralLife::Ready { .. } | EphemeralLife::Stopping { .. }) => {
+                    ephemeral(id, life, Vec::new())
+                }
+            },
+            BrowserModel::Persistent {
+                mut id,
+                baseline,
+                life,
+            } => match life {
+                PersistentLife::Starting { token } => {
+                    let effects = record_binary(&mut id, binary);
+                    persistent(id, baseline, PersistentLife::Starting { token }, effects)
+                }
+                life @ (PersistentLife::Stopped
+                | PersistentLife::Ready { .. }
+                | PersistentLife::Stopping { .. }
+                | PersistentLife::Copying { .. }) => persistent(id, baseline, life, Vec::new()),
+            },
+        }
+    }
+
+    fn on_spawn_failed(self, error: String) -> Step {
+        let notice = Effect::Notice(Notice::SpawnFailed(error));
+        match self {
+            BrowserModel::Ephemeral { id, life } => match life {
+                EphemeralLife::Starting { .. } => gone(vec![Effect::RemoveDir, notice]),
+                life @ (EphemeralLife::Ready { .. } | EphemeralLife::Stopping { .. }) => {
+                    ephemeral(id, life, Vec::new())
+                }
+            },
+            BrowserModel::Persistent { id, baseline, life } => match life {
+                PersistentLife::Starting { .. } => {
+                    persistent(id, baseline, PersistentLife::Stopped, vec![notice])
+                }
+                life @ (PersistentLife::Stopped
+                | PersistentLife::Ready { .. }
+                | PersistentLife::Stopping { .. }
+                | PersistentLife::Copying { .. }) => persistent(id, baseline, life, Vec::new()),
+            },
+        }
+    }
+
+    fn on_cdp_ready(self, endpoint: CdpEndpoint) -> Step {
+        let effects = vec![Effect::PublishEndpoint];
+        match self {
+            BrowserModel::Ephemeral { mut id, life } => match life {
+                EphemeralLife::Starting { token } => {
+                    id.port = Some(endpoint.port);
+                    ephemeral(id, EphemeralLife::Ready { token, endpoint }, effects)
+                }
+                life @ (EphemeralLife::Ready { .. } | EphemeralLife::Stopping { .. }) => {
+                    ephemeral(id, life, Vec::new())
+                }
+            },
+            BrowserModel::Persistent {
+                mut id,
+                baseline,
+                life,
+            } => match life {
+                PersistentLife::Starting { token } => {
+                    id.port = Some(endpoint.port);
+                    let life = PersistentLife::Ready { token, endpoint };
+                    persistent(id, baseline, life, effects)
+                }
+                life @ (PersistentLife::Stopped
+                | PersistentLife::Ready { .. }
+                | PersistentLife::Stopping { .. }
+                | PersistentLife::Copying { .. }) => persistent(id, baseline, life, Vec::new()),
+            },
+        }
+    }
+
+    fn on_cdp_timeout(self) -> Step {
+        match self {
+            BrowserModel::Ephemeral { mut id, life } => match life {
+                EphemeralLife::Starting { token } => {
+                    id.port = None;
+                    let effects = vec![Effect::Stop { token }, Effect::Notice(Notice::CdpTimeout)];
+                    ephemeral(id, EphemeralLife::Stopping { token }, effects)
+                }
+                life @ (EphemeralLife::Ready { .. } | EphemeralLife::Stopping { .. }) => {
+                    ephemeral(id, life, Vec::new())
+                }
+            },
+            BrowserModel::Persistent {
+                mut id,
+                baseline,
+                life,
+            } => match life {
+                PersistentLife::Starting { token } => {
+                    id.port = None;
+                    let effects = vec![Effect::Stop { token }, Effect::Notice(Notice::CdpTimeout)];
+                    let then = AfterStop::Stay;
+                    persistent(
+                        id,
+                        baseline,
+                        PersistentLife::Stopping { token, then },
+                        effects,
+                    )
+                }
+                life @ (PersistentLife::Stopped
+                | PersistentLife::Ready { .. }
+                | PersistentLife::Stopping { .. }
+                | PersistentLife::Copying { .. }) => persistent(id, baseline, life, Vec::new()),
+            },
+        }
+    }
+
+    fn on_died(self) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => match life {
+                EphemeralLife::Starting { .. } | EphemeralLife::Ready { .. } => {
+                    gone(vec![Effect::UnpublishEndpoint, Effect::RemoveDir])
+                }
+                // The stop worker reports `Stopped`.
+                life @ EphemeralLife::Stopping { .. } => ephemeral(id, life, Vec::new()),
+            },
+            BrowserModel::Persistent { id, baseline, life } => match life {
+                PersistentLife::Starting { .. } | PersistentLife::Ready { .. } => persistent(
+                    id,
+                    baseline,
+                    PersistentLife::Stopped,
+                    vec![Effect::UnpublishEndpoint],
+                ),
+                life @ (PersistentLife::Stopped
+                | PersistentLife::Stopping { .. }
+                | PersistentLife::Copying { .. }) => persistent(id, baseline, life, Vec::new()),
+            },
+        }
+    }
+
+    fn on_stopped(self, tokens: &mut TokenSource) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => match life {
+                EphemeralLife::Stopping { .. } => gone(vec![Effect::RemoveDir]),
+                life @ (EphemeralLife::Starting { .. } | EphemeralLife::Ready { .. }) => {
+                    ephemeral(id, life, Vec::new())
+                }
+            },
+            BrowserModel::Persistent { id, baseline, life } => match life {
+                PersistentLife::Stopping { then, .. } => match then {
+                    AfterStop::Stay => {
+                        persistent(id, baseline, PersistentLife::Stopped, Vec::new())
+                    }
+                    AfterStop::Restart => start(id, baseline, tokens, Vec::new()),
+                    AfterStop::Delete => gone(vec![Effect::RemoveDir]),
+                    AfterStop::Copy { op, then } => persistent(
+                        id,
+                        baseline,
+                        PersistentLife::Copying { op, then },
+                        vec![Effect::Copy(op)],
+                    ),
+                },
+                life @ (PersistentLife::Stopped
+                | PersistentLife::Starting { .. }
+                | PersistentLife::Ready { .. }
+                | PersistentLife::Copying { .. }) => persistent(id, baseline, life, Vec::new()),
+            },
+        }
+    }
+
+    fn on_copy_done(self, result: Result<(), CopyError>, tokens: &mut TokenSource) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => ephemeral(id, life, Vec::new()),
+            BrowserModel::Persistent { id, baseline, life } => match life {
+                PersistentLife::Copying { op, then } => match then {
+                    AfterCopy::Restart => {
+                        let (baseline, effects) = copied(op, baseline, result);
+                        start(id, baseline, tokens, effects)
+                    }
+                    AfterCopy::Stay => {
+                        let (baseline, effects) = copied(op, baseline, result);
+                        persistent(id, baseline, PersistentLife::Stopped, effects)
+                    }
+                    AfterCopy::Delete => gone(vec![Effect::RemoveDir]),
+                },
+                life @ (PersistentLife::Stopped
+                | PersistentLife::Starting { .. }
+                | PersistentLife::Ready { .. }
+                | PersistentLife::Stopping { .. }) => persistent(id, baseline, life, Vec::new()),
+            },
+        }
+    }
+
+    fn on_close(self) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => stop_ephemeral(id, life),
+            BrowserModel::Persistent { id, baseline, life } => {
+                close_persistent(id, baseline, life, Vec::new())
+            }
+        }
+    }
+
+    fn on_save_baseline(self) -> Step {
+        let then = AfterStop::Copy {
+            op: CopyOp::SaveBaseline,
+            then: AfterCopy::Restart,
+        };
+        match self {
+            // Persistent the moment it is chosen: the meta is written first,
+            // so no failure or exit from here on can sweep the profile.
+            BrowserModel::Ephemeral { id, life } => match life {
+                EphemeralLife::Starting { token } | EphemeralLife::Ready { token, .. } => {
+                    stop_persistent(id, Baseline::None, token, then, vec![Effect::WriteMeta])
+                }
+                life @ EphemeralLife::Stopping { .. } => ephemeral(id, life, Vec::new()),
+            },
+            BrowserModel::Persistent { id, baseline, life } => match life {
+                PersistentLife::Stopped => persistent(
+                    id,
+                    baseline,
+                    PersistentLife::Copying {
+                        op: CopyOp::SaveBaseline,
+                        then: AfterCopy::Stay,
+                    },
+                    vec![Effect::Copy(CopyOp::SaveBaseline)],
+                ),
+                PersistentLife::Starting { token } | PersistentLife::Ready { token, .. } => {
+                    stop_persistent(id, baseline, token, then, Vec::new())
+                }
+                life @ (PersistentLife::Stopping { .. } | PersistentLife::Copying { .. }) => {
+                    persistent(id, baseline, life, Vec::new())
+                }
+            },
+        }
+    }
+
+    fn on_reset_to_baseline(self) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => ephemeral(id, life, Vec::new()),
+            BrowserModel::Persistent { id, baseline, life } => match baseline {
+                Baseline::None => persistent(id, baseline, life, Vec::new()),
+                Baseline::Saved => match life {
+                    PersistentLife::Stopped => persistent(
+                        id,
+                        baseline,
+                        PersistentLife::Copying {
+                            op: CopyOp::ResetToBaseline,
+                            then: AfterCopy::Stay,
+                        },
+                        vec![Effect::Copy(CopyOp::ResetToBaseline)],
+                    ),
+                    PersistentLife::Starting { token } | PersistentLife::Ready { token, .. } => {
+                        let then = AfterStop::Copy {
+                            op: CopyOp::ResetToBaseline,
+                            then: AfterCopy::Restart,
+                        };
+                        stop_persistent(id, baseline, token, then, Vec::new())
+                    }
+                    life @ (PersistentLife::Stopping { .. } | PersistentLife::Copying { .. }) => {
+                        persistent(id, baseline, life, Vec::new())
+                    }
+                },
+            },
+        }
+    }
+
+    fn on_delete(self) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => stop_ephemeral(id, life),
+            BrowserModel::Persistent { id, baseline, life } => match life {
+                PersistentLife::Stopped => gone(vec![Effect::RemoveDir]),
+                PersistentLife::Starting { token } | PersistentLife::Ready { token, .. } => {
+                    stop_persistent(id, baseline, token, AfterStop::Delete, Vec::new())
+                }
+                PersistentLife::Stopping { token, .. } => {
+                    let then = AfterStop::Delete;
+                    persistent(
+                        id,
+                        baseline,
+                        PersistentLife::Stopping { token, then },
+                        Vec::new(),
+                    )
+                }
+                PersistentLife::Copying { op, .. } => {
+                    let then = AfterCopy::Delete;
+                    persistent(
+                        id,
+                        baseline,
+                        PersistentLife::Copying { op, then },
+                        Vec::new(),
+                    )
+                }
+            },
+        }
+    }
+
+    fn on_origin_removed(self) -> Step {
+        match self {
+            BrowserModel::Ephemeral { id, life } => stop_ephemeral(id, life),
+            BrowserModel::Persistent {
+                mut id,
+                baseline,
+                life,
+            } => {
+                id.origin_group = None;
+                close_persistent(id, baseline, life, vec![Effect::WriteMeta])
+            }
+        }
+    }
+}
+
+/// `Close`, `Delete` and `OriginRemoved` on an ephemeral browser: a running
+/// one is stopped for good, a stopping one goes on.
+fn stop_ephemeral(id: Identity, life: EphemeralLife) -> Step {
+    match life {
+        EphemeralLife::Starting { token } | EphemeralLife::Ready { token, .. } => ephemeral(
+            id,
+            EphemeralLife::Stopping { token },
+            vec![Effect::UnpublishEndpoint, Effect::Stop { token }],
+        ),
+        life @ EphemeralLife::Stopping { .. } => ephemeral(id, life, Vec::new()),
+    }
+}
+
+/// `Stopping(token, then)` after `effects`, then [UnpublishEndpoint, Stop].
+fn stop_persistent(
+    id: Identity,
+    baseline: Baseline,
+    token: Token,
+    then: AfterStop,
+    mut effects: Vec<Effect>,
+) -> Step {
+    effects.extend([Effect::UnpublishEndpoint, Effect::Stop { token }]);
+    persistent(
+        id,
+        baseline,
+        PersistentLife::Stopping { token, then },
+        effects,
+    )
+}
+
+/// `Close` on a persistent browser, after `effects`: a running one stops and
+/// stays stopped; a restart planned after a stop or copy is dropped.
+fn close_persistent(
+    id: Identity,
+    baseline: Baseline,
+    life: PersistentLife,
+    effects: Vec<Effect>,
+) -> Step {
+    match life {
+        PersistentLife::Starting { token } | PersistentLife::Ready { token, .. } => {
+            stop_persistent(id, baseline, token, AfterStop::Stay, effects)
+        }
+        PersistentLife::Stopping { token, then } => {
+            let then = match then {
+                AfterStop::Restart => AfterStop::Stay,
+                AfterStop::Copy { op, then } => AfterStop::Copy {
+                    op,
+                    then: stay_if_restart(then),
+                },
+                then @ (AfterStop::Stay | AfterStop::Delete) => then,
+            };
+            persistent(
+                id,
+                baseline,
+                PersistentLife::Stopping { token, then },
+                effects,
+            )
+        }
+        PersistentLife::Copying { op, then } => {
+            let then = stay_if_restart(then);
+            persistent(id, baseline, PersistentLife::Copying { op, then }, effects)
+        }
+        PersistentLife::Stopped => persistent(id, baseline, PersistentLife::Stopped, effects),
+    }
+}
+
+/// The baseline after a finished copy, and the effects before any restart:
+/// a save records `Saved`, a failure tells the user and changes nothing.
+fn copied(
+    op: CopyOp,
+    baseline: Baseline,
+    result: Result<(), CopyError>,
+) -> (Baseline, Vec<Effect>) {
+    match result {
+        Ok(()) => match op {
+            CopyOp::SaveBaseline => (Baseline::Saved, vec![Effect::WriteMeta]),
+            CopyOp::ResetToBaseline => (baseline, Vec::new()),
+        },
+        Err(CopyError(error)) => (
+            baseline,
+            vec![Effect::Notice(Notice::CopyFailed { op, error })],
+        ),
+    }
+}
+
+fn stay_if_restart(then: AfterCopy) -> AfterCopy {
+    match then {
+        AfterCopy::Restart => AfterCopy::Stay,
+        then @ (AfterCopy::Stay | AfterCopy::Delete) => then,
+    }
+}
+
+/// What [`BrowserModel::step`] returns: the model (`None`: gone) and the
+/// effects to run, in order.
+pub type Step = (Option<BrowserModel>, Vec<Effect>);
+
+impl Event {
+    /// The incarnation a token event is about.
+    fn token(&self) -> Option<Token> {
+        match self {
+            Event::Spawned { token, .. }
+            | Event::SpawnFailed { token, .. }
+            | Event::CdpReady { token, .. }
+            | Event::CdpTimeout { token }
+            | Event::Died { token }
+            | Event::Stopped { token } => Some(*token),
+            Event::Start
+            | Event::CopyDone { .. }
+            | Event::Close
+            | Event::SaveBaseline
+            | Event::ResetToBaseline
+            | Event::Delete
+            | Event::OriginRemoved => None,
+        }
+    }
+}
+
+fn unchanged(model: BrowserModel) -> Step {
+    (Some(model), Vec::new())
+}
+
+fn ephemeral(id: Identity, life: EphemeralLife, effects: Vec<Effect>) -> Step {
+    (Some(BrowserModel::Ephemeral { id, life }), effects)
+}
+
+fn persistent(
+    id: Identity,
+    baseline: Baseline,
+    life: PersistentLife,
+    effects: Vec<Effect>,
+) -> Step {
+    (
+        Some(BrowserModel::Persistent { id, baseline, life }),
+        effects,
+    )
+}
+
+fn gone(effects: Vec<Effect>) -> Step {
+    (None, effects)
+}
+
+/// Every `Spawn` carries the new token, the session's port and the pinned
+/// binary.
+fn spawn_effect(token: Token, id: &Identity) -> Effect {
+    Effect::Spawn {
+        token,
+        port: id.port,
+        binary: id.binary.clone(),
+    }
+}
+
+/// `Starting(new)` after `effects`, then [Spawn].
+fn start(
+    id: Identity,
+    baseline: Baseline,
+    tokens: &mut TokenSource,
+    mut effects: Vec<Effect>,
+) -> Step {
+    let token = tokens.next();
+    effects.push(spawn_effect(token, &id));
+    persistent(id, baseline, PersistentLife::Starting { token }, effects)
+}
+
+/// `Spawned` in `Starting`: pin `binary`; tell the user when it replaces
+/// another one.
+fn record_binary(id: &mut Identity, binary: String) -> Vec<Effect> {
+    let effects = match id.binary.take() {
+        None => vec![Effect::WriteMeta],
+        Some(from) => {
+            if from == binary {
+                Vec::new()
+            } else {
+                let to = binary.clone();
+                vec![
+                    Effect::WriteMeta,
+                    Effect::Notice(Notice::BinaryChanged { from, to }),
+                ]
+            }
+        }
+    };
+    id.binary = Some(binary);
+    effects
+}
+
+fn restart_if_stay(then: AfterCopy) -> AfterCopy {
+    match then {
+        AfterCopy::Stay => AfterCopy::Restart,
+        then @ (AfterCopy::Restart | AfterCopy::Delete) => then,
     }
 }
 
@@ -843,10 +1520,122 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+/// The violations of the lifecycle rules in `src`: every region between a
+/// `// lifecycle:begin` and a `// lifecycle:end` line must not contain a
+/// tuple match, `matches!`, `if let`, `while let` or `let … else`. A source
+/// without a region, or with an unbalanced marker, is a violation too.
+/// Clippy rejects the catch-all arms; this catches what it misses. The
+/// needles are assembled from halves so this function never matches itself.
+#[cfg(test)]
+pub(crate) fn lifecycle_violations(src: &str) -> Result<(), Vec<String>> {
+    const BEGIN: &str = concat!("// lifecycle", ":begin");
+    const END: &str = concat!("// lifecycle", ":end");
+    const NEEDLES: [&str; 4] = [
+        concat!("mat", "ch ("),
+        concat!("mat", "ches!("),
+        concat!("if l", "et "),
+        concat!("while l", "et "),
+    ];
+    let mut violations = Vec::new();
+    let mut regions = 0;
+    let mut open: Option<usize> = None;
+    for (index, line) in src.lines().enumerate() {
+        let number = index + 1;
+        let trimmed = line.trim();
+        if trimmed == BEGIN {
+            if open.is_some() {
+                violations.push(format!("line {number}: nested {BEGIN}"));
+            }
+            open = Some(number);
+        } else if trimmed == END {
+            if open.take().is_none() {
+                violations.push(format!("line {number}: {END} without {BEGIN}"));
+            }
+            regions += 1;
+        } else if open.is_some() {
+            for needle in NEEDLES {
+                if line.contains(needle) {
+                    violations.push(format!("line {number}: `{needle}` in {trimmed}"));
+                }
+            }
+            if trimmed.starts_with(concat!("l", "et ")) && trimmed.ends_with(concat!("el", "se {"))
+            {
+                violations.push(format!("line {number}: let-else in {trimmed}"));
+            }
+        }
+    }
+    if let Some(number) = open {
+        violations.push(format!("line {number}: {BEGIN} without {END}"));
+    }
+    if regions == 0 {
+        violations.push(format!("no {BEGIN} … {END} region"));
+    }
+    if violations.is_empty() {
+        Ok(())
+    } else {
+        Err(violations)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    // --- phase 3: source check ----------------------------------------------
+
+    const BEGIN: &str = concat!("// lifecycle", ":begin");
+    const END: &str = concat!("// lifecycle", ":end");
+
+    fn region(body: &str) -> String {
+        format!("fn outside() {{}}\n{BEGIN}\n{body}\n{END}\nfn after() {{}}\n")
+    }
+
+    #[test]
+    fn this_file_keeps_the_lifecycle_rules() {
+        assert_eq!(lifecycle_violations(include_str!("browsers.rs")), Ok(()));
+    }
+
+    #[test]
+    fn a_clean_region_has_no_violations() {
+        assert_eq!(
+            lifecycle_violations(&region("match x {\n    A => 1,\n    B => 2,\n}")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_source_without_markers_is_a_violation() {
+        assert!(lifecycle_violations("fn main() {}\n").is_err());
+        assert!(lifecycle_violations(&format!("{BEGIN}\nfn f() {{}}\n")).is_err());
+        assert!(lifecycle_violations(&format!("fn f() {{}}\n{END}\n")).is_err());
+        assert!(lifecycle_violations(&format!("{BEGIN}\n{BEGIN}\n{END}\n")).is_err());
+    }
+
+    #[test]
+    fn every_needle_inside_a_region_is_a_violation() {
+        let bodies = [
+            concat!("    mat", "ch (a, b) {"),
+            concat!("    mat", "ches!(x, A)"),
+            concat!("    if l", "et Some(x) = y {"),
+            concat!("    while l", "et Some(x) = y {"),
+            concat!("    l", "et Some(x) = y el", "se {"),
+        ];
+        for body in bodies {
+            let violations = lifecycle_violations(&region(body)).unwrap_err();
+            assert_eq!(violations.len(), 1, "{body}: {violations:?}");
+        }
+    }
+
+    #[test]
+    fn needles_outside_the_region_are_allowed() {
+        let src = format!(
+            "{}\n{}",
+            concat!("fn f() { if l", "et Some(x) = y {} }"),
+            region("fn g() {}")
+        );
+        assert_eq!(lifecycle_violations(&src), Ok(()));
+    }
     use std::path::PathBuf;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1918,6 +2707,1551 @@ mod tests {
             panic!("skipped");
         };
         assert_eq!(model.meta(), m);
+    }
+
+    // --- phase 3: lifecycle rows -------------------------------------------
+
+    const T: Token = Token(1);
+    const NEW: Token = Token(100);
+
+    fn pinned() -> Identity {
+        Identity {
+            port: Some(9222),
+            ..identity()
+        }
+    }
+
+    fn e_model(id: Identity, life: EphemeralLife) -> BrowserModel {
+        BrowserModel::Ephemeral { id, life }
+    }
+
+    fn p_model(id: Identity, baseline: Baseline, life: PersistentLife) -> BrowserModel {
+        BrowserModel::Persistent { id, baseline, life }
+    }
+
+    /// `step` with a token source whose next token is [`NEW`].
+    fn run(model: BrowserModel, event: Event) -> Outcome {
+        model.step(event, &mut TokenSource { next: 100 })
+    }
+
+    fn stopping(then: AfterStop) -> PersistentLife {
+        PersistentLife::Stopping { token: T, then }
+    }
+
+    fn copy_then(op: CopyOp, then: AfterCopy) -> AfterStop {
+        AfterStop::Copy { op, then }
+    }
+
+    #[test]
+    fn create_starts_a_new_ephemeral_browser() {
+        let id = Identity {
+            binary: None,
+            port: None,
+            ..identity()
+        };
+        let mut tokens = TokenSource { next: 100 };
+        assert_eq!(
+            BrowserModel::create(id.clone(), &mut tokens),
+            (
+                e_model(id, EphemeralLife::Starting { token: NEW }),
+                vec![
+                    Effect::WriteMeta,
+                    Effect::Spawn {
+                        token: NEW,
+                        port: None,
+                        binary: None,
+                    },
+                ],
+            )
+        );
+    }
+
+    #[test]
+    fn start_on_a_stopped_browser_spawns_with_a_new_token_its_port_and_binary() {
+        let model = p_model(pinned(), Baseline::Saved, PersistentLife::Stopped);
+        assert_eq!(
+            run(model, Event::Start),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::Saved,
+                    PersistentLife::Starting { token: NEW }
+                )),
+                vec![Effect::Spawn {
+                    token: NEW,
+                    port: Some(9222),
+                    binary: Some("chromium".into()),
+                }],
+            )
+        );
+    }
+
+    #[test]
+    fn start_during_a_stop_turns_stay_into_restart() {
+        for (from, to) in [
+            (AfterStop::Stay, AfterStop::Restart),
+            (
+                copy_then(CopyOp::SaveBaseline, AfterCopy::Stay),
+                copy_then(CopyOp::SaveBaseline, AfterCopy::Restart),
+            ),
+        ] {
+            let model = p_model(pinned(), Baseline::None, stopping(from));
+            assert_eq!(
+                run(model, Event::Start),
+                (
+                    Some(p_model(pinned(), Baseline::None, stopping(to))),
+                    vec![]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn start_during_a_save_turns_stay_into_restart() {
+        let copying = |then| PersistentLife::Copying {
+            op: CopyOp::SaveBaseline,
+            then,
+        };
+        let model = p_model(pinned(), Baseline::None, copying(AfterCopy::Stay));
+        assert_eq!(
+            run(model, Event::Start),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::None,
+                    copying(AfterCopy::Restart)
+                )),
+                vec![]
+            )
+        );
+    }
+
+    fn spawned(binary: &str) -> Event {
+        Event::Spawned {
+            token: T,
+            binary: binary.into(),
+        }
+    }
+
+    #[test]
+    fn spawned_pins_the_first_binary() {
+        let id = Identity {
+            binary: None,
+            ..identity()
+        };
+        let model = e_model(id, EphemeralLife::Starting { token: T });
+        assert_eq!(
+            run(model, spawned("chromium")),
+            (
+                Some(e_model(identity(), EphemeralLife::Starting { token: T })),
+                vec![Effect::WriteMeta]
+            )
+        );
+    }
+
+    #[test]
+    fn spawned_with_the_pinned_binary_changes_nothing() {
+        let model = p_model(
+            identity(),
+            Baseline::None,
+            PersistentLife::Starting { token: T },
+        );
+        assert_eq!(
+            run(model.clone(), spawned("chromium")),
+            (Some(model), vec![])
+        );
+    }
+
+    #[test]
+    fn spawned_with_another_binary_records_it_and_tells_the_user() {
+        let model = p_model(
+            identity(),
+            Baseline::Saved,
+            PersistentLife::Starting { token: T },
+        );
+        let id = Identity {
+            binary: Some("google-chrome".into()),
+            ..identity()
+        };
+        assert_eq!(
+            run(model, spawned("google-chrome")),
+            (
+                Some(p_model(
+                    id,
+                    Baseline::Saved,
+                    PersistentLife::Starting { token: T }
+                )),
+                vec![
+                    Effect::WriteMeta,
+                    Effect::Notice(Notice::BinaryChanged {
+                        from: "chromium".into(),
+                        to: "google-chrome".into(),
+                    }),
+                ]
+            )
+        );
+    }
+
+    fn spawn_failed() -> Event {
+        Event::SpawnFailed {
+            token: T,
+            error: "no binary".into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_spawn_stops_a_persistent_browser_with_a_notice() {
+        let model = p_model(
+            identity(),
+            Baseline::None,
+            PersistentLife::Starting { token: T },
+        );
+        assert_eq!(
+            run(model, spawn_failed()),
+            (
+                Some(p_model(identity(), Baseline::None, PersistentLife::Stopped)),
+                vec![Effect::Notice(Notice::SpawnFailed("no binary".into()))]
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_spawn_removes_an_ephemeral_browser() {
+        let model = e_model(identity(), EphemeralLife::Starting { token: T });
+        assert_eq!(
+            run(model, spawn_failed()),
+            (
+                None,
+                vec![
+                    Effect::RemoveDir,
+                    Effect::Notice(Notice::SpawnFailed("no binary".into()))
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn cdp_ready_publishes_the_endpoint_and_records_its_port() {
+        let model = e_model(identity(), EphemeralLife::Starting { token: T });
+        let event = Event::CdpReady {
+            token: T,
+            endpoint: endpoint(9333),
+        };
+        let id = Identity {
+            port: Some(9333),
+            ..identity()
+        };
+        assert_eq!(
+            run(model, event),
+            (
+                Some(e_model(
+                    id,
+                    EphemeralLife::Ready {
+                        token: T,
+                        endpoint: endpoint(9333)
+                    }
+                )),
+                vec![Effect::PublishEndpoint]
+            )
+        );
+    }
+
+    #[test]
+    fn cdp_timeout_stops_the_browser_and_forgets_the_port() {
+        let effects = vec![
+            Effect::Stop { token: T },
+            Effect::Notice(Notice::CdpTimeout),
+        ];
+        let model = p_model(
+            pinned(),
+            Baseline::Saved,
+            PersistentLife::Starting { token: T },
+        );
+        assert_eq!(
+            run(model, Event::CdpTimeout { token: T }),
+            (
+                Some(p_model(
+                    identity(),
+                    Baseline::Saved,
+                    stopping(AfterStop::Stay)
+                )),
+                effects.clone()
+            )
+        );
+        let model = e_model(pinned(), EphemeralLife::Starting { token: T });
+        assert_eq!(
+            run(model, Event::CdpTimeout { token: T }),
+            (
+                Some(e_model(identity(), EphemeralLife::Stopping { token: T })),
+                effects
+            )
+        );
+    }
+
+    #[test]
+    fn a_persistent_browser_that_dies_is_kept_stopped() {
+        let model = p_model(
+            pinned(),
+            Baseline::None,
+            PersistentLife::Ready {
+                token: T,
+                endpoint: endpoint(9222),
+            },
+        );
+        assert_eq!(
+            run(model, Event::Died { token: T }),
+            (
+                Some(p_model(pinned(), Baseline::None, PersistentLife::Stopped)),
+                vec![Effect::UnpublishEndpoint]
+            )
+        );
+    }
+
+    #[test]
+    fn an_ephemeral_browser_that_dies_is_removed() {
+        let model = e_model(identity(), EphemeralLife::Starting { token: T });
+        assert_eq!(
+            run(model, Event::Died { token: T }),
+            (None, vec![Effect::UnpublishEndpoint, Effect::RemoveDir])
+        );
+    }
+
+    #[test]
+    fn stopped_ends_a_persistent_stop_as_then_says() {
+        let after = |then| {
+            run(
+                p_model(pinned(), Baseline::Saved, stopping(then)),
+                Event::Stopped { token: T },
+            )
+        };
+        assert_eq!(
+            after(AfterStop::Stay),
+            (
+                Some(p_model(pinned(), Baseline::Saved, PersistentLife::Stopped)),
+                vec![]
+            )
+        );
+        assert_eq!(
+            after(AfterStop::Restart),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::Saved,
+                    PersistentLife::Starting { token: NEW }
+                )),
+                vec![Effect::Spawn {
+                    token: NEW,
+                    port: Some(9222),
+                    binary: Some("chromium".into()),
+                }]
+            )
+        );
+        assert_eq!(after(AfterStop::Delete), (None, vec![Effect::RemoveDir]));
+        assert_eq!(
+            after(copy_then(CopyOp::ResetToBaseline, AfterCopy::Restart)),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::Saved,
+                    PersistentLife::Copying {
+                        op: CopyOp::ResetToBaseline,
+                        then: AfterCopy::Restart,
+                    }
+                )),
+                vec![Effect::Copy(CopyOp::ResetToBaseline)]
+            )
+        );
+    }
+
+    #[test]
+    fn an_ephemeral_browser_is_removed_once_stopped() {
+        let model = e_model(identity(), EphemeralLife::Stopping { token: T });
+        assert_eq!(
+            run(model, Event::Stopped { token: T }),
+            (None, vec![Effect::RemoveDir])
+        );
+    }
+
+    fn copying(op: CopyOp, then: AfterCopy) -> PersistentLife {
+        PersistentLife::Copying { op, then }
+    }
+
+    fn copy_failed() -> Event {
+        Event::CopyDone {
+            result: Err(CopyError("disk full".into())),
+        }
+    }
+
+    fn ready() -> PersistentLife {
+        PersistentLife::Ready {
+            token: T,
+            endpoint: endpoint(9222),
+        }
+    }
+
+    fn e_ready() -> EphemeralLife {
+        EphemeralLife::Ready {
+            token: T,
+            endpoint: endpoint(9222),
+        }
+    }
+
+    fn spawn_new() -> Effect {
+        Effect::Spawn {
+            token: NEW,
+            port: Some(9222),
+            binary: Some("chromium".into()),
+        }
+    }
+
+    #[test]
+    fn a_save_records_the_baseline_and_restarts() {
+        let model = p_model(
+            pinned(),
+            Baseline::None,
+            copying(CopyOp::SaveBaseline, AfterCopy::Restart),
+        );
+        assert_eq!(
+            run(model, Event::CopyDone { result: Ok(()) }),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::Saved,
+                    PersistentLife::Starting { token: NEW }
+                )),
+                vec![Effect::WriteMeta, spawn_new()]
+            )
+        );
+    }
+
+    #[test]
+    fn a_failed_first_save_leaves_a_persistent_browser_without_baseline() {
+        let notice = Effect::Notice(Notice::CopyFailed {
+            op: CopyOp::SaveBaseline,
+            error: "disk full".into(),
+        });
+        let model = |then| {
+            p_model(
+                pinned(),
+                Baseline::None,
+                copying(CopyOp::SaveBaseline, then),
+            )
+        };
+        assert_eq!(
+            run(model(AfterCopy::Restart), copy_failed()),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::None,
+                    PersistentLife::Starting { token: NEW }
+                )),
+                vec![notice.clone(), spawn_new()]
+            )
+        );
+        assert_eq!(
+            run(model(AfterCopy::Stay), copy_failed()),
+            (
+                Some(p_model(pinned(), Baseline::None, PersistentLife::Stopped)),
+                vec![notice]
+            )
+        );
+    }
+
+    #[test]
+    fn a_reset_keeps_the_baseline_and_a_stopped_browser_stopped() {
+        let model = p_model(
+            pinned(),
+            Baseline::Saved,
+            copying(CopyOp::ResetToBaseline, AfterCopy::Stay),
+        );
+        assert_eq!(
+            run(model, Event::CopyDone { result: Ok(()) }),
+            (
+                Some(p_model(pinned(), Baseline::Saved, PersistentLife::Stopped)),
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn a_copy_of_a_deleted_browser_removes_it_either_way() {
+        for result in [Ok(()), Err(CopyError("disk full".into()))] {
+            let model = p_model(
+                pinned(),
+                Baseline::None,
+                copying(CopyOp::SaveBaseline, AfterCopy::Delete),
+            );
+            assert_eq!(
+                run(model, Event::CopyDone { result }),
+                (None, vec![Effect::RemoveDir])
+            );
+        }
+    }
+
+    #[test]
+    fn close_on_a_ready_ephemeral_browser_disposes_it() {
+        let (model, effects) = run(e_model(pinned(), e_ready()), Event::Close);
+        assert_eq!(
+            (model.clone(), effects),
+            (
+                Some(e_model(pinned(), EphemeralLife::Stopping { token: T })),
+                vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }]
+            )
+        );
+        assert!(doomed_by_spec(&model.unwrap()));
+    }
+
+    #[test]
+    fn close_on_a_running_persistent_browser_keeps_it() {
+        assert_eq!(
+            run(p_model(pinned(), Baseline::None, ready()), Event::Close),
+            (
+                Some(p_model(pinned(), Baseline::None, stopping(AfterStop::Stay))),
+                vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }]
+            )
+        );
+    }
+
+    #[test]
+    fn close_during_a_save_turns_restart_into_stay() {
+        let save = CopyOp::SaveBaseline;
+        for (from, to) in [
+            (stopping(AfterStop::Restart), stopping(AfterStop::Stay)),
+            (
+                stopping(copy_then(save, AfterCopy::Restart)),
+                stopping(copy_then(save, AfterCopy::Stay)),
+            ),
+            (
+                copying(save, AfterCopy::Restart),
+                copying(save, AfterCopy::Stay),
+            ),
+        ] {
+            assert_eq!(
+                run(p_model(pinned(), Baseline::None, from), Event::Close),
+                (Some(p_model(pinned(), Baseline::None, to)), vec![])
+            );
+        }
+    }
+
+    #[test]
+    fn save_baseline_on_a_stopped_browser_copies_at_once() {
+        for baseline in [Baseline::None, Baseline::Saved] {
+            let model = p_model(pinned(), baseline, PersistentLife::Stopped);
+            assert_eq!(
+                run(model, Event::SaveBaseline),
+                (
+                    Some(p_model(
+                        pinned(),
+                        baseline,
+                        copying(CopyOp::SaveBaseline, AfterCopy::Stay)
+                    )),
+                    vec![Effect::Copy(CopyOp::SaveBaseline)]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn save_baseline_makes_an_ephemeral_browser_persistent_before_the_copy() {
+        let then = copy_then(CopyOp::SaveBaseline, AfterCopy::Restart);
+        for life in [EphemeralLife::Starting { token: T }, e_ready()] {
+            assert_eq!(
+                run(e_model(pinned(), life), Event::SaveBaseline),
+                (
+                    Some(p_model(pinned(), Baseline::None, stopping(then.clone()))),
+                    vec![
+                        Effect::WriteMeta,
+                        Effect::UnpublishEndpoint,
+                        Effect::Stop { token: T }
+                    ]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn save_baseline_on_a_running_persistent_browser_stops_it_first() {
+        let then = copy_then(CopyOp::SaveBaseline, AfterCopy::Restart);
+        assert_eq!(
+            run(
+                p_model(pinned(), Baseline::Saved, ready()),
+                Event::SaveBaseline
+            ),
+            (
+                Some(p_model(pinned(), Baseline::Saved, stopping(then))),
+                vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }]
+            )
+        );
+    }
+
+    #[test]
+    fn reset_on_a_stopped_browser_with_baseline_copies_at_once() {
+        let model = p_model(pinned(), Baseline::Saved, PersistentLife::Stopped);
+        assert_eq!(
+            run(model, Event::ResetToBaseline),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::Saved,
+                    copying(CopyOp::ResetToBaseline, AfterCopy::Stay)
+                )),
+                vec![Effect::Copy(CopyOp::ResetToBaseline)]
+            )
+        );
+    }
+
+    #[test]
+    fn reset_on_a_running_browser_with_baseline_stops_it_first() {
+        let then = copy_then(CopyOp::ResetToBaseline, AfterCopy::Restart);
+        let model = p_model(
+            pinned(),
+            Baseline::Saved,
+            PersistentLife::Starting { token: T },
+        );
+        assert_eq!(
+            run(model, Event::ResetToBaseline),
+            (
+                Some(p_model(pinned(), Baseline::Saved, stopping(then))),
+                vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }]
+            )
+        );
+    }
+
+    #[test]
+    fn delete_on_a_stopped_browser_removes_it() {
+        let model = p_model(pinned(), Baseline::Saved, PersistentLife::Stopped);
+        assert_eq!(run(model, Event::Delete), (None, vec![Effect::RemoveDir]));
+    }
+
+    #[test]
+    fn delete_on_a_running_browser_stops_it_for_good() {
+        let effects = vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }];
+        assert_eq!(
+            run(p_model(pinned(), Baseline::Saved, ready()), Event::Delete),
+            (
+                Some(p_model(
+                    pinned(),
+                    Baseline::Saved,
+                    stopping(AfterStop::Delete)
+                )),
+                effects.clone()
+            )
+        );
+        assert_eq!(
+            run(e_model(pinned(), e_ready()), Event::Delete),
+            (
+                Some(e_model(pinned(), EphemeralLife::Stopping { token: T })),
+                effects
+            )
+        );
+    }
+
+    #[test]
+    fn delete_during_a_stop_or_a_copy_replaces_what_follows() {
+        let save = CopyOp::SaveBaseline;
+        for (from, to) in [
+            (
+                stopping(copy_then(save, AfterCopy::Restart)),
+                stopping(AfterStop::Delete),
+            ),
+            (stopping(AfterStop::Stay), stopping(AfterStop::Delete)),
+            (
+                copying(save, AfterCopy::Restart),
+                copying(save, AfterCopy::Delete),
+            ),
+        ] {
+            assert_eq!(
+                run(p_model(pinned(), Baseline::None, from), Event::Delete),
+                (Some(p_model(pinned(), Baseline::None, to)), vec![])
+            );
+        }
+    }
+
+    fn unlinked() -> Identity {
+        Identity {
+            origin_group: None,
+            ..pinned()
+        }
+    }
+
+    #[test]
+    fn origin_removed_on_a_stopped_browser_only_unlinks_it() {
+        let model = p_model(pinned(), Baseline::Saved, PersistentLife::Stopped);
+        assert_eq!(
+            run(model, Event::OriginRemoved),
+            (
+                Some(p_model(
+                    unlinked(),
+                    Baseline::Saved,
+                    PersistentLife::Stopped
+                )),
+                vec![Effect::WriteMeta]
+            )
+        );
+    }
+
+    #[test]
+    fn origin_removed_unlinks_a_running_persistent_browser_and_closes_it() {
+        assert_eq!(
+            run(
+                p_model(pinned(), Baseline::None, ready()),
+                Event::OriginRemoved
+            ),
+            (
+                Some(p_model(
+                    unlinked(),
+                    Baseline::None,
+                    stopping(AfterStop::Stay)
+                )),
+                vec![
+                    Effect::WriteMeta,
+                    Effect::UnpublishEndpoint,
+                    Effect::Stop { token: T }
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn origin_removed_during_a_save_unlinks_and_turns_restart_into_stay() {
+        let save = CopyOp::SaveBaseline;
+        for (from, to) in [
+            (
+                stopping(copy_then(save, AfterCopy::Restart)),
+                stopping(copy_then(save, AfterCopy::Stay)),
+            ),
+            (
+                copying(save, AfterCopy::Restart),
+                copying(save, AfterCopy::Stay),
+            ),
+        ] {
+            assert_eq!(
+                run(
+                    p_model(pinned(), Baseline::None, from),
+                    Event::OriginRemoved
+                ),
+                (
+                    Some(p_model(unlinked(), Baseline::None, to)),
+                    vec![Effect::WriteMeta]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn origin_removed_deletes_an_ephemeral_browser() {
+        assert_eq!(
+            run(e_model(pinned(), e_ready()), Event::OriginRemoved),
+            (
+                Some(e_model(pinned(), EphemeralLife::Stopping { token: T })),
+                vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }]
+            )
+        );
+    }
+
+    // --- phase 3: lifecycle coverage -----------------------------------------
+
+    /// Ephemeral 0..3; persistent 3 + 18 × baseline + life.
+    const STATES: usize = 3 + 2 * 18;
+    /// `CopyDone` counts twice, `Ok` and `Err`.
+    const EVENTS: usize = 14;
+
+    fn op_index(op: CopyOp) -> usize {
+        match op {
+            CopyOp::SaveBaseline => 0,
+            CopyOp::ResetToBaseline => 1,
+        }
+    }
+
+    fn after_copy_index(then: &AfterCopy) -> usize {
+        match then {
+            AfterCopy::Restart => 0,
+            AfterCopy::Stay => 1,
+            AfterCopy::Delete => 2,
+        }
+    }
+
+    fn after_stop_index(then: &AfterStop) -> usize {
+        match then {
+            AfterStop::Stay => 0,
+            AfterStop::Restart => 1,
+            AfterStop::Delete => 2,
+            AfterStop::Copy { op, then } => 3 + 3 * op_index(*op) + after_copy_index(then),
+        }
+    }
+
+    fn state_index(model: &BrowserModel) -> usize {
+        match model {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Starting { .. } => 0,
+                EphemeralLife::Ready { .. } => 1,
+                EphemeralLife::Stopping { .. } => 2,
+            },
+            BrowserModel::Persistent { baseline, life, .. } => {
+                let baseline = match baseline {
+                    Baseline::None => 0,
+                    Baseline::Saved => 18,
+                };
+                let life = match life {
+                    PersistentLife::Stopped => 0,
+                    PersistentLife::Starting { .. } => 1,
+                    PersistentLife::Ready { .. } => 2,
+                    PersistentLife::Stopping { then, .. } => 3 + after_stop_index(then),
+                    PersistentLife::Copying { op, then } => {
+                        12 + 3 * op_index(*op) + after_copy_index(then)
+                    }
+                };
+                3 + baseline + life
+            }
+        }
+    }
+
+    fn event_index(event: &Event) -> usize {
+        match event {
+            Event::Start => 0,
+            Event::Spawned { .. } => 1,
+            Event::SpawnFailed { .. } => 2,
+            Event::CdpReady { .. } => 3,
+            Event::CdpTimeout { .. } => 4,
+            Event::Died { .. } => 5,
+            Event::Stopped { .. } => 6,
+            Event::CopyDone { result } => match result {
+                Ok(()) => 7,
+                Err(CopyError(_)) => 8,
+            },
+            Event::Close => 9,
+            Event::SaveBaseline => 10,
+            Event::ResetToBaseline => 11,
+            Event::Delete => 12,
+            Event::OriginRemoved => 13,
+        }
+    }
+
+    const OPS: [CopyOp; 2] = [CopyOp::SaveBaseline, CopyOp::ResetToBaseline];
+    const AFTER_COPY: [AfterCopy; 3] = [AfterCopy::Restart, AfterCopy::Stay, AfterCopy::Delete];
+
+    fn every_after_stop() -> Vec<AfterStop> {
+        let mut all = vec![AfterStop::Stay, AfterStop::Restart, AfterStop::Delete];
+        for op in OPS {
+            for then in AFTER_COPY {
+                all.push(AfterStop::Copy { op, then });
+            }
+        }
+        all
+    }
+
+    fn endpoint(port: u16) -> CdpEndpoint {
+        CdpEndpoint {
+            port,
+            browser_ws_path: format!("/devtools/browser/{port}"),
+        }
+    }
+
+    /// One model per state index, each with a token of its own.
+    fn samples(id: &Identity, tokens: &mut TokenSource) -> Vec<BrowserModel> {
+        let ephemeral = |life| BrowserModel::Ephemeral {
+            id: id.clone(),
+            life,
+        };
+        let mut all = vec![
+            ephemeral(EphemeralLife::Starting {
+                token: tokens.next(),
+            }),
+            ephemeral(EphemeralLife::Ready {
+                token: tokens.next(),
+                endpoint: endpoint(9222),
+            }),
+            ephemeral(EphemeralLife::Stopping {
+                token: tokens.next(),
+            }),
+        ];
+        for baseline in [Baseline::None, Baseline::Saved] {
+            let mut lives = vec![
+                PersistentLife::Stopped,
+                PersistentLife::Starting {
+                    token: tokens.next(),
+                },
+                PersistentLife::Ready {
+                    token: tokens.next(),
+                    endpoint: endpoint(9222),
+                },
+            ];
+            for then in every_after_stop() {
+                lives.push(PersistentLife::Stopping {
+                    token: tokens.next(),
+                    then,
+                });
+            }
+            for op in OPS {
+                for then in AFTER_COPY {
+                    lives.push(PersistentLife::Copying { op, then });
+                }
+            }
+            for life in lives {
+                all.push(BrowserModel::Persistent {
+                    id: id.clone(),
+                    baseline,
+                    life,
+                });
+            }
+        }
+        all
+    }
+
+    /// Every event, with `token` in the token events.
+    fn events(token: Token) -> Vec<Event> {
+        vec![
+            Event::Start,
+            Event::Spawned {
+                token,
+                binary: "chromium".into(),
+            },
+            Event::Spawned {
+                token,
+                binary: "google-chrome".into(),
+            },
+            Event::SpawnFailed {
+                token,
+                error: "no binary".into(),
+            },
+            Event::CdpReady {
+                token,
+                endpoint: endpoint(9333),
+            },
+            Event::CdpTimeout { token },
+            Event::Died { token },
+            Event::Stopped { token },
+            Event::CopyDone { result: Ok(()) },
+            Event::CopyDone {
+                result: Err(CopyError("disk full".into())),
+            },
+            Event::Close,
+            Event::SaveBaseline,
+            Event::ResetToBaseline,
+            Event::Delete,
+            Event::OriginRemoved,
+        ]
+    }
+
+    fn model_token(model: &BrowserModel) -> Option<Token> {
+        match model {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Starting { token }
+                | EphemeralLife::Ready { token, .. }
+                | EphemeralLife::Stopping { token } => Some(*token),
+            },
+            BrowserModel::Persistent { life, .. } => match life {
+                PersistentLife::Starting { token }
+                | PersistentLife::Ready { token, .. }
+                | PersistentLife::Stopping { token, .. } => Some(*token),
+                PersistentLife::Stopped | PersistentLife::Copying { .. } => None,
+            },
+        }
+    }
+
+    fn event_token(event: &Event) -> Option<Token> {
+        match event {
+            Event::Spawned { token, .. }
+            | Event::SpawnFailed { token, .. }
+            | Event::CdpReady { token, .. }
+            | Event::CdpTimeout { token }
+            | Event::Died { token }
+            | Event::Stopped { token } => Some(*token),
+            Event::Start
+            | Event::CopyDone { .. }
+            | Event::Close
+            | Event::SaveBaseline
+            | Event::ResetToBaseline
+            | Event::Delete
+            | Event::OriginRemoved => None,
+        }
+    }
+
+    type Outcome = (Option<BrowserModel>, Vec<Effect>);
+
+    /// The transition tables of the spec, column by column (state first,
+    /// then event), written from the tables and not from `step`. `None`: the
+    /// cell is `—`. `fresh` is the token a `Spawn` must carry.
+    fn expected(model: &BrowserModel, event: &Event, fresh: Token) -> Outcome {
+        let unchanged = (Some(model.clone()), Vec::new());
+        if let Some(token) = event_token(event)
+            && model_token(model) != Some(token)
+        {
+            return unchanged;
+        }
+        let cell = match model.clone() {
+            BrowserModel::Ephemeral { id, life } => expected_ephemeral(id, life, event),
+            BrowserModel::Persistent { id, baseline, life } => {
+                expected_persistent(id, baseline, life, event, fresh)
+            }
+        };
+        cell.unwrap_or(unchanged)
+    }
+
+    fn eph(id: Identity, life: EphemeralLife) -> Option<BrowserModel> {
+        Some(BrowserModel::Ephemeral { id, life })
+    }
+
+    fn per(id: Identity, baseline: Baseline, life: PersistentLife) -> Option<BrowserModel> {
+        Some(BrowserModel::Persistent { id, baseline, life })
+    }
+
+    /// `Spawned` in `Starting`: the new identity and its effects.
+    fn record_binary(mut id: Identity, binary: &str) -> (Identity, Vec<Effect>) {
+        let effects = match id.binary.as_deref() {
+            None => vec![Effect::WriteMeta],
+            Some(pinned) if pinned == binary => vec![],
+            Some(pinned) => vec![
+                Effect::WriteMeta,
+                Effect::Notice(Notice::BinaryChanged {
+                    from: pinned.into(),
+                    to: binary.into(),
+                }),
+            ],
+        };
+        id.binary = Some(binary.into());
+        (id, effects)
+    }
+
+    // The `—` cells are the fallback arm here: the expectation is test code,
+    // outside the lifecycle region, and `event_index` keeps it exhaustive.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn expected_ephemeral(id: Identity, life: EphemeralLife, event: &Event) -> Option<Outcome> {
+        let stopping = |id: Identity, token| {
+            (
+                eph(id, EphemeralLife::Stopping { token }),
+                vec![Effect::UnpublishEndpoint, Effect::Stop { token }],
+            )
+        };
+        // `Ready` behaves as `Starting` for these events.
+        let starting_or_ready = |id: Identity, token: Token| match event {
+            Event::Died { .. } => Some((None, vec![Effect::UnpublishEndpoint, Effect::RemoveDir])),
+            Event::Close | Event::Delete | Event::OriginRemoved => Some(stopping(id, token)),
+            Event::SaveBaseline => Some((
+                per(
+                    id,
+                    Baseline::None,
+                    PersistentLife::Stopping {
+                        token,
+                        then: AfterStop::Copy {
+                            op: CopyOp::SaveBaseline,
+                            then: AfterCopy::Restart,
+                        },
+                    },
+                ),
+                vec![
+                    Effect::WriteMeta,
+                    Effect::UnpublishEndpoint,
+                    Effect::Stop { token },
+                ],
+            )),
+            _ => None,
+        };
+        match (life, event) {
+            (EphemeralLife::Starting { token }, Event::Spawned { binary, .. }) => {
+                let (id, effects) = record_binary(id, binary);
+                Some((eph(id, EphemeralLife::Starting { token }), effects))
+            }
+            (EphemeralLife::Starting { .. }, Event::SpawnFailed { error, .. }) => Some((
+                None,
+                vec![
+                    Effect::RemoveDir,
+                    Effect::Notice(Notice::SpawnFailed(error.clone())),
+                ],
+            )),
+            (EphemeralLife::Starting { token }, Event::CdpReady { endpoint, .. }) => {
+                let id = Identity {
+                    port: Some(endpoint.port),
+                    ..id
+                };
+                let life = EphemeralLife::Ready {
+                    token,
+                    endpoint: endpoint.clone(),
+                };
+                Some((eph(id, life), vec![Effect::PublishEndpoint]))
+            }
+            (EphemeralLife::Starting { token }, Event::CdpTimeout { .. }) => {
+                let id = Identity { port: None, ..id };
+                Some((
+                    eph(id, EphemeralLife::Stopping { token }),
+                    vec![Effect::Stop { token }, Effect::Notice(Notice::CdpTimeout)],
+                ))
+            }
+            (EphemeralLife::Starting { token }, _) | (EphemeralLife::Ready { token, .. }, _) => {
+                starting_or_ready(id, token)
+            }
+            (EphemeralLife::Stopping { .. }, Event::Stopped { .. }) => {
+                Some((None, vec![Effect::RemoveDir]))
+            }
+            (EphemeralLife::Stopping { .. }, _) => None,
+        }
+    }
+
+    // The `—` cells are the fallback arm here: the expectation is test code,
+    // outside the lifecycle region, and `event_index` keeps it exhaustive.
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn expected_persistent(
+        id: Identity,
+        baseline: Baseline,
+        life: PersistentLife,
+        event: &Event,
+        fresh: Token,
+    ) -> Option<Outcome> {
+        let spawn = |id: &Identity| Effect::Spawn {
+            token: fresh,
+            port: id.port,
+            binary: id.binary.clone(),
+        };
+        let unlinked = |id: &Identity| Identity {
+            origin_group: None,
+            ..id.clone()
+        };
+        let stop_into = |id: Identity, token, then, mut effects: Vec<Effect>| {
+            effects.extend([Effect::UnpublishEndpoint, Effect::Stop { token }]);
+            (
+                per(id, baseline, PersistentLife::Stopping { token, then }),
+                effects,
+            )
+        };
+        let save_then = |then| AfterStop::Copy {
+            op: CopyOp::SaveBaseline,
+            then,
+        };
+        match life {
+            PersistentLife::Stopped => match event {
+                Event::Start => Some((
+                    per(
+                        id.clone(),
+                        baseline,
+                        PersistentLife::Starting { token: fresh },
+                    ),
+                    vec![spawn(&id)],
+                )),
+                Event::SaveBaseline => Some((
+                    per(
+                        id,
+                        baseline,
+                        PersistentLife::Copying {
+                            op: CopyOp::SaveBaseline,
+                            then: AfterCopy::Stay,
+                        },
+                    ),
+                    vec![Effect::Copy(CopyOp::SaveBaseline)],
+                )),
+                Event::ResetToBaseline if baseline == Baseline::Saved => Some((
+                    per(
+                        id,
+                        baseline,
+                        PersistentLife::Copying {
+                            op: CopyOp::ResetToBaseline,
+                            then: AfterCopy::Stay,
+                        },
+                    ),
+                    vec![Effect::Copy(CopyOp::ResetToBaseline)],
+                )),
+                Event::Delete => Some((None, vec![Effect::RemoveDir])),
+                Event::OriginRemoved => Some((
+                    per(unlinked(&id), baseline, PersistentLife::Stopped),
+                    vec![Effect::WriteMeta],
+                )),
+                _ => None,
+            },
+            PersistentLife::Starting { token } | PersistentLife::Ready { token, .. } => {
+                let was_starting = is_starting_life(&life);
+                match event {
+                    Event::Spawned { binary, .. } if was_starting => {
+                        let (id, effects) = record_binary(id, binary);
+                        Some((
+                            per(id, baseline, PersistentLife::Starting { token }),
+                            effects,
+                        ))
+                    }
+                    Event::SpawnFailed { error, .. } if was_starting => Some((
+                        per(id, baseline, PersistentLife::Stopped),
+                        vec![Effect::Notice(Notice::SpawnFailed(error.clone()))],
+                    )),
+                    Event::CdpReady { endpoint, .. } if was_starting => Some((
+                        per(
+                            Identity {
+                                port: Some(endpoint.port),
+                                ..id
+                            },
+                            baseline,
+                            PersistentLife::Ready {
+                                token,
+                                endpoint: endpoint.clone(),
+                            },
+                        ),
+                        vec![Effect::PublishEndpoint],
+                    )),
+                    Event::CdpTimeout { .. } if was_starting => Some((
+                        per(
+                            Identity { port: None, ..id },
+                            baseline,
+                            PersistentLife::Stopping {
+                                token,
+                                then: AfterStop::Stay,
+                            },
+                        ),
+                        vec![Effect::Stop { token }, Effect::Notice(Notice::CdpTimeout)],
+                    )),
+                    Event::Died { .. } => Some((
+                        per(id, baseline, PersistentLife::Stopped),
+                        vec![Effect::UnpublishEndpoint],
+                    )),
+                    Event::Close => Some(stop_into(id, token, AfterStop::Stay, vec![])),
+                    Event::SaveBaseline => {
+                        Some(stop_into(id, token, save_then(AfterCopy::Restart), vec![]))
+                    }
+                    Event::ResetToBaseline if baseline == Baseline::Saved => Some(stop_into(
+                        id,
+                        token,
+                        AfterStop::Copy {
+                            op: CopyOp::ResetToBaseline,
+                            then: AfterCopy::Restart,
+                        },
+                        vec![],
+                    )),
+                    Event::Delete => Some(stop_into(id, token, AfterStop::Delete, vec![])),
+                    Event::OriginRemoved => Some(stop_into(
+                        unlinked(&id),
+                        token,
+                        AfterStop::Stay,
+                        vec![Effect::WriteMeta],
+                    )),
+                    _ => None,
+                }
+            }
+            PersistentLife::Stopping { token, then } => {
+                let stopping =
+                    |id, then| per(id, baseline, PersistentLife::Stopping { token, then });
+                let closed = match &then {
+                    AfterStop::Restart => AfterStop::Stay,
+                    AfterStop::Copy {
+                        op,
+                        then: AfterCopy::Restart,
+                    } => AfterStop::Copy {
+                        op: *op,
+                        then: AfterCopy::Stay,
+                    },
+                    _ => then.clone(),
+                };
+                match event {
+                    Event::Start => match &then {
+                        AfterStop::Stay => Some((stopping(id, AfterStop::Restart), vec![])),
+                        AfterStop::Copy {
+                            op,
+                            then: AfterCopy::Stay,
+                        } => Some((
+                            stopping(
+                                id,
+                                AfterStop::Copy {
+                                    op: *op,
+                                    then: AfterCopy::Restart,
+                                },
+                            ),
+                            vec![],
+                        )),
+                        _ => None,
+                    },
+                    Event::Stopped { .. } => Some(match then {
+                        AfterStop::Stay => (per(id, baseline, PersistentLife::Stopped), vec![]),
+                        AfterStop::Restart => (
+                            per(
+                                id.clone(),
+                                baseline,
+                                PersistentLife::Starting { token: fresh },
+                            ),
+                            vec![spawn(&id)],
+                        ),
+                        AfterStop::Delete => (None, vec![Effect::RemoveDir]),
+                        AfterStop::Copy { op, then } => (
+                            per(id, baseline, PersistentLife::Copying { op, then }),
+                            vec![Effect::Copy(op)],
+                        ),
+                    }),
+                    Event::Close => Some((stopping(id, closed), vec![])),
+                    Event::Delete => Some((stopping(id, AfterStop::Delete), vec![])),
+                    Event::OriginRemoved => {
+                        Some((stopping(unlinked(&id), closed), vec![Effect::WriteMeta]))
+                    }
+                    _ => None,
+                }
+            }
+            PersistentLife::Copying { op, then } => {
+                let copying =
+                    |id, baseline, then| per(id, baseline, PersistentLife::Copying { op, then });
+                let closed = match then {
+                    AfterCopy::Restart => AfterCopy::Stay,
+                    AfterCopy::Stay | AfterCopy::Delete => then.clone(),
+                };
+                match event {
+                    Event::Start => match then {
+                        AfterCopy::Stay => {
+                            Some((copying(id, baseline, AfterCopy::Restart), vec![]))
+                        }
+                        _ => None,
+                    },
+                    Event::CopyDone { result } => {
+                        let saved = result.is_ok() && op == CopyOp::SaveBaseline;
+                        let new_baseline = if saved { Baseline::Saved } else { baseline };
+                        let mut effects = Vec::new();
+                        if saved && then != AfterCopy::Delete {
+                            effects.push(Effect::WriteMeta);
+                        }
+                        if let Err(CopyError(error)) = result
+                            && then != AfterCopy::Delete
+                        {
+                            effects.push(Effect::Notice(Notice::CopyFailed {
+                                op,
+                                error: error.clone(),
+                            }));
+                        }
+                        Some(match then {
+                            AfterCopy::Restart => {
+                                effects.push(spawn(&id));
+                                (
+                                    per(
+                                        id,
+                                        new_baseline,
+                                        PersistentLife::Starting { token: fresh },
+                                    ),
+                                    effects,
+                                )
+                            }
+                            AfterCopy::Stay => {
+                                (per(id, new_baseline, PersistentLife::Stopped), effects)
+                            }
+                            AfterCopy::Delete => (None, vec![Effect::RemoveDir]),
+                        })
+                    }
+                    Event::Close => Some((copying(id, baseline, closed), vec![])),
+                    Event::Delete => Some((copying(id, baseline, AfterCopy::Delete), vec![])),
+                    Event::OriginRemoved => Some((
+                        copying(unlinked(&id), baseline, closed),
+                        vec![Effect::WriteMeta],
+                    )),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn is_starting_life(life: &PersistentLife) -> bool {
+        matches!(life, PersistentLife::Starting { .. })
+    }
+
+    fn is_persistent(model: &BrowserModel) -> bool {
+        matches!(model, BrowserModel::Persistent { .. })
+    }
+
+    fn baseline_of(model: &BrowserModel) -> Option<Baseline> {
+        match model {
+            BrowserModel::Persistent { baseline, .. } => Some(*baseline),
+            BrowserModel::Ephemeral { .. } => None,
+        }
+    }
+
+    /// The representable state no step produces from a reachable one.
+    fn resets_without_baseline(model: &BrowserModel) -> bool {
+        matches!(
+            model,
+            BrowserModel::Persistent {
+                baseline: Baseline::None,
+                life: PersistentLife::Copying {
+                    op: CopyOp::ResetToBaseline,
+                    ..
+                } | PersistentLife::Stopping {
+                    then: AfterStop::Copy {
+                        op: CopyOp::ResetToBaseline,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
+    fn is_starting(model: &BrowserModel) -> Option<Token> {
+        match model {
+            BrowserModel::Ephemeral {
+                life: EphemeralLife::Starting { token },
+                ..
+            }
+            | BrowserModel::Persistent {
+                life: PersistentLife::Starting { token },
+                ..
+            } => Some(*token),
+            BrowserModel::Ephemeral { .. } | BrowserModel::Persistent { .. } => None,
+        }
+    }
+
+    fn is_stopping(model: &BrowserModel) -> Option<Token> {
+        match model {
+            BrowserModel::Ephemeral {
+                life: EphemeralLife::Stopping { token },
+                ..
+            }
+            | BrowserModel::Persistent {
+                life: PersistentLife::Stopping { token, .. },
+                ..
+            } => Some(*token),
+            BrowserModel::Ephemeral { .. } | BrowserModel::Persistent { .. } => None,
+        }
+    }
+
+    fn copying_op(model: &BrowserModel) -> Option<CopyOp> {
+        match model {
+            BrowserModel::Persistent {
+                life: PersistentLife::Copying { op, .. },
+                ..
+            } => Some(*op),
+            BrowserModel::Ephemeral { .. } | BrowserModel::Persistent { .. } => None,
+        }
+    }
+
+    /// The invariants of "Coverage test" that hold for one step.
+    fn check_step(
+        before: &BrowserModel,
+        event: &Event,
+        after: &Option<BrowserModel>,
+        effects: &[Effect],
+        seen: &mut std::collections::HashSet<Token>,
+    ) {
+        let what = format!("{before:?} + {event:?} -> {after:?} {effects:?}");
+        for effect in effects {
+            match effect {
+                Effect::Spawn {
+                    token,
+                    port,
+                    binary,
+                } => {
+                    let after = after.as_ref().expect(&what);
+                    assert_eq!(is_starting(after), Some(*token), "{what}");
+                    assert!(seen.insert(*token), "spawn token reused: {what}");
+                    assert_eq!(port, &after.id().port, "{what}");
+                    assert_eq!(binary, &after.id().binary, "{what}");
+                }
+                Effect::Stop { token } => {
+                    let after = after.as_ref().expect(&what);
+                    assert_eq!(is_stopping(after), Some(*token), "{what}");
+                    assert_eq!(is_stopping(before), None, "{what}");
+                }
+                Effect::Copy(op) => {
+                    let after = after.as_ref().expect(&what);
+                    assert_eq!(copying_op(after), Some(*op), "{what}");
+                    assert_eq!(copying_op(before), None, "{what}");
+                    if !resets_without_baseline(before) {
+                        assert!(
+                            !(*op == CopyOp::ResetToBaseline
+                                && baseline_of(after) == Some(Baseline::None)),
+                            "{what}"
+                        );
+                    }
+                }
+                Effect::RemoveDir
+                | Effect::WriteMeta
+                | Effect::PublishEndpoint
+                | Effect::UnpublishEndpoint
+                | Effect::Notice(_) => {}
+            }
+        }
+        let removes = effects.iter().filter(|e| **e == Effect::RemoveDir).count();
+        assert_eq!(removes, usize::from(after.is_none()), "{what}");
+        if after.is_none() && is_persistent(before) {
+            assert!(*event == Event::Delete || doomed_by_spec(before), "{what}");
+        }
+        if let Some(after) = after {
+            if !resets_without_baseline(before) {
+                assert!(!resets_without_baseline(after), "{what}");
+            }
+            match (is_persistent(before), is_persistent(after)) {
+                (true, false) => panic!("persistent became ephemeral: {what}"),
+                (false, true) => {
+                    assert_eq!(*event, Event::SaveBaseline, "{what}");
+                    assert!(is_stopping(after).is_some(), "{what}");
+                    assert_eq!(before.id(), after.id(), "{what}");
+                    assert_eq!(model_token(before), model_token(after), "{what}");
+                    assert_eq!(effects.first(), Some(&Effect::WriteMeta), "{what}");
+                }
+                (false, false) | (true, true) => {}
+            }
+            let (from, to) = (baseline_of(before), baseline_of(after));
+            if from.is_some() && from != to {
+                assert_eq!(to, Some(Baseline::Saved), "{what}");
+                assert_eq!(copying_op(before), Some(CopyOp::SaveBaseline), "{what}");
+                assert_eq!(*event, Event::CopyDone { result: Ok(()) }, "{what}");
+            }
+        }
+    }
+
+    /// The spec's doomed set, written out for the coverage test.
+    fn doomed_by_spec(model: &BrowserModel) -> bool {
+        matches!(
+            model,
+            BrowserModel::Ephemeral {
+                life: EphemeralLife::Stopping { .. },
+                ..
+            } | BrowserModel::Persistent {
+                life: PersistentLife::Stopping {
+                    then: AfterStop::Delete
+                        | AfterStop::Copy {
+                            then: AfterCopy::Delete,
+                            ..
+                        },
+                    ..
+                } | PersistentLife::Copying {
+                    then: AfterCopy::Delete,
+                    ..
+                },
+                ..
+            }
+        )
+    }
+
+    #[test]
+    fn step_follows_the_transition_tables_for_every_state_and_event() {
+        let identities = [
+            Identity {
+                binary: None,
+                port: None,
+                ..identity()
+            },
+            Identity {
+                port: Some(9222),
+                ..identity()
+            },
+        ];
+        let mut tokens = TokenSource::new();
+        let mut seen = std::collections::HashSet::new();
+        for id in &identities {
+            let states = samples(id, &mut tokens);
+            let mut indices: Vec<usize> = states.iter().map(state_index).collect();
+            indices.sort_unstable();
+            assert_eq!(indices, (0..STATES).collect::<Vec<_>>());
+            let mut covered: Vec<usize> = events(tokens.next()).iter().map(event_index).collect();
+            covered.dedup();
+            assert_eq!(covered, (0..EVENTS).collect::<Vec<_>>());
+            for state in &states {
+                seen.extend(model_token(state));
+                let current = model_token(state).unwrap_or_else(|| tokens.next());
+                let stale = tokens.next();
+                let stale_events = events(stale)
+                    .into_iter()
+                    .filter(|e| event_token(e).is_some());
+                for event in events(current).into_iter().chain(stale_events) {
+                    let fresh = Token(tokens.next);
+                    let want = expected(state, &event, fresh);
+                    let got = state.clone().step(event.clone(), &mut tokens);
+                    assert_eq!(got, want, "{state:?} + {event:?}");
+                    check_step(state, &event, &got.0, &got.1, &mut seen);
+                    if event_token(&event) == Some(stale) {
+                        assert_eq!(got, (Some(state.clone()), vec![]), "stale {event:?}");
+                    }
+                }
+            }
+        }
     }
 
     // --- phase 3: copies -----------------------------------------------------
