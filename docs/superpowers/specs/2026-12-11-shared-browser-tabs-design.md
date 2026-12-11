@@ -1096,8 +1096,8 @@ by name.
     '<name>' is starting; run "kabelsalat browser <sel>" again for its
     endpoint` and `kabelsalat: starting browser '<name>'; …`. The quoted
     name is `display_name` (so `browser 1234abcd` for an empty name); the
-    command repeats the selector the caller typed, which always resolves.
-    The failures (not found, ambiguous, being deleted) have no prefix, like
+    command repeats the selector the caller typed, which always resolves,
+    shell-quoted where needed (30). The failures (not found, ambiguous, being deleted) have no prefix, like
     the group failures. `resolve_failure` delegates to
     `unmatched(selector, err, what, list_hint)`.
 21. **Parsing.** `browser list -g x` gives the `--group` clash, not "browser
@@ -1152,3 +1152,8 @@ by name.
     when it was saved `browser_open` and a start for it is queued, hidden
     for every other group. The saved open groups are passed in; a group
     saved closed stays hidden even when a listed browser serves it.
+30. **The poll hint quotes its selector.** `cli::shell_quote` leaves a
+    selector of ASCII letters, digits and `-_./:,+@%=` alone and puts
+    anything else in single quotes, each `'` written `'\''`, so the hint's
+    command runs as shown: `kabelsalat browser "web 2"` hints `run
+    "kabelsalat browser 'web 2'" again for its endpoint`.

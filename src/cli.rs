@@ -991,6 +991,18 @@ impl Outcome {
     }
 }
 
+/// `word` as one shell word: unchanged when every character is in a safe
+/// set (ASCII letters, digits and `-_./:,+@%=`), else in single quotes with
+/// each `'` written `'\''`. Pure.
+fn shell_quote(word: &str) -> String {
+    let safe = |c: char| c.is_ascii_alphanumeric() || "-_./:,+@%=".contains(c);
+    if !word.is_empty() && word.chars().all(safe) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
 /// Decide what an invocation does, given the live snapshot and the calling
 /// process's working directory. Pure: the caller performs the printing and
 /// the spawning.
@@ -1099,7 +1111,11 @@ pub fn dispatch(cli: &Cli, snapshot: &Snapshot, caller_cwd: &Path) -> Outcome {
             // No wait here: the answer to a browser on its way is a hint and
             // an empty stdout, and the caller polls until stdout is not empty.
             // Only `Stopped` sends a start, so polling never sends a second.
-            let poll = format!("run \"kabelsalat browser {selector}\" again for its endpoint");
+            // Quoted so that the command runs as shown, also for `web 2`.
+            let poll = format!(
+                "run \"kabelsalat browser {}\" again for its endpoint",
+                shell_quote(selector)
+            );
             match &target.run {
                 BrowserRun::Ready(url) => Outcome::ok(format!("{url}\n")),
                 BrowserRun::Coming => Outcome {
@@ -2388,6 +2404,36 @@ mod tests {
                 uuid: "b-555".into()
             })
         );
+    }
+
+    #[test]
+    fn the_poll_hint_quotes_a_selector_with_a_space() {
+        let mut snapshot = browser_snapshot();
+        snapshot
+            .browsers
+            .push(info("b-888", "web 2", None, true, BrowserRun::Coming));
+        let out = dispatch(&named("web 2"), &snapshot, Path::new("/w"));
+        assert_eq!(
+            out.stderr,
+            "kabelsalat: browser 'web 2' is starting; run \"kabelsalat browser 'web 2'\" again for its endpoint\n"
+        );
+    }
+
+    #[test]
+    fn shell_quote_leaves_a_safe_word_alone() {
+        assert_eq!(shell_quote("web"), "web");
+        assert_eq!(shell_quote("b-555"), "b-555");
+        assert_eq!(shell_quote("a_b.c/d:e,f+g@h%i=j"), "a_b.c/d:e,f+g@h%i=j");
+    }
+
+    #[test]
+    fn shell_quote_single_quotes_anything_else() {
+        assert_eq!(shell_quote("web 2"), "'web 2'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("$HOME"), "'$HOME'");
+        assert_eq!(shell_quote("a\"b"), "'a\"b'");
+        assert_eq!(shell_quote("über"), "'über'");
+        assert_eq!(shell_quote(""), "''");
     }
 
     #[test]
