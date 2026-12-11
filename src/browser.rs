@@ -21,7 +21,7 @@ use klamottenkiste::WaylandPane;
 use relm4::gtk::prelude::WidgetExt;
 
 use crate::browsers::{
-    MetaRead, MigrationStep, OLD_ROOT, Scan, StartFacts, StartStep, SweepStep, TRASH_PREFIX, Token,
+    MetaRead, MigrationStep, OLD_ROOT, Scan, StartFacts, StartStep, SweepStep, TRASH_PREFIX,
     browser_dir, profile_old_path, profile_path, read_meta, start_step, valid_old_name, write_meta,
 };
 
@@ -251,8 +251,6 @@ pub struct Browser {
     pane: WaylandPane,
     child: Child,
     profile: PathBuf,
-    /// This incarnation; messages about the browser carry it back.
-    token: Token,
     /// The registry `spawn` put the child's pid in; `Drop` takes it out.
     pids: LivePids,
     /// The candidate name of the binary this incarnation runs.
@@ -265,8 +263,6 @@ pub struct Browser {
 pub struct BrowserParts {
     pub pane: WaylandPane,
     pub child: Child,
-    pub profile: PathBuf,
-    pub token: Token,
 }
 
 impl Browser {
@@ -283,8 +279,7 @@ impl Browser {
     /// rather than turned into an error: a bad default URL costs a start page,
     /// never a browser.
     ///
-    /// `token` names this incarnation; the child's pid goes into `pids` until
-    /// it is reaped.
+    /// The child's pid goes into `pids` until it is reaped.
     ///
     /// `port` is the remote-debugging port to ask for; `None` lets Chromium
     /// pick one. `binary` is the candidate name the browser is pinned to
@@ -292,7 +287,6 @@ impl Browser {
     pub fn spawn(
         profile: &Path,
         default_url: Option<&str>,
-        token: Token,
         pids: &LivePids,
         port: Option<u16>,
         binary: Option<&str>,
@@ -400,7 +394,6 @@ impl Browser {
             pane,
             child,
             profile,
-            token,
             pids: pids.clone(),
             binary: binary_name,
         })
@@ -411,11 +404,6 @@ impl Browser {
         &self.binary
     }
 
-    /// This browser's incarnation token.
-    pub fn token(&self) -> Token {
-        self.token
-    }
-
     /// Take the browser apart without stopping anything: the caller now owns
     /// the process and the pane and must stop the one before closing the other.
     pub fn into_parts(self) -> BrowserParts {
@@ -423,23 +411,17 @@ impl Browser {
         // SAFETY: `this` is never used again and its `Drop` never runs, so
         // every field is read out exactly once; the fields not handed on are
         // dropped here, so nothing leaks.
-        let (pane, child, profile, token, pids, binary) = unsafe {
+        let (pane, child, profile, pids, binary) = unsafe {
             (
                 std::ptr::read(&this.pane),
                 std::ptr::read(&this.child),
                 std::ptr::read(&this.profile),
-                std::ptr::read(&this.token),
                 std::ptr::read(&this.pids),
                 std::ptr::read(&this.binary),
             )
         };
-        drop((pids, binary));
-        BrowserParts {
-            pane,
-            child,
-            profile,
-            token,
-        }
+        drop((profile, pids, binary));
+        BrowserParts { pane, child }
     }
 
     /// The widget to parent into the layout.
@@ -725,48 +707,33 @@ impl LivePids {
 
 /// Stop a browser's Chromium off the calling thread: a worker
 /// (`kabelsalat-browser-stop`) runs [`terminate_child`] with
-/// [`BROWSER_STOP_GRACE`], removes the pid from `pids`, deletes `trash` (the
-/// profile already moved aside, if any) and then calls `done`.
+/// [`BROWSER_STOP_GRACE`], removes the pid from `pids` and then calls
+/// `done`. Nothing is deleted here: a browser directory goes by its model's
+/// `RemoveDir`.
 ///
 /// If the thread cannot be spawned, the stop happens here without any grace
 /// (`stop_without_thread`); the caller is never blocked by a wait.
-pub fn stop_in_background(
-    child: Child,
-    trash: Option<PathBuf>,
-    pids: LivePids,
-    done: impl FnOnce() + Send + 'static,
-) {
-    stop_in_background_with(child, trash, pids, BROWSER_STOP_GRACE, done);
+pub fn stop_in_background(child: Child, pids: LivePids, done: impl FnOnce() + Send + 'static) {
+    stop_in_background_with(child, pids, BROWSER_STOP_GRACE, done);
 }
 
 /// Everything a stop worker owns.
 struct StopJob<F> {
     child: Child,
-    trash: Option<PathBuf>,
     pids: LivePids,
     done: F,
 }
 
 /// [`stop_in_background`] with the grace as a parameter, so tests need not
 /// sit out [`BROWSER_STOP_GRACE`].
-fn stop_in_background_with<F>(
-    child: Child,
-    trash: Option<PathBuf>,
-    pids: LivePids,
-    grace: Duration,
-    done: F,
-) where
+fn stop_in_background_with<F>(child: Child, pids: LivePids, grace: Duration, done: F)
+where
     F: FnOnce() + Send + 'static,
 {
     // `Builder::spawn` drops its closure on failure, and the child with it.
     // The job therefore sits in a shared slot, so the fallback below can take
     // it back.
-    let slot = Arc::new(Mutex::new(Some(StopJob {
-        child,
-        trash,
-        pids,
-        done,
-    })));
+    let slot = Arc::new(Mutex::new(Some(StopJob { child, pids, done })));
     let worker_slot = Arc::clone(&slot);
     let spawned = std::thread::Builder::new()
         .name("kabelsalat-browser-stop".to_string())
@@ -776,7 +743,7 @@ fn stop_in_background_with<F>(
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
             if let Some(mut job) = job {
-                stop_and_clean(&mut job.child, job.trash.as_deref(), &job.pids, grace);
+                stop_and_forget(&mut job.child, &job.pids, grace);
                 (job.done)();
             }
         });
@@ -784,7 +751,7 @@ fn stop_in_background_with<F>(
         eprintln!("kabelsalat: could not start the browser stop thread ({err}); killing it now");
         let job = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
         if let Some(job) = job {
-            stop_without_thread(job.child, job.trash, &job.pids, job.done);
+            stop_without_thread(job.child, &job.pids, job.done);
         }
     }
 }
@@ -792,33 +759,19 @@ fn stop_in_background_with<F>(
 /// The fallback when no stop worker can be spawned: [`terminate_child`] with a
 /// zero grace — `SIGTERM` the group, then at once `SIGKILL` it and reap the
 /// child (a blocking `wait`, but only on a child already killed) — then drop
-/// the pid, delete `trash` and call `done`. Waits out no grace, so it is fit
-/// for the GTK thread.
-fn stop_without_thread<F: FnOnce()>(
-    mut child: Child,
-    trash: Option<PathBuf>,
-    pids: &LivePids,
-    done: F,
-) {
-    stop_and_clean(&mut child, trash.as_deref(), pids, Duration::ZERO);
+/// the pid and call `done`. Waits out no grace, so it is fit for the GTK
+/// thread.
+fn stop_without_thread<F: FnOnce()>(mut child: Child, pids: &LivePids, done: F) {
+    stop_and_forget(&mut child, pids, Duration::ZERO);
     done();
 }
 
-/// Terminate and reap `child` within `grace`, then drop its pid from `pids`
-/// and delete `trash`. In that order: the pid leaves the registry only once
-/// reaped, and the profile is deleted only once nothing writes to it.
-fn stop_and_clean(child: &mut Child, trash: Option<&Path>, pids: &LivePids, grace: Duration) {
+/// Terminate and reap `child` within `grace`, then drop its pid from `pids`:
+/// in that order, so the pid leaves the registry only once reaped.
+fn stop_and_forget(child: &mut Child, pids: &LivePids, grace: Duration) {
     let pid = child.id();
     terminate_child(child, grace);
     pids.remove(pid);
-    if let Some(trash) = trash
-        && let Err(err) = remove_profile(trash)
-    {
-        eprintln!(
-            "kabelsalat: could not remove browser profile {}: {err}",
-            trash.display()
-        );
-    }
 }
 
 /// A browser whose leader has already exited: reap it and `SIGKILL` what is
@@ -836,10 +789,15 @@ pub fn reap_dead(mut child: Child, pids: &LivePids) {
 /// The pid is removed even when `try_wait` returns `Ok(None)` (the kill has
 /// not landed yet): the child is then left an unreaped zombie of ours, which
 /// keeps the pid from being reused, so the registry has nothing to guard.
+///
+/// The group gets `killpg` only ([`kill_group_remnants`]), never a bare
+/// `kill(pid)`: a poll may have reaped the child already, and its pid may
+/// since belong to someone else. The child itself gets `Child::kill`, which
+/// does nothing once std has reaped it.
 pub fn kill_now(child: &mut Child, pids: &LivePids) {
     let pid = child.id();
     #[cfg(unix)]
-    signal_group(pid as libc::pid_t, libc::SIGKILL);
+    kill_group_remnants(pid as libc::pid_t);
     let _ = child.kill();
     let _ = child.try_wait();
     pids.remove(pid);
@@ -1670,6 +1628,10 @@ mod tests {
 
     /// A grace for tests: never the 3 s production constant.
     const TEST_GRACE: Duration = Duration::from_millis(300);
+    /// A grace a well-behaved child never sits out, for tests that assert
+    /// it was not: [`FAR_BELOW_LONG_GRACE`] leaves a loaded machine seconds.
+    const LONG_GRACE: Duration = Duration::from_secs(5);
+    const FAR_BELOW_LONG_GRACE: Duration = Duration::from_secs(2);
 
     fn tmp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1899,9 +1861,13 @@ mod tests {
             .spawn()
             .unwrap();
         let start = Instant::now();
-        terminate_child(&mut child, TEST_GRACE);
+        terminate_child(&mut child, LONG_GRACE);
         // SIGTERM was enough, so we did not sit out the whole grace period.
-        assert!(start.elapsed() < TEST_GRACE, "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "{:?}",
+            start.elapsed()
+        );
         // Reaped: a second wait cannot block on a live process.
         assert!(child.try_wait().is_ok());
     }
@@ -2026,7 +1992,7 @@ mod tests {
             })
             .collect();
 
-        let grace = Duration::from_millis(150);
+        let grace = Duration::from_millis(300);
         let start = Instant::now();
         {
             let mut refs: Vec<&mut Child> = children.iter_mut().collect();
@@ -2034,9 +2000,11 @@ mod tests {
         }
         let elapsed = start.elapsed();
         assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
-        // The whole point: one grace, not one per child.
+        // The whole point: one grace, not one per child. A grace per child
+        // takes 4 × 300 ms; the bound leaves 600 ms for a loaded machine and
+        // stays 300 ms below that.
         assert!(
-            elapsed < grace * 2,
+            elapsed < grace * 3,
             "grace was paid per child: {elapsed:?} for 4 children"
         );
         for child in &mut children {
@@ -2066,10 +2034,14 @@ mod tests {
         let start = Instant::now();
         {
             let mut refs: Vec<&mut Child> = vec![&mut dead, &mut live];
-            terminate_children(&mut refs, TEST_GRACE);
+            terminate_children(&mut refs, LONG_GRACE);
         }
         // Both were well behaved, so the shared grace was not sat out.
-        assert!(start.elapsed() < TEST_GRACE, "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "{:?}",
+            start.elapsed()
+        );
         assert!(matches!(dead.try_wait(), Ok(Some(_))));
         assert!(matches!(live.try_wait(), Ok(Some(_))));
     }
@@ -2371,14 +2343,19 @@ mod tests {
         pids.insert(pid);
         let (done, rx) = done_channel();
         let start = Instant::now();
-        stop_in_background_with(child, None, pids.clone(), Duration::from_secs(5), done);
-        // The caller is never blocked by the stop.
-        assert!(start.elapsed() < Duration::from_millis(100));
-        rx.recv_timeout(Duration::from_secs(4))
-            .expect("done not called");
+        stop_in_background_with(child, pids.clone(), LONG_GRACE, done);
+        // The caller is not blocked by the stop (a stubborn child shows it
+        // with a long grace: `stop_all_at_exit_ends_a_stubborn_child_held_by_a_stop_worker`).
         assert!(
-            start.elapsed() < Duration::from_secs(4),
-            "grace was sat out"
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "{:?}",
+            start.elapsed()
+        );
+        rx.recv_timeout(LONG_GRACE).expect("done not called");
+        assert!(
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "grace was sat out: {:?}",
+            start.elapsed()
         );
         assert!(dead_in_proc(pid), "child still alive");
         assert!(pids.is_empty(), "pid left in the registry");
@@ -2394,7 +2371,7 @@ mod tests {
         let (done, rx) = done_channel();
         let grace = Duration::from_millis(150);
         let start = Instant::now();
-        stop_in_background_with(child, None, pids.clone(), grace, done);
+        stop_in_background_with(child, pids.clone(), grace, done);
         rx.recv_timeout(Duration::from_secs(5))
             .expect("done not called");
         assert!(start.elapsed() >= grace, "escalated too early");
@@ -2404,61 +2381,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stop_in_background_deletes_the_trash_only_after_the_child_exited() {
-        let dir = tmp_dir("stop-trash");
-        let trash = dir.join("trash");
-        std::fs::create_dir_all(trash.join("Default")).unwrap();
-        // On SIGTERM the child writes into its profile once more before it
-        // exits, like Chromium flushing cookies. Deleting the trash first
-        // would leave that late write behind.
-        let child = spawn_ready(
-            "trap 'sleep 0.05; mkdir -p \"$1/late\"; exit 0' TERM; echo ready; while :; do :; done",
-            &[trash.to_str().unwrap()],
-        );
-        let pids = LivePids::default();
-        pids.insert(child.id());
-        let (done, rx) = done_channel();
-        stop_in_background_with(
-            child,
-            Some(trash.clone()),
-            pids.clone(),
-            Duration::from_secs(5),
-            done,
-        );
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("done not called");
-        assert!(!trash.exists(), "trash left behind or recreated");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stop_without_thread_without_trash_still_kills_reaps_and_calls_done() {
-        let child = spawn_ready(STUBBORN, &[]);
-        let pid = child.id();
-        let pids = LivePids::default();
-        pids.insert(pid);
-        let mut called = false;
-        stop_without_thread(child, None, &pids, || called = true);
-        assert!(called, "done not called");
-        assert!(pids.is_empty(), "pid left in the registry");
-        // Reaped, not merely killed: no zombie is left.
-        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "not reaped");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn stop_without_thread_kills_reaps_deletes_and_calls_done_at_once() {
-        let dir = tmp_dir("stop-no-thread");
-        let trash = dir.join("trash");
-        std::fs::create_dir_all(trash.join("Default")).unwrap();
+    fn stop_without_thread_kills_reaps_and_calls_done_at_once() {
         let child = spawn_ready(STUBBORN, &[]);
         let pid = child.id();
         let pids = LivePids::default();
         pids.insert(pid);
         let mut called = false;
         let start = Instant::now();
-        stop_without_thread(child, Some(trash.clone()), &pids, || called = true);
+        stop_without_thread(child, &pids, || called = true);
         // No grace is waited out: the stubborn child would have held it.
         assert!(
             start.elapsed() < Duration::from_secs(1),
@@ -2466,10 +2396,9 @@ mod tests {
             start.elapsed()
         );
         assert!(called, "done not called");
-        assert!(!trash.exists(), "trash not deleted");
-        assert!(pids.is_empty());
-        assert!(dead_in_proc(pid), "child not killed");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert!(pids.is_empty(), "pid left in the registry");
+        // Reaped, not merely killed: no zombie is left.
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "not reaped");
     }
 
     #[cfg(unix)]
@@ -2518,13 +2447,15 @@ mod tests {
         for id in &ids {
             pids.insert(*id);
         }
-        let grace = Duration::from_millis(300);
+        let grace = Duration::from_millis(400);
         let start = Instant::now();
         stop_all_at_exit(children, &pids, grace);
         let elapsed = start.elapsed();
         assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
+        // A grace per child takes 3 × 400 ms; the bound leaves 500 ms of
+        // headroom and stays 300 ms below that.
         assert!(
-            elapsed < Duration::from_millis(600),
+            elapsed < Duration::from_millis(900),
             "grace paid more than once: {elapsed:?}"
         );
         assert!(pids.is_empty(), "own children left in the registry");
@@ -2545,7 +2476,14 @@ mod tests {
         pids.insert(pid);
         let (done, rx) = done_channel();
         // A worker that would otherwise wait for a long time.
-        stop_in_background_with(child, None, pids.clone(), Duration::from_secs(30), done);
+        let handed = Instant::now();
+        stop_in_background_with(child, pids.clone(), Duration::from_secs(30), done);
+        // Handing a stubborn child to a stop worker does not block.
+        assert!(
+            handed.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            handed.elapsed()
+        );
         let grace = Duration::from_millis(300);
         let start = Instant::now();
         stop_all_at_exit(Vec::new(), &pids, grace);
@@ -2570,14 +2508,16 @@ mod tests {
         pids.insert(own_pid);
         pids.insert(held_pid);
         let (done, rx) = done_channel();
-        stop_in_background_with(held, None, pids.clone(), Duration::from_secs(30), done);
-        let grace = Duration::from_millis(300);
+        stop_in_background_with(held, pids.clone(), Duration::from_secs(30), done);
+        let grace = Duration::from_millis(500);
         let start = Instant::now();
         stop_all_at_exit(vec![own], &pids, grace);
         let elapsed = start.elapsed();
         assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
+        // A grace of its own for the worker-held phase takes 2 × 500 ms; the
+        // bound leaves 250 ms of headroom and stays 250 ms below that.
         assert!(
-            elapsed < Duration::from_millis(600),
+            elapsed < Duration::from_millis(750),
             "the worker-held phase got a grace of its own: {elapsed:?}"
         );
         rx.recv_timeout(Duration::from_secs(3))

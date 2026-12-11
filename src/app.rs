@@ -985,8 +985,11 @@ pub enum Msg {
     HideSelectHint(u64),
     /// Open the "hold Shift to select" explanation dialog.
     ShowSelectHelp,
-    /// Alt-2: spawn the active group's browser if it has none, otherwise
-    /// toggle it between shown and hidden.
+    /// Alt-2, as `state::browser_key_step` decides: hide a visible area
+    /// that holds panes, bring an existing browser page to the front, show
+    /// the area for a browser that restarts by itself (a save or reset in
+    /// flight), and otherwise start the group's browser (`Event::Start`, or
+    /// a new one).
     ToggleBrowser,
     /// Close the active group's browser (`Event::Close`): an ephemeral one
     /// ends with its profile, a persistent one stops and is kept. A browser
@@ -1429,7 +1432,9 @@ impl SimpleComponent for App {
                     set_icon_name: "view-more-symbolic",
                     set_tooltip_text: Some("Browser options"),
                     // Also while the browser is stopped or copying: its tab
-                    // is gone then, and this is where it is restarted from.
+                    // is gone then, and this menu still offers its Save,
+                    // Reset and Delete. Alt-2 restarts it; there is no
+                    // Start entry.
                     #[watch]
                     set_visible: model.active_group_linked(),
 
@@ -4418,7 +4423,6 @@ impl App {
             Browser::spawn(
                 profile,
                 default_url.as_deref(),
-                token,
                 &self.live_pids,
                 port,
                 binary.as_deref(),
@@ -4468,7 +4472,7 @@ impl App {
         let input = self.input.clone();
         let uuid = uuid.to_string();
         // Runs on the worker thread: only a message, never GTK.
-        browser::stop_in_background(child, None, self.live_pids.clone(), move || {
+        browser::stop_in_background(child, self.live_pids.clone(), move || {
             let _ = input.send(Msg::BrowserStopped { uuid, token });
         });
     }
@@ -4876,10 +4880,10 @@ impl App {
                 });
                 return gtk::glib::ControlFlow::Break;
             }
-            // Profile gone = browser removed mid-poll; stop quietly. The
-            // CdpReady(None) on timeout is still delivered so the failure is
-            // logged in exactly one place, the handler; the model ignores it
-            // for an incarnation that is no longer starting.
+            // Profile gone = browser removed mid-poll: stop quietly and send
+            // nothing. That incarnation is no longer starting (the browser is
+            // gone or stopping), so a `CdpTimeout` would be ignored anyway.
+            // Only the timeout below sends `CdpReady(None)`.
             if !profile.is_dir() {
                 return gtk::glib::ControlFlow::Break;
             }
