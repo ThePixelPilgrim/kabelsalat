@@ -469,9 +469,9 @@ fn replay_target(scan: &Scan, old: &str) -> Option<String> {
 /// The uuids of groups whose `browser` names a browser that yields no model
 /// (`yields_model`): its directory is missing or trash, its meta
 /// unreadable or naming another uuid, or [`BrowserModel::load`] skips it
-/// (`Ephemeral`, `Unknown`) — and of groups linking a browser an earlier
-/// group in `groups` already links: a browser belongs to one group, the
-/// first keeps it. The app clears those links. Nothing is deleted.
+/// (`Ephemeral`, `Unknown`). Several groups may link the same browser (a
+/// shared home); those links are all kept. The app clears the links
+/// returned. Nothing is deleted.
 pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
     groups
         .iter()
@@ -482,9 +482,8 @@ pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
 }
 
 /// Per group of `groups`, the link it keeps: its `browser` if that yields a
-/// model in `scan` and no earlier group links it already.
+/// model in `scan`, whether or not another group links it too.
 fn kept_links(groups: &[GroupRef], scan: &Scan) -> Vec<Option<String>> {
-    let mut kept = std::collections::HashSet::new();
     groups
         .iter()
         .map(|group| {
@@ -492,7 +491,6 @@ fn kept_links(groups: &[GroupRef], scan: &Scan) -> Vec<Option<String>> {
                 scan.browsers
                     .iter()
                     .any(|entry| &entry.name == browser && yields_model(entry))
-                    && kept.insert(browser.clone())
             })
         })
         .collect()
@@ -1840,10 +1838,10 @@ pub fn action_allowed(action: UserAction, maintenance_done: bool) -> bool {
 /// `groups` as [`plan_migration`] should see them: a link to a browser of
 /// the pre-migration `scan` that yields no model (`yields_model`: its
 /// directory missing or trash, its meta unreadable, `Unknown`, `Ephemeral`
-/// or naming another uuid) is absent, and so is every link to a browser an
-/// earlier group links already, so the migration may link the group to its
-/// old profile. A healthy browser, persistent or phase-2 (also a replay
-/// target without `profile/`), keeps its first link. Pure.
+/// or naming another uuid) is absent, so the migration may link the group to
+/// its old profile. A link to a healthy browser, persistent or phase-2 (also
+/// a replay target without `profile/`), is kept, also when several groups
+/// link it (a shared home). Pure.
 pub fn effective_links(groups: &[GroupRef], scan: &Scan) -> Vec<GroupRef> {
     groups
         .iter()
@@ -2261,6 +2259,184 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         other => other,
     }
+}
+
+// --- phase 4: naming, home choice, the `+` menu ------------------------------
+
+/// Browser names that cannot be chosen: `list` is the subcommand
+/// `kabelsalat browser list`.
+pub const RESERVED_NAMES: [&str; 1] = ["list"];
+
+/// Why [`check_name`] rejects a browser name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NameError {
+    /// Empty after trimming.
+    Empty,
+    /// Holds a control character (tab, newline, …).
+    ControlChar,
+    /// Starts with `-`, so it would parse as a flag.
+    LeadingDash,
+    /// One of [`RESERVED_NAMES`].
+    Reserved,
+    /// Another browser has this name (exact, case-sensitive).
+    Taken,
+}
+
+/// The trimmed `name` if it is a valid browser name not in `taken` (exact,
+/// case-sensitive). `taken` is every model's name except the browser being
+/// renamed. Pure.
+pub fn check_name(name: &str, taken: &[&str]) -> Result<String, NameError> {
+    let name = name.trim();
+    if name.is_empty() {
+        Err(NameError::Empty)
+    } else if name.chars().any(char::is_control) {
+        Err(NameError::ControlChar)
+    } else if name.starts_with('-') {
+        Err(NameError::LeadingDash)
+    } else if RESERVED_NAMES.contains(&name) {
+        Err(NameError::Reserved)
+    } else if taken.contains(&name) {
+        Err(NameError::Taken)
+    } else {
+        Ok(name.to_string())
+    }
+}
+
+/// A group name as a name base: control characters become spaces, trimmed,
+/// leading '-' stripped (then trimmed again), "browser" if empty or
+/// reserved. Pure.
+pub fn name_base(group_name: &str) -> String {
+    let spaced: String = group_name
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let base = spaced.trim().trim_start_matches('-').trim();
+    if base.is_empty() || RESERVED_NAMES.contains(&base) {
+        "browser".to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// `base` if free, else `base 2`, `base 3`, … — the first free one. Pure.
+pub fn auto_name(base: &str, taken: &[&str]) -> String {
+    std::iter::once(base.to_string())
+        .chain((2u64..).map(|n| format!("{base} {n}")))
+        .find(|name| !taken.contains(&name.as_str()))
+        .unwrap_or_else(|| base.to_string())
+}
+
+/// How a browser is shown: its name, or `browser <uuid[..8]>` for a legacy
+/// browser with an empty (or blank) name. Pure.
+pub fn display_name(name: &str, uuid: &str) -> String {
+    if name.trim().is_empty() {
+        format!("browser {}", uuid.chars().take(8).collect::<String>())
+    } else {
+        name.to_string()
+    }
+}
+
+/// A browser tab's title: [`display_name`], with ` · home` for the active
+/// group's home. Pure.
+pub fn tab_title(name: &str, uuid: &str, home: bool) -> String {
+    let name = display_name(name, uuid);
+    if home {
+        format!("{name} · home")
+    } else {
+        name
+    }
+}
+
+/// A browser as [`home_choice`] sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HomeCandidate {
+    pub uuid: String,
+    pub name: String,
+    pub persistent: bool,
+    pub doomed: bool,
+}
+
+/// The home a group without one gets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeChoice {
+    /// Make this existing browser (by uuid) the home.
+    Adopt(String),
+    /// Create a new browser with this name.
+    Create(String),
+}
+
+/// The home of group `group_name`: the first persistent, non-doomed browser
+/// of `browsers` named exactly [`name_base`]`(group_name)`, running or not;
+/// else a new browser named [`auto_name`] of that base among all names. An
+/// ephemeral browser is never adopted. The app passes `browsers` sorted by
+/// uuid, so the choice is deterministic. Pure.
+pub fn home_choice(group_name: &str, browsers: &[HomeCandidate]) -> HomeChoice {
+    let base = name_base(group_name);
+    match browsers
+        .iter()
+        .find(|b| b.persistent && !b.doomed && b.name == base)
+    {
+        Some(browser) => HomeChoice::Adopt(browser.uuid.clone()),
+        None => {
+            let taken: Vec<&str> = browsers.iter().map(|b| b.name.as_str()).collect();
+            HomeChoice::Create(auto_name(&base, &taken))
+        }
+    }
+}
+
+/// A stopped persistent browser in the `+` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartEntry {
+    pub uuid: String,
+    pub name: String,
+    /// The origin group's uuid.
+    pub origin: Option<String>,
+}
+
+/// One section of the `+` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartSection {
+    pub label: String,
+    pub entries: Vec<StartEntry>,
+}
+
+/// Stopped persistent browsers in sections by origin group, in sidebar
+/// order (`groups` = `(uuid, name)`), then "No group" (origin `None` or not
+/// a current group). A group is labelled by its name, "Unnamed group" if
+/// that is empty. Inside a section: by name, then uuid. Empty sections are
+/// omitted. Pure.
+pub fn start_menu(entries: Vec<StartEntry>, groups: &[(String, String)]) -> Vec<StartSection> {
+    let mut entries = entries;
+    entries.sort_by(|a, b| (&a.name, &a.uuid).cmp(&(&b.name, &b.uuid)));
+    let is_group = |origin: &Option<String>| {
+        origin
+            .as_ref()
+            .is_some_and(|origin| groups.iter().any(|(uuid, _)| uuid == origin))
+    };
+    let by_group = groups.iter().map(|(uuid, name)| StartSection {
+        label: if name.is_empty() {
+            "Unnamed group".to_string()
+        } else {
+            name.clone()
+        },
+        entries: entries
+            .iter()
+            .filter(|e| e.origin.as_ref() == Some(uuid))
+            .cloned()
+            .collect(),
+    });
+    let no_group = StartSection {
+        label: "No group".to_string(),
+        entries: entries
+            .iter()
+            .filter(|e| !is_group(&e.origin))
+            .cloned()
+            .collect(),
+    };
+    by_group
+        .chain(std::iter::once(no_group))
+        .filter(|section| !section.entries.is_empty())
+        .collect()
 }
 
 /// Whether `line` holds `keyword` as a whole word (no identifier character
@@ -3412,13 +3588,15 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_linked_twice_stays_with_the_first_group() {
+    fn a_browser_linked_by_two_groups_stays_linked_by_both() {
+        // Several groups may share a home; only a link to a missing browser
+        // (`gone`) is cleared.
         let groups = [
             group("g1", "a", Some("b2")),
             group("g2", "b", Some("b1")),
             group("g3", "c", Some("b1")),
             group("g4", "d", Some("b2")),
-            group("g5", "e", Some("b1")),
+            group("g5", "e", Some("gone")),
         ];
         let scan = Scan {
             browsers: vec![
@@ -3435,10 +3613,7 @@ mod tests {
             ],
             old: vec![],
         };
-        assert_eq!(
-            plan_links(&groups, &scan),
-            vec!["g3".to_string(), "g4".to_string(), "g5".to_string()]
-        );
+        assert_eq!(plan_links(&groups, &scan), vec!["g5".to_string()]);
     }
 
     #[test]
@@ -3516,7 +3691,7 @@ mod tests {
     }
 
     #[test]
-    fn a_browser_linked_twice_is_linked_only_by_the_first_group_for_the_migration() {
+    fn a_browser_linked_by_two_groups_stays_linked_by_both_for_the_migration() {
         let groups = [
             group("g1", "a", Some("b1")),
             group("g2", "b", Some("b1")),
@@ -3530,14 +3705,7 @@ mod tests {
             )],
             old: vec![],
         };
-        assert_eq!(
-            effective_links(&groups, &scan),
-            vec![
-                group("g1", "a", Some("b1")),
-                group("g2", "b", None),
-                group("g3", "c", None),
-            ]
-        );
+        assert_eq!(effective_links(&groups, &scan), groups.to_vec());
     }
 
     fn facts(profile: bool, profile_old: bool, old_dir: bool) -> StartFacts {
@@ -6463,5 +6631,277 @@ mod tests {
             old: vec![],
         };
         assert_eq!(plan_sweep(&scan), vec![old_root_rmdir()]);
+    }
+
+    // --- phase 4: naming, home choice, start menu --------------------------
+
+    #[test]
+    fn check_name_accepts_a_valid_name_trimmed() {
+        assert_eq!(check_name("  web  ", &[]), Ok("web".to_string()));
+        assert_eq!(check_name("my web 2", &["web"]), Ok("my web 2".into()));
+    }
+
+    #[test]
+    fn check_name_rejects_an_empty_or_blank_name() {
+        assert_eq!(check_name("", &[]), Err(NameError::Empty));
+        assert_eq!(check_name(" \t ", &[]), Err(NameError::Empty));
+    }
+
+    #[test]
+    fn check_name_rejects_control_characters() {
+        assert_eq!(check_name("a\tb", &[]), Err(NameError::ControlChar));
+        assert_eq!(check_name("a\nb", &[]), Err(NameError::ControlChar));
+    }
+
+    #[test]
+    fn check_name_rejects_a_leading_dash() {
+        assert_eq!(check_name("-web", &[]), Err(NameError::LeadingDash));
+        assert_eq!(check_name("  --web", &[]), Err(NameError::LeadingDash));
+    }
+
+    #[test]
+    fn check_name_rejects_a_reserved_name() {
+        assert_eq!(check_name("list", &[]), Err(NameError::Reserved));
+        assert_eq!(check_name(" list ", &[]), Err(NameError::Reserved));
+        assert_eq!(RESERVED_NAMES, ["list"]);
+    }
+
+    #[test]
+    fn check_name_rejects_a_taken_name_exactly() {
+        assert_eq!(check_name("web", &["web"]), Err(NameError::Taken));
+        assert_eq!(check_name(" web ", &["a", "web"]), Err(NameError::Taken));
+    }
+
+    #[test]
+    fn check_name_accepts_a_name_taken_only_case_insensitively() {
+        assert_eq!(check_name("Web", &["web"]), Ok("Web".to_string()));
+        assert_eq!(check_name("List", &[]), Ok("List".to_string()));
+    }
+
+    #[test]
+    fn name_base_of_an_empty_group_name_is_browser() {
+        assert_eq!(name_base(""), "browser");
+        assert_eq!(name_base("   "), "browser");
+    }
+
+    #[test]
+    fn name_base_strips_leading_dashes() {
+        assert_eq!(name_base("-x"), "x");
+        assert_eq!(name_base("- x"), "x");
+        assert_eq!(name_base("--"), "browser");
+    }
+
+    #[test]
+    fn name_base_turns_control_characters_into_spaces() {
+        assert_eq!(name_base("a\tb"), "a b");
+        assert_eq!(name_base("\na\nb\n"), "a b");
+    }
+
+    #[test]
+    fn name_base_of_a_reserved_name_is_browser() {
+        assert_eq!(name_base("list"), "browser");
+        assert_eq!(name_base(" -list"), "browser");
+        assert_eq!(name_base("web"), "web");
+    }
+
+    #[test]
+    fn auto_name_takes_a_free_base() {
+        assert_eq!(auto_name("web", &["other"]), "web");
+    }
+
+    #[test]
+    fn auto_name_numbers_a_taken_base() {
+        assert_eq!(auto_name("web", &["web"]), "web 2");
+    }
+
+    #[test]
+    fn auto_name_skips_taken_numbers() {
+        assert_eq!(auto_name("web", &["web 2", "web", "web 3"]), "web 4");
+        assert_eq!(auto_name("web", &["web", "web 3"]), "web 2");
+    }
+
+    #[test]
+    fn display_name_shows_an_empty_name_by_uuid() {
+        let uuid = "0123456789abcdef";
+        assert_eq!(display_name("web", uuid), "web");
+        assert_eq!(display_name("", uuid), "browser 01234567");
+        assert_eq!(display_name("  ", uuid), "browser 01234567");
+        assert_eq!(display_name("", "abc"), "browser abc");
+    }
+
+    #[test]
+    fn tab_title_marks_the_home() {
+        let uuid = "0123456789abcdef";
+        assert_eq!(tab_title("web", uuid, false), "web");
+        assert_eq!(tab_title("web", uuid, true), "web · home");
+        assert_eq!(tab_title("", uuid, false), "browser 01234567");
+        assert_eq!(tab_title("", uuid, true), "browser 01234567 · home");
+    }
+
+    fn candidate(uuid: &str, name: &str, persistent: bool, doomed: bool) -> HomeCandidate {
+        HomeCandidate {
+            uuid: uuid.into(),
+            name: name.into(),
+            persistent,
+            doomed,
+        }
+    }
+
+    #[test]
+    fn home_choice_adopts_a_persistent_browser_of_the_exact_name() {
+        // `HomeCandidate` does not say whether a browser runs: a stopped
+        // and a running persistent browser are adopted alike.
+        let browsers = [
+            candidate("a", "Web", true, false),
+            candidate("b", "web", true, false),
+        ];
+        assert_eq!(home_choice("web", &browsers), HomeChoice::Adopt("b".into()));
+        assert_eq!(
+            home_choice(" web ", &browsers),
+            HomeChoice::Adopt("b".into())
+        );
+    }
+
+    #[test]
+    fn home_choice_ignores_an_ephemeral_browser_of_the_name() {
+        let browsers = [candidate("a", "web", false, false)];
+        assert_eq!(
+            home_choice("web", &browsers),
+            HomeChoice::Create("web 2".into())
+        );
+    }
+
+    #[test]
+    fn home_choice_ignores_a_doomed_browser_of_the_name() {
+        let browsers = [candidate("a", "web", true, true)];
+        assert_eq!(
+            home_choice("web", &browsers),
+            HomeChoice::Create("web 2".into())
+        );
+    }
+
+    #[test]
+    fn home_choice_without_a_match_creates_an_auto_name() {
+        let browsers = [candidate("a", "other", true, false)];
+        assert_eq!(
+            home_choice("web", &browsers),
+            HomeChoice::Create("web".into())
+        );
+        assert_eq!(home_choice("web", &[]), HomeChoice::Create("web".into()));
+    }
+
+    #[test]
+    fn home_choice_with_two_adoptable_browsers_takes_the_first() {
+        let browsers = [
+            candidate("z", "web", true, false),
+            candidate("a", "web", true, false),
+        ];
+        assert_eq!(home_choice("web", &browsers), HomeChoice::Adopt("z".into()));
+    }
+
+    #[test]
+    fn home_choice_for_an_empty_group_name_uses_the_base_browser() {
+        assert_eq!(home_choice("", &[]), HomeChoice::Create("browser".into()));
+        let browsers = [candidate("a", "browser", true, false)];
+        assert_eq!(home_choice("", &browsers), HomeChoice::Adopt("a".into()));
+        let browsers = [candidate("a", "browser", false, false)];
+        assert_eq!(
+            home_choice("", &browsers),
+            HomeChoice::Create("browser 2".into())
+        );
+    }
+
+    fn start(uuid: &str, name: &str, origin: Option<&str>) -> StartEntry {
+        StartEntry {
+            uuid: uuid.into(),
+            name: name.into(),
+            origin: origin.map(Into::into),
+        }
+    }
+
+    fn section(label: &str, entries: Vec<StartEntry>) -> StartSection {
+        StartSection {
+            label: label.into(),
+            entries,
+        }
+    }
+
+    fn groups_of(groups: &[(&str, &str)]) -> Vec<(String, String)> {
+        groups
+            .iter()
+            .map(|(uuid, name)| (uuid.to_string(), name.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn start_menu_has_sections_in_group_order_then_no_group() {
+        let groups = groups_of(&[("g2", "second"), ("g1", "first")]);
+        let entries = vec![
+            start("b1", "a", Some("g1")),
+            start("b2", "b", None),
+            start("b3", "c", Some("g2")),
+        ];
+        assert_eq!(
+            start_menu(entries, &groups),
+            vec![
+                section("second", vec![start("b3", "c", Some("g2"))]),
+                section("first", vec![start("b1", "a", Some("g1"))]),
+                section("No group", vec![start("b2", "b", None)]),
+            ]
+        );
+    }
+
+    #[test]
+    fn start_menu_puts_a_pruned_origin_under_no_group() {
+        let groups = groups_of(&[("g1", "first")]);
+        let entries = vec![start("b1", "a", Some("gone"))];
+        assert_eq!(
+            start_menu(entries, &groups),
+            vec![section("No group", vec![start("b1", "a", Some("gone"))])]
+        );
+    }
+
+    #[test]
+    fn start_menu_sorts_a_section_by_name_then_uuid() {
+        let groups = groups_of(&[("g1", "first")]);
+        let entries = vec![
+            start("b3", "web", Some("g1")),
+            start("b1", "x", Some("g1")),
+            start("b2", "web", Some("g1")),
+            start("b0", "a", Some("g1")),
+        ];
+        assert_eq!(
+            start_menu(entries, &groups),
+            vec![section(
+                "first",
+                vec![
+                    start("b0", "a", Some("g1")),
+                    start("b2", "web", Some("g1")),
+                    start("b3", "web", Some("g1")),
+                    start("b1", "x", Some("g1")),
+                ]
+            )]
+        );
+    }
+
+    #[test]
+    fn start_menu_omits_empty_sections() {
+        let groups = groups_of(&[("g1", "first"), ("g2", "second")]);
+        assert_eq!(start_menu(vec![], &groups), vec![]);
+        let entries = vec![start("b1", "a", Some("g2"))];
+        assert_eq!(
+            start_menu(entries, &groups),
+            vec![section("second", vec![start("b1", "a", Some("g2"))])]
+        );
+    }
+
+    #[test]
+    fn start_menu_labels_an_unnamed_group() {
+        let groups = groups_of(&[("g1", "")]);
+        let entries = vec![start("b1", "a", Some("g1"))];
+        assert_eq!(
+            start_menu(entries, &groups),
+            vec![section("Unnamed group", vec![start("b1", "a", Some("g1"))])]
+        );
     }
 }

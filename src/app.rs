@@ -2781,10 +2781,10 @@ impl App {
         }
         // Taken after the migration: it sees the new metas. Every browser
         // that yields a model is loaded, stopped; links to any other browser
-        // (missing, unreadable, ephemeral, of a later version) and duplicate
-        // links are dropped (persisted by the next save). A group that had
-        // its browser open and lost its link gets a fresh one with the
-        // restores. The sweep and the orphan reaping work from this scan too.
+        // (missing, unreadable, ephemeral, of a later version) are dropped
+        // (persisted by the next save); several groups may link one
+        // browser. A group that had its browser open and lost its link gets
+        // a fresh one with the restores. The sweep and the orphan reaping work from this scan too.
         let scan = browsers::scan(&self.state_dir);
         self.load_browsers(&scan);
         // `plan_links` keeps exactly the links to browsers `load_browsers`
