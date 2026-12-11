@@ -2791,7 +2791,15 @@ impl App {
             // Empty state and no sessions → current fresh-start behavior.
             self.sidebar_visible = true;
             self.open_group(sender);
-            // No group ever had a browser here, but the trash sweep must
+            // The saved groups are dropped: their browsers lose their origin
+            // as a prune's do (a persistent one is kept, its meta rewritten
+            // without the group; nothing is deleted). Every loaded model is
+            // stopped, so this only writes metas — before the maintenance
+            // below, as `prune_empty_groups` does on the restore path.
+            for uuid in linked_browsers(&saved.groups) {
+                self.browser_event(&uuid, Event::OriginRemoved);
+            }
+            // No group gets a browser back here, but the trash sweep must
             // still run.
             self.start_browser_maintenance(&scan);
             self.save_state();
@@ -7125,6 +7133,12 @@ fn links_without_model(groups: &[SavedGroup], has_model: impl Fn(&str) -> bool) 
         .collect()
 }
 
+/// The browsers `groups` link, in order: what a group dropped with them
+/// takes along. Pure.
+fn linked_browsers(groups: &[SavedGroup]) -> Vec<String> {
+    groups.iter().filter_map(|g| g.browser.clone()).collect()
+}
+
 /// Queue group `id` for a browser spawn once start-up maintenance is done:
 /// appended to `pending`, unless it is already waiting there. Pure.
 fn queue_browser_spawn(pending: &mut Vec<usize>, id: usize) {
@@ -8961,6 +8975,19 @@ mod tests {
         assert_eq!(
             links_without_model(&groups, |uuid| uuid == "b1"),
             vec!["g2".to_string()]
+        );
+    }
+
+    #[test]
+    fn the_browsers_of_dropped_saved_groups_are_their_links() {
+        let groups = [
+            saved_group("g1", "a", Some("b1")),
+            saved_group("g2", "b", None),
+            saved_group("g3", "c", Some("b3")),
+        ];
+        assert_eq!(
+            linked_browsers(&groups),
+            vec!["b1".to_string(), "b3".to_string()]
         );
     }
 
