@@ -759,6 +759,9 @@ pub struct App {
     /// start-up maintenance was done. Drained one per idle callback once
     /// `browser_maintenance_done`.
     pending_browser_restore: Vec<usize>,
+    /// The groups of `pending_browser_restore` the user queued (Alt-2, the
+    /// CLI) rather than the start-up restore.
+    queued_by_user: HashMap<usize, QueuedStart>,
     /// Every browser's lifecycle model, by browser uuid: linked or not,
     /// doomed ones included. The only owner of a browser's runtime state.
     browsers: HashMap<String, BrowserModel>,
@@ -791,7 +794,8 @@ pub struct App {
     /// browser, never restarted).
     browser_poll_running: bool,
     /// Whether a restore failure was already reported; keeps a broken setup
-    /// from stacking one dialog per group.
+    /// from stacking one dialog per group. Reset once the queue is drained
+    /// (`restore_failure_shown_after`).
     browser_restore_error_shown: bool,
     window: gtk::ApplicationWindow,
     input: relm4::Sender<Msg>,
@@ -1799,6 +1803,7 @@ impl SimpleComponent for App {
                 .build(),
             attached_host: None,
             pending_browser_restore: Vec::new(),
+            queued_by_user: HashMap::new(),
             browsers: HashMap::new(),
             browser_handles: HashMap::new(),
             meta_unwritten: HashSet::new(),
@@ -4042,7 +4047,7 @@ impl App {
             BrowserKeyStep::Hide => {
                 // Hiding an area whose browser is only queued cancels the
                 // spawn: nothing should come up behind the user's back.
-                cancel_queued_spawn(&mut self.pending_browser_restore, id);
+                self.cancel_queued(id);
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
                     group.panes_visible = false;
                 }
@@ -4072,6 +4077,7 @@ impl App {
                     // this very profile: the spawn waits for it.
                     SpawnGate::Queue => {
                         queue_browser_spawn(&mut self.pending_browser_restore, id);
+                        self.queued_by_user.insert(id, QueuedStart::Key);
                     }
                 }
             }
@@ -4085,7 +4091,7 @@ impl App {
     /// browser only queued for a spawn is taken out of the queue instead,
     /// and the area closes if nothing else is in it.
     fn close_browser(&mut self, id: usize) {
-        if cancel_queued_spawn(&mut self.pending_browser_restore, id) {
+        if self.cancel_queued(id) {
             if let Some(group) = self.groups.iter_mut().find(|g| g.id == id)
                 && !group.has_panes()
             {
@@ -5021,6 +5027,13 @@ impl App {
         });
     }
 
+    /// Take group `id` out of the spawn queue, with the record of who queued
+    /// it; returns whether it was queued.
+    fn cancel_queued(&mut self, id: usize) -> bool {
+        self.queued_by_user.remove(&id);
+        cancel_queued_spawn(&mut self.pending_browser_restore, id)
+    }
+
     /// Bring one restored group's browser up — its linked browser
     /// (`Event::Start`) or, without a link, a new ephemeral one — then queue
     /// the next. The area keeps its visibility; a failed start hides it
@@ -5033,13 +5046,26 @@ impl App {
             .iter()
             .find(|g| g.id == id)
             .is_some_and(|g| !self.page_facts(g).coming());
+        let plan = queued_start_plan(
+            self.queued_by_user.remove(&id),
+            self.active_group() == Some(id),
+        );
         if wanted {
-            // One dialog for the whole batch, however many groups fail.
-            self.restoring_browser = true;
+            // One dialog for the whole start-up batch, however many groups
+            // fail; a start the user asked for always reports its failure.
+            self.restoring_browser = plan.batch;
             self.start_group_browser(id);
             self.restoring_browser = false;
         }
+        self.browser_restore_error_shown = restore_failure_shown_after(
+            &self.pending_browser_restore,
+            self.browser_restore_error_shown,
+        );
         self.sync_pane_host();
+        if wanted && plan.focus {
+            // As Alt-2 does on the direct path.
+            self.focus_panes_or_terminal();
+        }
         self.queue_browser_restore();
     }
 
@@ -5252,7 +5278,10 @@ impl App {
             SpawnGate::Now => self.start_group_browser(id),
             // Start-up maintenance first; the browser comes up with the
             // restores, quietly, the area decided now as it would be then.
-            SpawnGate::Queue => queue_browser_spawn(&mut self.pending_browser_restore, id),
+            SpawnGate::Queue => {
+                queue_browser_spawn(&mut self.pending_browser_restore, id);
+                self.queued_by_user.entry(id).or_insert(QueuedStart::Cli);
+            }
         }
         let coming = self
             .groups
@@ -6030,8 +6059,14 @@ impl App {
         }
         // Group ids are reused: a pruned group's queued spawn must not come
         // up in the next group that gets its id.
-        for group in self.groups.iter().filter(|g| !live.contains(&g.id)) {
-            cancel_queued_spawn(&mut self.pending_browser_restore, group.id);
+        let dropped: Vec<usize> = self
+            .groups
+            .iter()
+            .filter(|g| !live.contains(&g.id))
+            .map(|g| g.id)
+            .collect();
+        for id in dropped {
+            self.cancel_queued(id);
         }
         self.groups.retain(|g| live.contains(&g.id));
     }
@@ -7282,6 +7317,52 @@ fn start_failure_shown(in_restore: bool, shown: &mut bool) -> bool {
         return true;
     }
     !std::mem::replace(shown, true)
+}
+
+/// Who queued a browser start behind start-up maintenance, if not the
+/// start-up restore itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedStart {
+    /// Alt-2.
+    Key,
+    /// `kabelsalat browser`.
+    Cli,
+}
+
+/// How a queued start runs once its turn comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueuedPlan {
+    /// Part of the start-up restore batch: a failure is shown once per batch
+    /// (`start_failure_shown`); a start the user asked for always shows it.
+    batch: bool,
+    /// Focus follows the start (`focus_panes_or_terminal`).
+    focus: bool,
+}
+
+/// The plan of a queued start from `origin` (`None`: the start-up restore)
+/// for a group that is (`active`) or is not the active one now. Pure.
+fn queued_start_plan(origin: Option<QueuedStart>, active: bool) -> QueuedPlan {
+    match origin {
+        None => QueuedPlan {
+            batch: true,
+            focus: false,
+        },
+        Some(QueuedStart::Key) => QueuedPlan {
+            batch: false,
+            focus: active,
+        },
+        Some(QueuedStart::Cli) => QueuedPlan {
+            batch: false,
+            focus: false,
+        },
+    }
+}
+
+/// `browser_restore_error_shown` once a queued start ran, with `pending`
+/// left in the queue: a drained queue ends the batch, so the next batch
+/// shows its first failure again. Pure.
+fn restore_failure_shown_after(pending: &[usize], shown: bool) -> bool {
+    shown && !pending.is_empty()
 }
 
 /// A group's area visibility once its browser has taken an event: an area
@@ -9095,6 +9176,59 @@ mod tests {
         assert!(start_failure_shown(true, &mut shown));
         assert!(shown);
         assert!(!start_failure_shown(true, &mut shown));
+    }
+
+    #[test]
+    fn a_queued_start_of_the_start_up_restore_is_part_of_the_batch() {
+        for active in [false, true] {
+            assert_eq!(
+                queued_start_plan(None, active),
+                QueuedPlan {
+                    batch: true,
+                    focus: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_queued_start_the_user_asked_for_always_reports_its_failure() {
+        // Alt-2: focus follows as on the direct path, if the group is still
+        // the active one.
+        assert_eq!(
+            queued_start_plan(Some(QueuedStart::Key), true),
+            QueuedPlan {
+                batch: false,
+                focus: true
+            }
+        );
+        assert_eq!(
+            queued_start_plan(Some(QueuedStart::Key), false),
+            QueuedPlan {
+                batch: false,
+                focus: false
+            }
+        );
+        // The CLI never moves focus.
+        for active in [false, true] {
+            assert_eq!(
+                queued_start_plan(Some(QueuedStart::Cli), active),
+                QueuedPlan {
+                    batch: false,
+                    focus: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_restore_batch_forgets_its_shown_failure_once_the_queue_is_drained() {
+        assert!(!restore_failure_shown_after(&[], true));
+        assert!(restore_failure_shown_after(&[3], true));
+        assert!(!restore_failure_shown_after(&[3], false));
+        // A later batch shows its first failure again.
+        let mut shown = restore_failure_shown_after(&[], true);
+        assert!(start_failure_shown(true, &mut shown));
     }
 
     #[test]
