@@ -283,8 +283,11 @@ pub enum SweepStep {
 /// A name inside a browser directory that the sweep may clean up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Leftover {
-    /// A `.tmp` of a copy or of `write_meta`: never the only version.
-    Temp,
+    /// The temp file of `write_meta`: never the only version. Planned also
+    /// where there is no readable `meta.json`.
+    MetaTemp,
+    /// `<target>.tmp` of a copy: never the only version.
+    CopyTemp,
     /// `<target>.old` of a copy: removable only while `target` exists.
     Old { target: &'static str },
 }
@@ -292,12 +295,12 @@ pub enum Leftover {
 /// Which [`Leftover`] `name` is, if any.
 pub fn leftover(name: &str) -> Option<Leftover> {
     if name == META_TMP {
-        return Some(Leftover::Temp);
+        return Some(Leftover::MetaTemp);
     }
     [BASELINE_DIR, PROFILE_DIR].into_iter().find_map(|target| {
         let suffix = name.strip_prefix(target)?;
         if suffix == TMP_SUFFIX {
-            Some(Leftover::Temp)
+            Some(Leftover::CopyTemp)
         } else if suffix == OLD_SUFFIX {
             Some(Leftover::Old { target })
         } else {
@@ -2539,9 +2542,9 @@ mod tests {
 
     #[test]
     fn leftover_names_inside_a_browser_directory() {
-        assert_eq!(leftover("baseline.tmp"), Some(Leftover::Temp));
-        assert_eq!(leftover("profile.tmp"), Some(Leftover::Temp));
-        assert_eq!(leftover(".meta.json.tmp"), Some(Leftover::Temp));
+        assert_eq!(leftover("baseline.tmp"), Some(Leftover::CopyTemp));
+        assert_eq!(leftover("profile.tmp"), Some(Leftover::CopyTemp));
+        assert_eq!(leftover(".meta.json.tmp"), Some(Leftover::MetaTemp));
         assert_eq!(
             leftover("baseline.old"),
             Some(Leftover::Old { target: "baseline" })
@@ -4959,7 +4962,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failing_copy_leaves_the_old_target_and_no_tmp() {
+    fn a_source_that_is_no_directory_fails_before_any_tmp_and_keeps_the_target() {
         // A regular file where the source directory should be fails for
         // root too (permission bits would not).
         let dir = temp_dir("swap-fail-source");
@@ -5055,24 +5058,36 @@ mod tests {
         assert_eq!(tree(&dir.join("baseline")), vec!["f"]);
     }
 
-    #[cfg(unix)]
+    /// Longest path the kernel accepts (`PATH_MAX` less the NUL).
+    const PATH_MAX: usize = 4095;
+
     #[test]
     fn a_copy_failing_halfway_removes_its_partial_tmp() {
-        use std::os::unix::fs::PermissionsExt as _;
+        // A source file whose path fits PATH_MAX while its copy under the
+        // longer `baseline.tmp` does not: ENAMETOOLONG, for root too, after
+        // the copy has made `baseline.tmp` and the directories above it.
         let dir = browser_with("swap-fail-halfway", "p", Some("b"));
-        let locked = dir.join("profile/zz-locked");
-        write_file(&locked.join("x"), "x");
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let unreadable = fs::read_dir(&locked).is_err();
-        let result = swap_copy(&dir, CopyOp::SaveBaseline);
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
-        if !unreadable {
-            // Root reads anything: the copy cannot be made to fail this way.
-            eprintln!("skipped: permission bits do not stop this user");
-            return;
+        let target = PATH_MAX - 2;
+        let mut deep = dir.join("profile");
+        let room = |deep: &Path| target - deep.as_os_str().len() - 1;
+        while room(&deep) > 255 {
+            deep = deep.join("d".repeat(200.min(room(&deep) - 2)));
         }
-        assert!(result.is_err());
+        let file = deep.join("f".repeat(room(&deep)));
+        write_file(&file, "x");
+        let file_len = file.as_os_str().len();
+        assert_eq!(file_len, target);
+        assert!(file_len + "baseline.tmp".len() - "profile".len() > PATH_MAX);
+
+        // The precondition: this copy fails with a partial `.tmp` on disk.
+        let probe = dir.join("baseline.tmp");
+        assert!(copy_profile(&dir.join("profile"), &probe).is_err());
+        assert!(!names_in(&probe).is_empty(), "failed before any content");
+        fs::remove_dir_all(&probe).unwrap();
+
+        assert!(swap_copy(&dir, CopyOp::SaveBaseline).is_err());
         assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
         assert_eq!(read(&dir, "baseline/f"), "b");
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

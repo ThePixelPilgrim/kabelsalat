@@ -1285,9 +1285,11 @@ pub fn run_migration(
 /// beside a set-aside one, because a start renames a lone `profile.old` back
 /// first and does not start if that fails ([`crate::browsers::start_step`]),
 /// and a save or reset does the same for its target before copying. A
-/// `Rename` must
-/// be `<target>.old` -> `<target>` within one browser directory, onto a
-/// missing target. A `RemoveEphemeral` must name a browser directory whose
+/// `Rename` must be `<target>.old` -> `<target>` within one browser
+/// directory, onto a missing target. A copy's `.tmp` or `.old`, removed or
+/// renamed, is touched only while the browser directory's `meta.json`,
+/// re-read here, loads and is not `Unknown`; the `write_meta` temp file
+/// needs no meta. A `RemoveEphemeral` must name a browser directory whose
 /// `meta.json`, re-read here, says `Ephemeral`. Removals never follow a
 /// symlink: a link or a file is removed itself. A `RemoveEmptyDir` is
 /// `rmdir`, silent when the directory is not empty or gone.
@@ -1333,7 +1335,13 @@ pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
                 }
             }
             SweepStep::Rename { from, to } => {
-                if !below_state_dir(from) || !below_state_dir(to) || !old_back_to_target(from, to) {
+                let allowed = below_state_dir(from)
+                    && below_state_dir(to)
+                    && old_back_to_target(from, to)
+                    && to
+                        .parent()
+                        .is_some_and(|dir| copy_leftovers_allowed(&state_dir.join(dir)));
+                if !allowed {
                     eprintln!(
                         "kabelsalat: sweep refused to rename {} to {}",
                         from.display(),
@@ -1402,18 +1410,38 @@ fn in_browser_dir(rel: &Path) -> Option<(&Path, &str)> {
 }
 
 /// Whether `rel` is a copy or meta leftover directly inside a browser
-/// directory that may go: a `.tmp` always, a `<target>.old` only while
-/// `<target>` exists next to it.
+/// directory that may go: the `write_meta` temp file always; a copy's `.tmp`,
+/// and its `<target>.old` while `<target>` exists next to it, only if the
+/// browser's meta is known ([`copy_leftovers_allowed`]).
 fn removable_leftover(state_dir: &Path, rel: &Path) -> bool {
     let Some((dir, name)) = in_browser_dir(rel) else {
         return false;
     };
     match crate::browsers::leftover(name) {
-        Some(crate::browsers::Leftover::Temp) => true,
+        Some(crate::browsers::Leftover::MetaTemp) => true,
+        Some(crate::browsers::Leftover::CopyTemp) => copy_leftovers_allowed(&state_dir.join(dir)),
         Some(crate::browsers::Leftover::Old { target }) => {
             std::fs::symlink_metadata(state_dir.join(dir).join(target)).is_ok()
+                && copy_leftovers_allowed(&state_dir.join(dir))
         }
         None => false,
+    }
+}
+
+/// Whether the sweep may touch the copy leftovers of the browser directory
+/// `dir`: its `meta.json`, re-read here, loads and is of a kind this binary
+/// knows. A missing, unreadable or `Unknown` meta (a newer binary's browser)
+/// gets no step at all.
+fn copy_leftovers_allowed(dir: &Path) -> bool {
+    use crate::browsers::PersistenceMeta;
+    match read_meta(dir) {
+        MetaRead::Ok(meta) => match meta.persistence {
+            None | Some(PersistenceMeta::Persistent { .. }) | Some(PersistenceMeta::Ephemeral) => {
+                true
+            }
+            Some(PersistenceMeta::Unknown) => false,
+        },
+        MetaRead::Missing | MetaRead::Unreadable(_) => false,
     }
 }
 
@@ -1428,7 +1456,9 @@ fn old_back_to_target(from: &Path, to: &Path) -> bool {
     from_dir == to_dir
         && match crate::browsers::leftover(from_name) {
             Some(crate::browsers::Leftover::Old { target }) => target == to_name,
-            Some(crate::browsers::Leftover::Temp) | None => false,
+            Some(crate::browsers::Leftover::MetaTemp)
+            | Some(crate::browsers::Leftover::CopyTemp)
+            | None => false,
         }
 }
 
@@ -2848,21 +2878,28 @@ mod tests {
     #[test]
     fn run_sweep_removes_copy_leftovers() {
         let dir = tmp_dir("run-sweep-leftovers");
+        write_meta(&browser_dir(&dir, "u"), &bmeta("u", None)).unwrap();
         let tmp = full_dir(&dir, &format!("{ROOT}/u/baseline.tmp"));
         let meta_tmp = dir.join(ROOT).join("u").join(".meta.json.tmp");
         std::fs::write(&meta_tmp, b"{").unwrap();
         let old = full_dir(&dir, &format!("{ROOT}/u/profile.old"));
         let profile = full_dir(&dir, &format!("{ROOT}/u/profile"));
+        // A meta temp file goes even where there is no meta.json.
+        std::fs::create_dir_all(dir.join(ROOT).join("m")).unwrap();
+        let lone_meta_tmp = dir.join(ROOT).join("m").join(".meta.json.tmp");
+        std::fs::write(&lone_meta_tmp, b"{").unwrap();
         run_sweep(
             &dir,
             &[
                 SweepStep::RemoveTree(in_browser("u", "baseline.tmp")),
                 SweepStep::RemoveTree(in_browser("u", ".meta.json.tmp")),
                 SweepStep::RemoveTree(in_browser("u", "profile.old")),
+                SweepStep::RemoveTree(in_browser("m", ".meta.json.tmp")),
             ],
         );
         assert!(!tmp.exists(), "baseline.tmp kept");
         assert!(!meta_tmp.exists(), ".meta.json.tmp kept");
+        assert!(!lone_meta_tmp.exists(), "lone .meta.json.tmp kept");
         assert!(!old.exists(), "profile.old kept next to profile");
         assert!(profile.join("f").exists(), "profile lost");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2871,6 +2908,7 @@ mod tests {
     #[test]
     fn run_sweep_refuses_an_old_target_without_its_target_and_other_names() {
         let dir = tmp_dir("run-sweep-old-alone");
+        write_meta(&browser_dir(&dir, "u"), &bmeta("u", None)).unwrap();
         let old = full_dir(&dir, &format!("{ROOT}/u/baseline.old"));
         let profile = full_dir(&dir, &format!("{ROOT}/u/profile"));
         let nested = full_dir(&dir, &format!("{ROOT}/u/profile/baseline.tmp"));
@@ -2900,6 +2938,7 @@ mod tests {
     #[test]
     fn run_sweep_renames_an_old_target_back() {
         let dir = tmp_dir("run-sweep-rename");
+        write_meta(&browser_dir(&dir, "u"), &bmeta("u", None)).unwrap();
         full_dir(&dir, &format!("{ROOT}/u/profile.old"));
         run_sweep(
             &dir,
@@ -2918,6 +2957,9 @@ mod tests {
     fn run_sweep_refuses_renames_it_did_not_plan() {
         let dir = tmp_dir("run-sweep-rename-refused");
         let root = dir.join(ROOT);
+        for uuid in ["a", "b", "c", "d"] {
+            write_meta(&browser_dir(&dir, uuid), &bmeta(uuid, None)).unwrap();
+        }
         // Onto an existing (even empty) target: rename(2) would replace it.
         full_dir(&dir, &format!("{ROOT}/a/profile.old"));
         std::fs::create_dir_all(root.join("a").join("profile")).unwrap();
@@ -2964,6 +3006,53 @@ mod tests {
             root.join("d/meta.json.old/f").exists(),
             "renamed a non-copy name"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The meta.json texts of a browser `uuid` of each kind the sweep must
+    /// leave alone, by label: unknown persistence, unreadable, missing.
+    fn untouchable_metas() -> Vec<(&'static str, Option<String>)> {
+        let base = r#""uuid":"p","name":"n","origin_group":null,"migrated_from":null"#;
+        vec![
+            (
+                "unknown",
+                Some(format!(r#"{{{base},"persistence":{{"kind":"later"}}}}"#)),
+            ),
+            ("unreadable", Some("{".to_string())),
+            ("missing", None),
+        ]
+    }
+
+    #[test]
+    fn run_sweep_touches_no_copy_leftover_of_a_browser_with_an_unknown_or_unreadable_meta() {
+        let dir = tmp_dir("run-sweep-untouchable");
+        let mut steps = Vec::new();
+        for (uuid, json) in untouchable_metas() {
+            let browser = browser_with_meta(&dir, uuid, json.as_deref());
+            for name in ["baseline.tmp", "profile.tmp", "profile.old", "baseline.old"] {
+                full_dir(&browser, name);
+            }
+            steps.extend([
+                SweepStep::RemoveTree(in_browser(uuid, "baseline.tmp")),
+                SweepStep::RemoveTree(in_browser(uuid, "profile.tmp")),
+                SweepStep::RemoveTree(in_browser(uuid, "profile.old")),
+                SweepStep::Rename {
+                    from: in_browser(uuid, "baseline.old"),
+                    to: in_browser(uuid, "baseline"),
+                },
+            ]);
+        }
+        run_sweep(&dir, &steps);
+        for (uuid, _) in untouchable_metas() {
+            let browser = dir.join(ROOT).join(uuid);
+            for name in ["baseline.tmp", "profile.tmp", "profile.old", "baseline.old"] {
+                assert!(
+                    browser.join(name).join("f").exists(),
+                    "{uuid}: {name} touched"
+                );
+            }
+            assert!(!browser.join("baseline").exists(), "{uuid}: renamed");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
