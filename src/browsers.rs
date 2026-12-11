@@ -100,6 +100,13 @@ pub struct BrowserMeta {
     pub origin_group: Option<String>,
     /// The old directory name (a group uuid) under [`OLD_ROOT`].
     pub migrated_from: Option<String>,
+    /// The browser candidate name the profile is pinned to; `None` until the
+    /// first start.
+    #[serde(default)]
+    pub binary: Option<String>,
+    /// `None` = written by phase 2 (loads as persistent without baseline).
+    #[serde(default)]
+    pub persistence: Option<PersistenceMeta>,
 }
 
 /// What [`read_meta`] found.
@@ -328,6 +335,8 @@ pub fn plan_migration(
                     name: group.map_or_else(|| old.clone(), |g| g.name.clone()),
                     origin_group: group.map(|g| g.uuid.clone()),
                     migrated_from: Some(old.clone()),
+                    binary: None,
+                    persistence: None,
                 }));
                 uuid
             }
@@ -401,6 +410,36 @@ pub fn start_step(meta: &BrowserMeta, has_profile: bool, old_exists: bool) -> St
         Some(_) | None => StartStep::Spawn,
     }
 }
+
+// lifecycle:begin
+// Only exhaustive `match` decides in here: no `_` or bare-binding arm, no
+// tuple match, no `matches!`, `if let`, `while let` or `let … else`.
+
+/// How a browser persists, as `meta.json` records it. No `Default`: a new
+/// browser is ephemeral because its creation says so.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PersistenceMeta {
+    Ephemeral,
+    Persistent {
+        #[serde(default)]
+        baseline: Baseline,
+    },
+    /// A kind written by a later version: never started, swept or rewritten.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether a persistent browser has a saved baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Baseline {
+    #[default]
+    None,
+    Saved,
+}
+
+// lifecycle:end
 
 #[cfg(test)]
 mod tests {
@@ -542,6 +581,8 @@ mod tests {
             name: name.into(),
             origin_group: origin.map(Into::into),
             migrated_from: from.map(Into::into),
+            binary: None,
+            persistence: None,
         }
     }
 
@@ -584,10 +625,116 @@ mod tests {
         let dir = temp_dir("meta-unknown-field");
         fs::write(
             meta_path(&dir),
-            r#"{"uuid":"u1","name":"n","origin_group":null,"migrated_from":null,"persistence":"persistent"}"#,
+            r#"{"uuid":"u1","name":"n","origin_group":null,"migrated_from":null,"shared_with":["g2"]}"#,
         )
         .unwrap();
         assert_eq!(read_meta(&dir), MetaRead::Ok(meta("u1", "n", None, None)));
+    }
+
+    fn meta_with(persistence: Option<PersistenceMeta>) -> BrowserMeta {
+        BrowserMeta {
+            binary: Some("chromium".into()),
+            persistence,
+            ..meta("u1", "n", Some("g1"), None)
+        }
+    }
+
+    #[test]
+    fn meta_round_trip_of_every_persistence_variant() {
+        let dir = browser_dir(&temp_dir("meta-variants"), "u1");
+        for persistence in [
+            None,
+            Some(PersistenceMeta::Ephemeral),
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::None,
+            }),
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::Saved,
+            }),
+            Some(PersistenceMeta::Unknown),
+        ] {
+            let m = meta_with(persistence);
+            write_meta(&dir, &m).unwrap();
+            assert_eq!(read_meta(&dir), MetaRead::Ok(m));
+        }
+    }
+
+    #[test]
+    fn persistence_meta_json_forms() {
+        let json = |p: &PersistenceMeta| serde_json::to_string(p).unwrap();
+        assert_eq!(json(&PersistenceMeta::Ephemeral), r#"{"kind":"ephemeral"}"#);
+        assert_eq!(
+            json(&PersistenceMeta::Persistent {
+                baseline: Baseline::Saved
+            }),
+            r#"{"kind":"persistent","baseline":"saved"}"#
+        );
+    }
+
+    /// `meta.json` of a phase-2 meta plus `extra`, parsed by [`read_meta`].
+    fn read_with(name: &str, extra: &str) -> MetaRead {
+        let dir = temp_dir(name);
+        fs::write(
+            meta_path(&dir),
+            format!(
+                r#"{{"uuid":"u1","name":"n","origin_group":null,"migrated_from":null{extra}}}"#
+            ),
+        )
+        .unwrap();
+        read_meta(&dir)
+    }
+
+    #[test]
+    fn persistent_meta_without_baseline_reads_as_none() {
+        let MetaRead::Ok(m) = read_with(
+            "meta-no-baseline",
+            r#","persistence":{"kind":"persistent"}"#,
+        ) else {
+            panic!("unreadable");
+        };
+        assert_eq!(
+            m.persistence,
+            Some(PersistenceMeta::Persistent {
+                baseline: Baseline::None
+            })
+        );
+    }
+
+    #[test]
+    fn unknown_persistence_kind_reads_as_unknown() {
+        for extra in [
+            r#","persistence":{"kind":"shared"}"#,
+            r#","persistence":{"kind":"shared","owners":["a"]}"#,
+        ] {
+            let MetaRead::Ok(m) = read_with("meta-unknown-kind", extra) else {
+                panic!("unreadable: {extra}");
+            };
+            assert_eq!(m.persistence, Some(PersistenceMeta::Unknown), "{extra}");
+        }
+    }
+
+    #[test]
+    fn empty_persistence_or_unknown_baseline_is_unreadable() {
+        for extra in [
+            r#","persistence":{}"#,
+            r#","persistence":{"kind":"persistent","baseline":"later"}"#,
+        ] {
+            assert!(
+                matches!(read_with("meta-bad", extra), MetaRead::Unreadable(_)),
+                "{extra}"
+            );
+        }
+    }
+
+    #[test]
+    fn phase_two_meta_reads_without_binary_and_persistence() {
+        for extra in ["", r#","binary":null,"persistence":null"#] {
+            assert_eq!(
+                read_with("meta-phase-2", extra),
+                MetaRead::Ok(meta("u1", "n", None, None)),
+                "{extra}"
+            );
+        }
     }
 
     #[test]

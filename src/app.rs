@@ -3938,6 +3938,8 @@ impl App {
             name: group.name.clone(),
             origin_group: Some(group.uuid.clone()),
             migrated_from: None,
+            binary: None,
+            persistence: None,
         };
         let token = self.tokens.next();
         let result = browser::spawn_linked(&self.state_dir, &mut link, new_meta, |profile| {

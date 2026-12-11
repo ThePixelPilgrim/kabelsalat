@@ -2493,6 +2493,8 @@ mod tests {
             name: "n".to_string(),
             origin_group: None,
             migrated_from: from.map(str::to_string),
+            binary: None,
+            persistence: None,
         }
     }
 
