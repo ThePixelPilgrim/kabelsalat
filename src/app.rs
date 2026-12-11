@@ -2773,10 +2773,12 @@ impl App {
         // restores. The sweep and the orphan reaping work from this scan too.
         let scan = browsers::scan(&self.state_dir);
         self.load_browsers(&scan);
+        // `plan_links` keeps exactly the links to browsers `load_browsers`
+        // loaded from this scan (the same rule; a test in browsers.rs pins
+        // it), so every link
+        // left names a model.
         let broken = browsers::plan_links(&group_refs(&saved.groups), &scan);
         unlink_groups(&mut saved.groups, &broken);
-        let modelless = links_without_model(&saved.groups, |uuid| self.browsers.contains_key(uuid));
-        unlink_groups(&mut saved.groups, &modelless);
         self.sidebar_visible = saved.sidebar_visible;
         self.sidebar_order = saved.sidebar_order;
         // Kept whether or not any tab comes back: a queued kill belongs to a
@@ -7259,16 +7261,6 @@ fn settled_area(panes_visible: bool, has_panes: bool, wants_running: bool, queue
     panes_visible && (has_panes || wants_running || queued)
 }
 
-/// The uuids of the groups whose link names a browser `has_model` does not
-/// know: such a link is not a browser and is cleared. Pure.
-fn links_without_model(groups: &[SavedGroup], has_model: impl Fn(&str) -> bool) -> Vec<String> {
-    groups
-        .iter()
-        .filter(|g| g.browser.as_deref().is_some_and(|uuid| !has_model(uuid)))
-        .map(|g| g.uuid.clone())
-        .collect()
-}
-
 /// The browsers `groups` link, in order: what a group dropped with them
 /// takes along. Pure.
 fn linked_browsers(groups: &[SavedGroup]) -> Vec<String> {
@@ -9099,19 +9091,6 @@ mod tests {
     fn an_empty_area_without_a_page_coming_is_hidden() {
         // A failed start, or a close or a failed restart during a save.
         assert!(!settled_area(true, false, false, false));
-    }
-
-    #[test]
-    fn links_to_a_browser_without_a_model_are_cleared() {
-        let groups = [
-            saved_group("g1", "a", Some("b1")),
-            saved_group("g2", "b", Some("b2")),
-            saved_group("g3", "c", None),
-        ];
-        assert_eq!(
-            links_without_model(&groups, |uuid| uuid == "b1"),
-            vec!["g2".to_string()]
-        );
     }
 
     #[test]

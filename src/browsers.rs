@@ -458,30 +458,52 @@ fn replay_target(scan: &Scan, old: &str) -> Option<String> {
     })
 }
 
-/// The uuids of groups whose `browser` names a browser that yields no model:
-/// its directory is missing, its meta unreadable, or [`BrowserModel::load`]
-/// skips it (`Ephemeral`, `Unknown`) — and of groups linking a browser an
-/// earlier group in `groups` already links: a browser belongs to one group,
-/// the first keeps it. The app clears those links. Nothing is deleted.
+/// The uuids of groups whose `browser` names a browser that yields no model
+/// ([`yields_model`]): its directory is missing or trash, its meta
+/// unreadable or naming another uuid, or [`BrowserModel::load`] skips it
+/// (`Ephemeral`, `Unknown`) — and of groups linking a browser an earlier
+/// group in `groups` already links: a browser belongs to one group, the
+/// first keeps it. The app clears those links. Nothing is deleted.
 pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
-    let has_model = |entry: &ScanEntry| match &entry.meta {
-        MetaRead::Ok(meta) => matches!(BrowserModel::load(meta.clone()), Load::Model { .. }),
-        MetaRead::Missing | MetaRead::Unreadable(_) => false,
-    };
+    groups
+        .iter()
+        .zip(kept_links(groups, scan))
+        .filter(|(group, kept)| group.browser.is_some() && kept.is_none())
+        .map(|(group, _)| group.uuid.clone())
+        .collect()
+}
+
+/// Per group of `groups`, the link it keeps: its `browser` if that yields a
+/// model in `scan` and no earlier group links it already.
+fn kept_links(groups: &[GroupRef], scan: &Scan) -> Vec<Option<String>> {
     let mut kept = std::collections::HashSet::new();
     groups
         .iter()
-        .filter(|group| {
-            group.browser.as_ref().is_some_and(|browser| {
-                let healthy = scan
-                    .browsers
+        .map(|group| {
+            group.browser.clone().filter(|browser| {
+                scan.browsers
                     .iter()
-                    .any(|e| &e.name == browser && has_model(e));
-                !healthy || !kept.insert(browser.as_str())
+                    .any(|entry| &entry.name == browser && yields_model(entry))
+                    && kept.insert(browser.clone())
             })
         })
-        .map(|group| group.uuid.clone())
         .collect()
+}
+
+/// Whether the scanned browser directory `entry` yields a model at start-up:
+/// it is not trash, its meta is readable, names the directory's uuid, and
+/// [`BrowserModel::load`] makes a model of it. Pure.
+fn yields_model(entry: &ScanEntry) -> bool {
+    match &entry.meta {
+        MetaRead::Ok(meta) => {
+            let loads = match BrowserModel::load(meta.clone()) {
+                Load::Model { .. } => true,
+                Load::Skip => false,
+            };
+            loads && meta.uuid == entry.name && !is_trash(&entry.name)
+        }
+        MetaRead::Missing | MetaRead::Unreadable(_) => false,
+    }
 }
 
 /// What a start of a linked browser does first.
@@ -1745,32 +1767,18 @@ pub fn action_allowed(action: UserAction, maintenance_done: bool) -> bool {
 }
 
 /// `groups` as [`plan_migration`] should see them: a link to a browser of
-/// the pre-migration `scan` that yields no model — its directory missing,
-/// its meta unreadable, `Unknown`, `Ephemeral` or naming another uuid — is
-/// absent, so the migration may link the group to its old profile. A
-/// healthy browser, persistent or phase-2 (also a replay target without
-/// `profile/`), keeps its link. Pure.
+/// the pre-migration `scan` that yields no model ([`yields_model`]: its
+/// directory missing or trash, its meta unreadable, `Unknown`, `Ephemeral`
+/// or naming another uuid) is absent, and so is every link to a browser an
+/// earlier group links already, so the migration may link the group to its
+/// old profile. A healthy browser, persistent or phase-2 (also a replay
+/// target without `profile/`), keeps its first link. Pure.
 pub fn effective_links(groups: &[GroupRef], scan: &Scan) -> Vec<GroupRef> {
-    let has_model = |browser: &str| {
-        scan.browsers.iter().any(|entry| {
-            entry.name == browser
-                && !is_trash(&entry.name)
-                && match &entry.meta {
-                    MetaRead::Ok(meta) => {
-                        meta.uuid == entry.name
-                            && match BrowserModel::load(meta.clone()) {
-                                Load::Model { .. } => true,
-                                Load::Skip => false,
-                            }
-                    }
-                    MetaRead::Missing | MetaRead::Unreadable(_) => false,
-                }
-        })
-    };
     groups
         .iter()
-        .map(|group| GroupRef {
-            browser: group.browser.clone().filter(|browser| has_model(browser)),
+        .zip(kept_links(groups, scan))
+        .map(|(group, browser)| GroupRef {
+            browser,
             ..group.clone()
         })
         .collect()
@@ -3264,6 +3272,105 @@ mod tests {
         assert_eq!(
             plan_links(&groups, &scan),
             vec!["g3".to_string(), "g4".to_string(), "g5".to_string()]
+        );
+    }
+
+    #[test]
+    fn links_to_a_browser_whose_meta_names_another_uuid_or_to_trash_are_cleared() {
+        let groups = [
+            group("g1", "a", Some("b1")),
+            group("g2", "b", Some(".trash-b2-1-0")),
+        ];
+        let scan = Scan {
+            browsers: vec![
+                entry(
+                    "b1",
+                    MetaRead::Ok(meta("someone-else", "n", None, None)),
+                    &["meta.json", "profile"],
+                ),
+                entry(
+                    ".trash-b2-1-0",
+                    MetaRead::Ok(meta(".trash-b2-1-0", "n", None, None)),
+                    &["meta.json", "profile"],
+                ),
+            ],
+            old: vec![],
+        };
+        assert_eq!(
+            plan_links(&groups, &scan),
+            vec!["g1".to_string(), "g2".to_string()]
+        );
+    }
+
+    #[test]
+    fn startup_models_loads_exactly_the_browsers_links_may_keep() {
+        let p = |uuid: &str, persistence| {
+            MetaRead::Ok(BrowserMeta {
+                persistence,
+                ..meta(uuid, "n", None, None)
+            })
+        };
+        let saved = Some(PersistenceMeta::Persistent {
+            baseline: Baseline::Saved,
+        });
+        let scan = Scan {
+            browsers: vec![
+                entry(".trash-t-1-0", p(".trash-t-1-0", None), &["profile"]),
+                entry(
+                    "eph",
+                    p("eph", Some(PersistenceMeta::Ephemeral)),
+                    &["profile"],
+                ),
+                entry(
+                    "later",
+                    p("later", Some(PersistenceMeta::Unknown)),
+                    &["profile"],
+                ),
+                entry("missing", MetaRead::Missing, &["profile"]),
+                entry("other", p("someone-else", None), &["profile"]),
+                entry("phase2", p("phase2", None), &["profile"]),
+                entry("saved", p("saved", saved), &["profile"]),
+                entry("torn", MetaRead::Unreadable("eof".into()), &["profile"]),
+            ],
+            old: vec![],
+        };
+        let loaded: Vec<String> = startup_models(&scan)
+            .models
+            .iter()
+            .map(|(model, _)| model.id().uuid.clone())
+            .collect();
+        let kept: Vec<String> = scan
+            .browsers
+            .iter()
+            .filter(|entry| yields_model(entry))
+            .map(|entry| entry.name.clone())
+            .collect();
+        assert_eq!(loaded, kept);
+        assert_eq!(kept, vec!["phase2".to_string(), "saved".to_string()]);
+    }
+
+    #[test]
+    fn a_browser_linked_twice_is_linked_only_by_the_first_group_for_the_migration() {
+        let groups = [
+            group("g1", "a", Some("b1")),
+            group("g2", "b", Some("b1")),
+            group("g3", "c", Some("b1")),
+        ];
+        let scan = Scan {
+            browsers: vec![entry(
+                "b1",
+                MetaRead::Ok(meta("b1", "n", None, None)),
+                &["meta.json", "profile"],
+            )],
+            old: vec![],
+        };
+        assert_eq!(
+            effective_links(&groups, &scan),
+            vec![
+                group("g1", "a", Some("b1")),
+                group("g2", "b", None),
+                group("g3", "c", None),
+            ]
         );
     }
 
