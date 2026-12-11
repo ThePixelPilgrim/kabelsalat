@@ -554,7 +554,9 @@ fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
 /// which does. Only `killpg` is used: the leader's pid is already reaped, so
 /// signalling it directly could in principle reach a recycled pid, whereas a
 /// process *group* with that id only exists while a member of the original
-/// group is still alive.
+/// group is still alive. For the same reason it is the escalation used on
+/// pids that may already have been reaped by someone else
+/// ([`stop_all_at_exit`], [`reap_orphans`]).
 #[cfg(unix)]
 fn kill_group_remnants(pid: libc::pid_t) {
     if pid <= 0 {
@@ -703,9 +705,12 @@ pub fn terminate_child(child: &mut Child, grace: Duration) {
     kill_group_remnants(pid);
 }
 
-/// The pids of every browser child not yet reaped. `spawn` inserts the pid
-/// (= the process group id); it is removed only after the child has been
-/// reaped, so a pid in here cannot have been reused.
+/// The pids of the browser children still to be stopped. `spawn` inserts the
+/// pid (= the process group id). It is removed once the child is reaped or —
+/// in [`kill_now`] — once it is `SIGKILL`ed and either reaped or left an
+/// unreaped zombie, which pins the pid. Removal can lag the reap, so a pid in
+/// here may already be reaped and recycled: signal it only via `killpg`, whose
+/// group id stays allocated while any member of the original group lives.
 #[derive(Clone, Default, Debug)]
 pub struct LivePids(Arc<Mutex<HashSet<u32>>>);
 
@@ -799,9 +804,11 @@ fn stop_in_background_with<F>(
     }
 }
 
-/// The fallback when no stop worker can be spawned: `SIGKILL` the group,
-/// reap, delete `trash`, call `done`. Waits out no grace, so it is fit for the
-/// GTK thread.
+/// The fallback when no stop worker can be spawned: [`terminate_child`] with a
+/// zero grace — `SIGTERM` the group, then at once `SIGKILL` it and reap the
+/// child (a blocking `wait`, but only on a child already killed) — then drop
+/// the pid, delete `trash` and call `done`. Waits out no grace, so it is fit
+/// for the GTK thread.
 fn stop_without_thread<F: FnOnce()>(
     mut child: Child,
     trash: Option<PathBuf>,
@@ -840,6 +847,10 @@ pub fn reap_dead(mut child: Child, pids: &LivePids) {
 
 /// The never-blocking stop for `Drop`: `SIGKILL` the group, `try_wait` once,
 /// drop the pid from `pids`. Deletes nothing.
+///
+/// The pid is removed even when `try_wait` returns `Ok(None)` (the kill has
+/// not landed yet): the child is then left an unreaped zombie of ours, which
+/// keeps the pid from being reused, so the registry has nothing to guard.
 pub fn kill_now(child: &mut Child, pids: &LivePids) {
     let pid = child.id();
     #[cfg(unix)]
@@ -866,12 +877,15 @@ pub fn stop_all_at_exit(mut children: Vec<Child>, pids: &LivePids, grace: Durati
     while !pids.is_empty() && Instant::now() < deadline {
         std::thread::sleep(TERM_POLL);
     }
-    // Still registered means a worker has not reaped it yet, so the pid (=
-    // its group id) cannot have been reused. The worker reaps it once dead.
+    // A registered pid may already be reaped — a worker reaps inside
+    // `terminate_child` and only then removes it, and this is a snapshot — so
+    // the bare pid may have been recycled. Its process *group* cannot: every
+    // registered pid led its own group, and a group id stays allocated while
+    // any member lives. Hence `killpg` only, never a bare `kill`.
     #[cfg(unix)]
     for pid in pids.snapshot() {
         if let Ok(pid) = libc::pid_t::try_from(pid) {
-            signal_group(pid, libc::SIGKILL);
+            kill_group_remnants(pid);
         }
     }
 }
@@ -954,8 +968,11 @@ fn reap_orphans_in(
     while owners.iter().any(alive) && Instant::now() < deadline {
         std::thread::sleep(TERM_POLL);
     }
-    for pid in owners.iter().filter(|pid| alive(pid)) {
-        signal_group(*pid, libc::SIGKILL);
+    // Every owner's group, alive or not: an owner that exited on SIGTERM can
+    // leave helpers behind. `killpg` only — an exited owner's pid may have
+    // been recycled, its group id not while a member lives.
+    for pid in &owners {
+        kill_group_remnants(*pid);
     }
 }
 
@@ -1926,6 +1943,14 @@ mod tests {
     /// `script`; returns once it printed "ready", so traps are installed.
     #[cfg(unix)]
     fn spawn_ready(script: &str, args: &[&str]) -> Child {
+        spawn_ready_with(script, args, true)
+    }
+
+    /// [`spawn_ready`], but left in our own process group when `isolate` is
+    /// false: its pid then names no process group, so only a bare `kill`
+    /// reaches it.
+    #[cfg(unix)]
+    fn spawn_ready_with(script: &str, args: &[&str], isolate: bool) -> Child {
         use std::io::Read as _;
         let mut command = Command::new("sh");
         command
@@ -1936,7 +1961,9 @@ mod tests {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        isolate_process_group(&mut command);
+        if isolate {
+            isolate_process_group(&mut command);
+        }
         let mut child = command.spawn().unwrap();
         let mut out = child.stdout.take().unwrap();
         let mut buf = [0u8; 6];
@@ -2088,20 +2115,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn stop_in_background_without_trash_deletes_nothing() {
-        let dir = tmp_dir("stop-no-trash");
-        let profile = dir.join("profile");
-        std::fs::create_dir_all(&profile).unwrap();
-        let child = spawn_ready(POLITE, &[]);
+    fn stop_without_thread_without_trash_still_kills_reaps_and_calls_done() {
+        let child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
         let pids = LivePids::default();
-        pids.insert(child.id());
-        let (done, rx) = done_channel();
-        stop_in_background_with(child, None, pids.clone(), Duration::from_secs(5), done);
-        rx.recv_timeout(Duration::from_secs(5))
-            .expect("done not called");
-        assert!(profile.exists());
-        assert!(pids.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
+        pids.insert(pid);
+        let mut called = false;
+        stop_without_thread(child, None, &pids, || called = true);
+        assert!(called, "done not called");
+        assert!(pids.is_empty(), "pid left in the registry");
+        // Reaped, not merely killed: no zombie is left.
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "not reaped");
     }
 
     #[cfg(unix)]
@@ -2176,13 +2200,13 @@ mod tests {
         for id in &ids {
             pids.insert(*id);
         }
-        let grace = Duration::from_millis(150);
+        let grace = Duration::from_millis(300);
         let start = Instant::now();
         stop_all_at_exit(children, &pids, grace);
         let elapsed = start.elapsed();
         assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
         assert!(
-            elapsed < grace * 2,
+            elapsed < Duration::from_millis(600),
             "grace paid more than once: {elapsed:?}"
         );
         assert!(pids.is_empty(), "own children left in the registry");
@@ -2204,14 +2228,62 @@ mod tests {
         let (done, rx) = done_channel();
         // A worker that would otherwise wait for a long time.
         stop_in_background_with(child, None, pids.clone(), Duration::from_secs(30), done);
-        let grace = Duration::from_millis(150);
+        let grace = Duration::from_millis(300);
         let start = Instant::now();
         stop_all_at_exit(Vec::new(), &pids, grace);
-        assert!(start.elapsed() < Duration::from_secs(2));
+        let elapsed = start.elapsed();
+        // The wait for the worker ran: the child was not killed at once.
+        assert!(elapsed >= grace, "did not wait for the worker: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
         rx.recv_timeout(Duration::from_secs(3))
             .expect("worker never saw its child die");
         assert!(dead_in_proc(pid));
         assert!(pids.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_shares_one_deadline_between_own_and_worker_held_children() {
+        let own = spawn_ready(STUBBORN, &[]);
+        let own_pid = own.id();
+        let held = spawn_ready(STUBBORN, &[]);
+        let held_pid = held.id();
+        let pids = LivePids::default();
+        pids.insert(own_pid);
+        pids.insert(held_pid);
+        let (done, rx) = done_channel();
+        stop_in_background_with(held, None, pids.clone(), Duration::from_secs(30), done);
+        let grace = Duration::from_millis(300);
+        let start = Instant::now();
+        stop_all_at_exit(vec![own], &pids, grace);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
+        assert!(
+            elapsed < Duration::from_millis(600),
+            "the worker-held phase got a grace of its own: {elapsed:?}"
+        );
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("worker never saw its child die");
+        assert!(dead_in_proc(own_pid) && dead_in_proc(held_pid));
+        assert!(pids.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_never_signals_a_bare_registered_pid() {
+        // A registered pid that names no process group stands for a pid a
+        // worker reaped (and the kernel may have recycled) but has not yet
+        // removed: only `killpg` may be used on registry entries.
+        let mut bare = spawn_ready_with(STUBBORN, &[], false);
+        let pid = bare.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        stop_all_at_exit(Vec::new(), &pids, Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = matches!(bare.try_wait(), Ok(None));
+        let _ = bare.kill();
+        let _ = bare.wait();
+        assert!(survived, "a bare pid from the registry was SIGKILLed");
     }
 
     #[test]
@@ -2293,6 +2365,8 @@ mod tests {
             Duration::from_secs(5),
         );
         assert!(dead_in_proc(orphan.id()), "the real owner survived");
+        // The bystander dies on SIGTERM; give a wrongly sent one time to land.
+        std::thread::sleep(Duration::from_millis(200));
         assert!(
             matches!(bystander.try_wait(), Ok(None)),
             "a process with another profile was signalled"
@@ -2300,6 +2374,66 @@ mod tests {
         terminate_child(&mut bystander, TEST_GRACE);
         let _ = orphan.wait();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_kills_helpers_left_in_the_group_of_an_owner_that_exited() {
+        let dir = tmp_dir("orphan-helpers");
+        let profile = dir.join("a");
+        let pidfile = dir.join("helper.pid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let arg = format!("--user-data-dir={}", profile.display());
+        // The helper inherits the ignored SIGTERM; the leader then exits on it.
+        let mut orphan = spawn_ready(
+            "trap '' TERM; sleep 300 & echo $! > \"$2\"; trap 'exit 0' TERM; echo ready; while :; do :; done",
+            &[&arg, pidfile.to_str().unwrap()],
+        );
+        let helper: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!dead_in_proc(helper), "the helper never started");
+        locked_profile(&dir, "a", "testhost", orphan.id());
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_secs(5),
+        );
+        let gone = wait_dead(helper);
+        if !gone {
+            // SAFETY: test cleanup of the helper we just confirmed alive.
+            unsafe { libc::kill(helper as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone, "helper {helper} survived its exited owner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_never_sigkills_a_bare_pid() {
+        // An owner outside a process group of its own: the escalation is
+        // `killpg` only, so it cannot reach a recycled pid either.
+        let dir = tmp_dir("orphan-bare");
+        let profile = dir.join("a");
+        let arg = format!("--user-data-dir={}", profile.display());
+        let mut owner = spawn_ready_with(STUBBORN, &[&arg], false);
+        locked_profile(&dir, "a", "testhost", owner.id());
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_millis(50),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = matches!(owner.try_wait(), Ok(None));
+        let _ = owner.kill();
+        let _ = owner.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(survived, "a bare pid was SIGKILLed");
     }
 
     #[cfg(unix)]
