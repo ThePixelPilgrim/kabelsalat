@@ -247,6 +247,35 @@ fn child_names(dir: &Path) -> Vec<String> {
     names
 }
 
+/// One start-up deletion, with paths relative to the state directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SweepStep {
+    /// Delete the tree (a `.trash-*` entry).
+    RemoveTree(PathBuf),
+    /// `rmdir`: fails harmlessly while the directory is not empty or gone.
+    RemoveEmptyDir(PathBuf),
+}
+
+/// The start-up sweep over `scan`: every `.trash-*` entry of both roots is
+/// removed, an empty browser directory and the old root are `rmdir`ed. No
+/// other browser directory is touched, and `state.json` plays no part.
+pub fn plan_sweep(scan: &Scan) -> Vec<SweepStep> {
+    let mut steps = Vec::new();
+    for entry in &scan.browsers {
+        let path = Path::new(ROOT).join(&entry.name);
+        if is_trash(&entry.name) {
+            steps.push(SweepStep::RemoveTree(path));
+        } else if entry.children.is_empty() {
+            steps.push(SweepStep::RemoveEmptyDir(path));
+        }
+    }
+    for name in scan.old.iter().filter(|name| is_trash(name)) {
+        steps.push(SweepStep::RemoveTree(Path::new(OLD_ROOT).join(name)));
+    }
+    steps.push(SweepStep::RemoveEmptyDir(PathBuf::from(OLD_ROOT)));
+    steps
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -515,5 +544,91 @@ mod tests {
         assert!(matches!(got.browsers[0].meta, MetaRead::Unreadable(_)));
         assert_eq!(got.browsers[0].children, vec!["meta.json".to_string()]);
         assert!(got.old.is_empty());
+    }
+
+    fn entry(name: &str, meta: MetaRead, children: &[&str]) -> ScanEntry {
+        ScanEntry {
+            name: name.into(),
+            meta,
+            children: children.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    fn old_root_rmdir() -> SweepStep {
+        SweepStep::RemoveEmptyDir(PathBuf::from("browsers"))
+    }
+
+    #[test]
+    fn sweep_removes_trash_with_baseline() {
+        let scan = Scan {
+            browsers: vec![entry(
+                ".trash-b1-1-0",
+                MetaRead::Ok(meta("b1", "n", None, None)),
+                &["baseline", "meta.json", "profile"],
+            )],
+            old: vec![],
+        };
+        assert_eq!(
+            plan_sweep(&scan),
+            vec![
+                SweepStep::RemoveTree(PathBuf::from("browser-profiles/.trash-b1-1-0")),
+                old_root_rmdir(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_removes_trash_in_old_root() {
+        let scan = Scan {
+            browsers: vec![],
+            old: vec![".trash-g1-1-0".into(), "g2".into()],
+        };
+        assert_eq!(
+            plan_sweep(&scan),
+            vec![
+                SweepStep::RemoveTree(PathBuf::from("browsers/.trash-g1-1-0")),
+                old_root_rmdir(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_removes_empty_browser_dir() {
+        let scan = Scan {
+            browsers: vec![entry("b1", MetaRead::Missing, &[])],
+            old: vec![],
+        };
+        assert_eq!(
+            plan_sweep(&scan),
+            vec![
+                SweepStep::RemoveEmptyDir(PathBuf::from("browser-profiles/b1")),
+                old_root_rmdir(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_keeps_dir_without_meta_but_with_children() {
+        let scan = Scan {
+            browsers: vec![
+                entry("b1", MetaRead::Missing, &["profile"]),
+                entry("b2", MetaRead::Unreadable("eof".into()), &["meta.json"]),
+            ],
+            old: vec![],
+        };
+        assert_eq!(plan_sweep(&scan), vec![old_root_rmdir()]);
+    }
+
+    #[test]
+    fn sweep_keeps_dir_with_meta() {
+        let scan = Scan {
+            browsers: vec![entry(
+                "b1",
+                MetaRead::Ok(meta("b1", "n", None, None)),
+                &["meta.json", "profile"],
+            )],
+            old: vec![],
+        };
+        assert_eq!(plan_sweep(&scan), vec![old_root_rmdir()]);
     }
 }
