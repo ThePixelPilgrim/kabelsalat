@@ -1164,6 +1164,16 @@ mod tests {
     }
 
     #[test]
+    fn write_meta_failing_after_the_temp_file_leaves_no_temp_file() {
+        // A directory in meta.json's place makes the final rename fail, for
+        // root too, after the temp file was written.
+        let dir = temp_dir("meta-fails");
+        fs::create_dir_all(meta_path(&dir).join("x")).unwrap();
+        assert!(write_meta(&dir, &meta("u1", "n", None, None)).is_err());
+        assert_eq!(names_in(&dir), vec!["meta.json".to_string()]);
+    }
+
+    #[test]
     fn scan_without_roots_is_empty() {
         let state = temp_dir("scan-none");
         assert_eq!(scan(&state), Scan::default());
@@ -1567,6 +1577,29 @@ mod tests {
         assert_eq!(
             migrate(&groups, &scan),
             vec![link("g1", "n0"), rename("g1", "n0")]
+        );
+    }
+
+    #[test]
+    fn migration_never_targets_a_directory_not_named_after_its_meta() {
+        // A copy of a replay target under another name: its meta matches,
+        // but a Rename to `n0` would land elsewhere.
+        let groups = [group("g1", "work", None)];
+        let scan = Scan {
+            browsers: vec![entry(
+                "copy",
+                MetaRead::Ok(meta("n0", "work", Some("g1"), Some("g1"))),
+                &["meta.json"],
+            )],
+            old: vec!["g1".into()],
+        };
+        assert_eq!(
+            migrate(&groups, &scan),
+            vec![
+                MigrationStep::CreateMeta(meta("n1", "work", Some("g1"), Some("g1"))),
+                link("g1", "n1"),
+                rename("g1", "n1"),
+            ]
         );
     }
 
