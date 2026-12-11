@@ -860,7 +860,7 @@ impl BrowserModel {
     }
 
     /// The token of the current incarnation; none while stopped or copying.
-    fn token(&self) -> Option<Token> {
+    pub fn token(&self) -> Option<Token> {
         match self {
             BrowserModel::Ephemeral { life, .. } => match life {
                 EphemeralLife::Starting { token }
@@ -1320,7 +1320,7 @@ pub type Step = (Option<BrowserModel>, Vec<Effect>);
 
 impl Event {
     /// The incarnation a token event is about.
-    fn token(&self) -> Option<Token> {
+    pub fn token(&self) -> Option<Token> {
         match self {
             Event::Spawned { token, .. }
             | Event::SpawnFailed { token, .. }
@@ -1627,6 +1627,162 @@ pub fn confirm(action: UserAction, menu: &Menu) -> Option<Confirm> {
 }
 
 // lifecycle:end
+
+/// The event a menu action feeds the browser's model.
+pub fn action_event(action: UserAction) -> Event {
+    match action {
+        UserAction::SaveBaseline => Event::SaveBaseline,
+        UserAction::ResetToBaseline => Event::ResetToBaseline,
+        UserAction::Delete => Event::Delete,
+    }
+}
+
+/// One entry of the browser menus (header popover, tab context menu).
+/// "Save baseline" and "Update baseline…" are two entries, at most one of
+/// them enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MenuEntry {
+    SaveBaseline,
+    UpdateBaseline,
+    Reset,
+    Delete,
+    Close,
+}
+
+impl MenuEntry {
+    /// Every entry, in menu order.
+    pub const ALL: [MenuEntry; 5] = [
+        MenuEntry::SaveBaseline,
+        MenuEntry::UpdateBaseline,
+        MenuEntry::Reset,
+        MenuEntry::Delete,
+        MenuEntry::Close,
+    ];
+
+    /// Whether `menu` offers this entry now.
+    pub fn enabled(self, menu: &Menu) -> bool {
+        match self {
+            MenuEntry::SaveBaseline => menu.save == SaveEntry::Save,
+            MenuEntry::UpdateBaseline => menu.save == SaveEntry::Update,
+            MenuEntry::Reset => menu.reset,
+            MenuEntry::Delete => menu.delete,
+            MenuEntry::Close => menu.close,
+        }
+    }
+
+    /// The user action behind the entry; `None` for "Close browser", which
+    /// has its own message.
+    pub fn action(self) -> Option<UserAction> {
+        match self {
+            MenuEntry::SaveBaseline | MenuEntry::UpdateBaseline => Some(UserAction::SaveBaseline),
+            MenuEntry::Reset => Some(UserAction::ResetToBaseline),
+            MenuEntry::Delete => Some(UserAction::Delete),
+            MenuEntry::Close => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MenuEntry::SaveBaseline => "Save baseline",
+            MenuEntry::UpdateBaseline => "Update baseline…",
+            MenuEntry::Reset => "Reset to baseline…",
+            MenuEntry::Delete => "Delete completely…",
+            MenuEntry::Close => "Close browser",
+        }
+    }
+
+    /// The entry's action name, unique among the entries.
+    pub fn name(self) -> &'static str {
+        match self {
+            MenuEntry::SaveBaseline => "save-baseline",
+            MenuEntry::UpdateBaseline => "update-baseline",
+            MenuEntry::Reset => "reset-to-baseline",
+            MenuEntry::Delete => "delete",
+            MenuEntry::Close => "close",
+        }
+    }
+}
+
+/// How a [`Notice`] reaches the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeChannel {
+    /// A dialog, at most one per start-up batch of browser restores.
+    StartDialog,
+    Dialog,
+    Toast,
+}
+
+/// How to tell the user `notice`, and the text.
+pub fn notice_show(notice: &Notice) -> (NoticeChannel, String) {
+    match notice {
+        Notice::SpawnFailed(error) => (NoticeChannel::StartDialog, error.clone()),
+        Notice::CdpTimeout => (
+            NoticeChannel::Toast,
+            "The browser published no CDP endpoint within 10 seconds and was stopped.".into(),
+        ),
+        Notice::CopyFailed { op, error } => {
+            let what = match op {
+                CopyOp::SaveBaseline => "The browser's baseline could not be saved",
+                CopyOp::ResetToBaseline => "The browser could not be reset to its baseline",
+            };
+            (NoticeChannel::Dialog, format!("{what}: {error}"))
+        }
+        Notice::BinaryChanged { from, to } => (
+            NoticeChannel::Dialog,
+            format!(
+                "The browser's profile was made with {from}, which was not found, so it \
+                 was started with {to}. Logins saved with {from} will be missing."
+            ),
+        ),
+    }
+}
+
+/// The browsers found at start-up: see [`startup_models`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct StartupModels {
+    /// Every browser that yields a model, stopped, with whether its meta is
+    /// to be written once (a phase-2 meta).
+    pub models: Vec<(BrowserModel, bool)>,
+    /// One line per browser directory that is left alone and reported: an
+    /// unreadable meta, a meta of a later version (`Unknown`), or one that
+    /// names another uuid than its directory.
+    pub problems: Vec<String>,
+}
+
+/// Load every browser of the start-up `scan` ([`BrowserModel::load`]). Trash,
+/// directories without a meta and ephemeral browsers (the sweep's) are
+/// skipped silently.
+pub fn startup_models(scan: &Scan) -> StartupModels {
+    let mut found = StartupModels::default();
+    for entry in scan.browsers.iter().filter(|e| !is_trash(&e.name)) {
+        let name = &entry.name;
+        match &entry.meta {
+            MetaRead::Missing => {}
+            MetaRead::Unreadable(err) => {
+                found
+                    .problems
+                    .push(format!("{name}: unreadable meta.json ({err})"));
+            }
+            MetaRead::Ok(meta) if &meta.uuid != name => {
+                found.problems.push(format!(
+                    "{name}: meta.json names another browser ({})",
+                    meta.uuid
+                ));
+            }
+            MetaRead::Ok(meta) => match BrowserModel::load(meta.clone()) {
+                Load::Model { model, rewrite } => found.models.push((model, rewrite)),
+                Load::Skip => match meta.persistence {
+                    Some(PersistenceMeta::Unknown) => found
+                        .problems
+                        .push(format!("{name}: written by a newer version of kabelsalat")),
+                    Some(PersistenceMeta::Ephemeral | PersistenceMeta::Persistent { .. })
+                    | None => {}
+                },
+            },
+        }
+    }
+    found
+}
 
 /// Regenerable Chromium caches, skipped by [`copy_profile`] at any depth.
 pub const CACHE_DIRS: &[&str] = &[
@@ -5128,5 +5284,209 @@ mod tests {
         assert_eq!(names_in(&dir), vec!["baseline", "profile"]);
         assert_eq!(read(&dir, "baseline/f"), "b");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // --- phase 3: what the app shows and loads ------------------------------
+
+    #[test]
+    fn each_user_action_is_its_event() {
+        assert_eq!(action_event(UserAction::SaveBaseline), Event::SaveBaseline);
+        assert_eq!(
+            action_event(UserAction::ResetToBaseline),
+            Event::ResetToBaseline
+        );
+        assert_eq!(action_event(UserAction::Delete), Event::Delete);
+    }
+
+    fn menu(save: SaveEntry, reset: bool, delete: bool, close: bool) -> Menu {
+        Menu {
+            save,
+            reset,
+            delete,
+            close,
+            lock: true,
+        }
+    }
+
+    #[test]
+    fn save_and_update_are_two_entries_of_which_at_most_one_is_enabled() {
+        let save = menu(SaveEntry::Save, false, false, false);
+        assert!(MenuEntry::SaveBaseline.enabled(&save));
+        assert!(!MenuEntry::UpdateBaseline.enabled(&save));
+        let update = menu(SaveEntry::Update, false, false, false);
+        assert!(!MenuEntry::SaveBaseline.enabled(&update));
+        assert!(MenuEntry::UpdateBaseline.enabled(&update));
+        let busy = menu(SaveEntry::Unavailable, false, false, false);
+        assert!(!MenuEntry::SaveBaseline.enabled(&busy));
+        assert!(!MenuEntry::UpdateBaseline.enabled(&busy));
+    }
+
+    #[test]
+    fn reset_delete_and_close_follow_the_menu() {
+        let none = menu(SaveEntry::Unavailable, false, false, false);
+        let all = menu(SaveEntry::Unavailable, true, true, true);
+        for entry in [MenuEntry::Reset, MenuEntry::Delete, MenuEntry::Close] {
+            assert!(!entry.enabled(&none), "{entry:?}");
+            assert!(entry.enabled(&all), "{entry:?}");
+        }
+        let only_reset = menu(SaveEntry::Unavailable, true, false, false);
+        assert!(MenuEntry::Reset.enabled(&only_reset));
+        assert!(!MenuEntry::Delete.enabled(&only_reset));
+        assert!(!MenuEntry::Close.enabled(&only_reset));
+    }
+
+    #[test]
+    fn every_entry_but_close_is_a_user_action_with_a_label_and_a_name() {
+        assert_eq!(
+            MenuEntry::SaveBaseline.action(),
+            Some(UserAction::SaveBaseline)
+        );
+        assert_eq!(
+            MenuEntry::UpdateBaseline.action(),
+            Some(UserAction::SaveBaseline)
+        );
+        assert_eq!(MenuEntry::Reset.action(), Some(UserAction::ResetToBaseline));
+        assert_eq!(MenuEntry::Delete.action(), Some(UserAction::Delete));
+        assert_eq!(MenuEntry::Close.action(), None);
+        assert_eq!(MenuEntry::SaveBaseline.label(), "Save baseline");
+        assert_eq!(MenuEntry::UpdateBaseline.label(), "Update baseline…");
+        assert_eq!(MenuEntry::Reset.label(), "Reset to baseline…");
+        assert_eq!(MenuEntry::Delete.label(), "Delete completely…");
+        assert_eq!(MenuEntry::Close.label(), "Close browser");
+        let names: std::collections::HashSet<&str> =
+            MenuEntry::ALL.iter().map(|e| e.name()).collect();
+        assert_eq!(names.len(), MenuEntry::ALL.len());
+    }
+
+    #[test]
+    fn a_failed_start_is_a_start_dialog_with_the_error() {
+        assert_eq!(
+            notice_show(&Notice::SpawnFailed(
+                "Chromium could not be started.".into()
+            )),
+            (
+                NoticeChannel::StartDialog,
+                "Chromium could not be started.".to_string()
+            )
+        );
+    }
+
+    #[test]
+    fn a_cdp_timeout_is_a_toast() {
+        let (channel, text) = notice_show(&Notice::CdpTimeout);
+        assert_eq!(channel, NoticeChannel::Toast);
+        assert!(text.contains("10 seconds"), "{text}");
+    }
+
+    #[test]
+    fn a_failed_copy_is_a_dialog_naming_the_operation_and_the_error() {
+        let (channel, text) = notice_show(&Notice::CopyFailed {
+            op: CopyOp::SaveBaseline,
+            error: "disk full".into(),
+        });
+        assert_eq!(channel, NoticeChannel::Dialog);
+        assert!(text.contains("baseline could not be saved"), "{text}");
+        assert!(text.contains("disk full"), "{text}");
+        let (channel, text) = notice_show(&Notice::CopyFailed {
+            op: CopyOp::ResetToBaseline,
+            error: "disk full".into(),
+        });
+        assert_eq!(channel, NoticeChannel::Dialog);
+        assert!(text.contains("could not be reset"), "{text}");
+        assert!(text.contains("disk full"), "{text}");
+    }
+
+    #[test]
+    fn a_changed_binary_is_a_dialog_saying_which_logins_are_missing() {
+        let (channel, text) = notice_show(&Notice::BinaryChanged {
+            from: "google-chrome".into(),
+            to: "chromium".into(),
+        });
+        assert_eq!(channel, NoticeChannel::Dialog);
+        assert!(
+            text.contains("Logins saved with google-chrome will be missing"),
+            "{text}"
+        );
+        assert!(text.contains("chromium"), "{text}");
+    }
+
+    fn persistent_meta(uuid: &str, persistence: Option<PersistenceMeta>) -> BrowserMeta {
+        BrowserMeta {
+            persistence,
+            ..meta(uuid, "n", Some("g1"), None)
+        }
+    }
+
+    #[test]
+    fn startup_loads_every_browser_with_a_model_and_reports_the_unknown_and_unreadable() {
+        let scan = Scan {
+            browsers: vec![
+                entry(
+                    ".trash-x",
+                    MetaRead::Ok(persistent_meta(".trash-x", None)),
+                    &["profile"],
+                ),
+                entry(
+                    "eph",
+                    MetaRead::Ok(persistent_meta("eph", Some(PersistenceMeta::Ephemeral))),
+                    &["meta.json"],
+                ),
+                entry("gone", MetaRead::Missing, &[]),
+                entry(
+                    "old",
+                    MetaRead::Ok(persistent_meta("old", None)),
+                    &["meta.json"],
+                ),
+                entry(
+                    "other",
+                    MetaRead::Ok(persistent_meta("not-other", None)),
+                    &["meta.json"],
+                ),
+                entry(
+                    "saved",
+                    MetaRead::Ok(persistent_meta(
+                        "saved",
+                        Some(PersistenceMeta::Persistent {
+                            baseline: Baseline::Saved,
+                        }),
+                    )),
+                    &["meta.json"],
+                ),
+                entry("torn", MetaRead::Unreadable("EOF".into()), &["meta.json"]),
+                entry(
+                    "later",
+                    MetaRead::Ok(persistent_meta("later", Some(PersistenceMeta::Unknown))),
+                    &["meta.json"],
+                ),
+            ],
+            old: Vec::new(),
+        };
+        let found = startup_models(&scan);
+        let loaded: Vec<(&str, bool)> = found
+            .models
+            .iter()
+            .map(|(model, rewrite)| (model.id().uuid.as_str(), *rewrite))
+            .collect();
+        assert_eq!(loaded, vec![("old", true), ("saved", false)]);
+        assert_eq!(
+            found.models[1].0,
+            BrowserModel::Persistent {
+                id: Identity {
+                    uuid: "saved".into(),
+                    name: "n".into(),
+                    origin_group: Some("g1".into()),
+                    migrated_from: None,
+                    binary: None,
+                    port: None,
+                },
+                baseline: Baseline::Saved,
+                life: PersistentLife::Stopped,
+            }
+        );
+        assert_eq!(found.problems.len(), 3, "{:?}", found.problems);
+        assert!(found.problems[0].contains("other"), "{:?}", found.problems);
+        assert!(found.problems[1].contains("torn"), "{:?}", found.problems);
+        assert!(found.problems[1].contains("EOF"), "{:?}", found.problems);
+        assert!(found.problems[2].contains("later"), "{:?}", found.problems);
     }
 }
