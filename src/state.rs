@@ -744,49 +744,6 @@ impl PaneKind {
     }
 }
 
-/// Transitional: the per-group pane slots `src/app.rs` still keys its
-/// per-group hosts by, one page of each at most. Goes with those hosts when
-/// the app moves to one global host keyed by [`PaneKind`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaneSlot {
-    Browser,
-    Android,
-}
-
-impl PaneSlot {
-    /// The tab title in the pane area.
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Browser => "Browser",
-            Self::Android => "Android",
-        }
-    }
-
-    /// The GTK widget name a pane carries, so a tab-view page can be mapped
-    /// back to its slot from its child widget.
-    pub fn widget_name(self) -> &'static str {
-        match self {
-            Self::Browser => "pane-browser",
-            Self::Android => "pane-android",
-        }
-    }
-
-    /// Inverse of [`PaneSlot::widget_name`]. Pure.
-    pub fn from_widget_name(name: &str) -> Option<Self> {
-        [Self::Browser, Self::Android]
-            .into_iter()
-            .find(|slot| slot.widget_name() == name)
-    }
-
-    /// The other slot.
-    pub fn other(self) -> Self {
-        match self {
-            Self::Browser => Self::Android,
-            Self::Android => Self::Browser,
-        }
-    }
-}
-
 /// The page a group shows: its selection if open, else its home if open,
 /// else the first page; `None` for an empty host. Pure.
 pub fn resolve_selection(
@@ -934,28 +891,18 @@ pub fn browser_key_step(facts: BrowserKeyFacts) -> BrowserKeyStep {
     }
 }
 
-/// Transitional, with [`PaneSlot`]: the front slot after `opened` joined a
-/// per-group area. An interactive open puts it in front; a quiet one (CLI,
-/// restore) leaves the front alone unless there is no other pane to be in
-/// front. The caller guarantees `opened` was not already open. Pure.
-pub fn front_after_open(
-    front: PaneSlot,
-    opened: PaneSlot,
-    other_open: bool,
-    quiet: bool,
-) -> PaneSlot {
-    if quiet && other_open { front } else { opened }
-}
-
-/// Transitional, with [`PaneSlot`]: the front slot after `closed` left the
-/// area: the remaining pane when the closed one was in front, otherwise
-/// unchanged. The caller guarantees `closed` was open. Pure.
-pub fn front_after_close(front: PaneSlot, closed: PaneSlot, other_open: bool) -> PaneSlot {
-    if front == closed && other_open {
-        closed.other()
-    } else {
-        front
-    }
+/// The app's terminal/pane split at start-up: the saved global value, else
+/// (a file from before the split was global) the split of the saved active
+/// tab's group, else the default. Pure.
+pub fn saved_split(saved: &SavedState) -> f64 {
+    saved.browser_split.unwrap_or_else(|| {
+        saved
+            .active
+            .as_deref()
+            .and_then(|uuid| saved.tabs.iter().find(|t| t.uuid == uuid))
+            .and_then(|tab| saved.groups.iter().find(|g| g.id == tab.group))
+            .map_or(DEFAULT_BROWSER_SPLIT, |g| g.browser_split)
+    })
 }
 
 /// Whether the acting group's area is visible after a quiet open (`kabelsalat
@@ -2220,19 +2167,6 @@ mod tests {
     }
 
     #[test]
-    fn a_pane_slot_round_trips_through_its_widget_name() {
-        for slot in [PaneSlot::Browser, PaneSlot::Android] {
-            assert_eq!(PaneSlot::from_widget_name(slot.widget_name()), Some(slot));
-        }
-        assert_eq!(PaneSlot::from_widget_name(""), None);
-        assert_eq!(PaneSlot::from_widget_name("KstWaylandPane"), None);
-        assert_eq!(PaneSlot::Browser.title(), "Browser");
-        assert_eq!(PaneSlot::Android.title(), "Android");
-        assert_eq!(PaneSlot::Browser.other(), PaneSlot::Android);
-        assert_eq!(PaneSlot::Android.other(), PaneSlot::Browser);
-    }
-
-    #[test]
     fn a_group_shows_its_open_selection_else_its_open_home_else_the_first_page() {
         let pages = [PaneKind::Android, browser("a"), browser("h")];
         // Selected and open.
@@ -2408,52 +2342,21 @@ mod tests {
     }
 
     #[test]
-    fn an_opened_pane_goes_in_front_unless_it_opened_quietly_next_to_another() {
-        // Interactive open: always in front.
-        assert_eq!(
-            front_after_open(PaneSlot::Browser, PaneSlot::Android, true, false),
-            PaneSlot::Android
-        );
-        // Quiet (CLI, restore) next to another pane: front untouched.
-        assert_eq!(
-            front_after_open(PaneSlot::Browser, PaneSlot::Android, true, true),
-            PaneSlot::Browser
-        );
-        // Quiet but alone: nothing else can be in front.
-        assert_eq!(
-            front_after_open(PaneSlot::Browser, PaneSlot::Android, false, true),
-            PaneSlot::Android
-        );
-    }
-
-    #[test]
-    fn a_pane_opened_after_the_last_one_closed_replaces_the_stale_front() {
-        // The Android pane closed last, leaving `front` stale at Android.
-        let front = front_after_close(PaneSlot::Android, PaneSlot::Android, false);
-        for quiet in [false, true] {
-            assert_eq!(
-                front_after_open(front, PaneSlot::Browser, false, quiet),
-                PaneSlot::Browser
-            );
-        }
-    }
-
-    #[test]
-    fn closing_the_front_pane_fronts_the_other_one() {
-        assert_eq!(
-            front_after_close(PaneSlot::Android, PaneSlot::Android, true),
-            PaneSlot::Browser
-        );
-        // Closing the pane behind changes nothing.
-        assert_eq!(
-            front_after_close(PaneSlot::Android, PaneSlot::Browser, true),
-            PaneSlot::Android
-        );
-        // Nothing left: the value no longer matters, and is left alone.
-        assert_eq!(
-            front_after_close(PaneSlot::Android, PaneSlot::Android, false),
-            PaneSlot::Android
-        );
+    fn the_global_split_is_the_saved_one_else_the_saved_active_groups() {
+        let mut saved = sample_state();
+        // A file from before the global split: the active tab "bbb" is in
+        // group 1, whose split stands in.
+        assert_eq!(saved_split(&saved), 640.0);
+        // The global value wins once there is one.
+        saved.browser_split = Some(500.0);
+        assert_eq!(saved_split(&saved), 500.0);
+        // No active tab, or one whose group is gone: the default.
+        saved.browser_split = None;
+        saved.active = None;
+        assert_eq!(saved_split(&saved), DEFAULT_BROWSER_SPLIT);
+        saved.active = Some("bbb".into());
+        saved.groups.retain(|g| g.id != 1);
+        assert_eq!(saved_split(&saved), DEFAULT_BROWSER_SPLIT);
     }
 
     #[test]

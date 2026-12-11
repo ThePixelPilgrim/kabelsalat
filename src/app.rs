@@ -33,7 +33,7 @@ use crate::overview::tagger::{self, ENV_LINKS, ENV_TAG_MARK, NodeSummary, Tags, 
 use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
 use crate::state::{
-    self, AgentKind, AgentSession, BrowserKeyStep, PaneSlot, SavedGroup, SavedState, SavedTab,
+    self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, SavedGroup, SavedState, SavedTab,
     SidebarOrder,
 };
 use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl, TmuxError};
@@ -436,16 +436,13 @@ pub struct Group {
     /// machine). Dropping it stops the session and closes the pane.
     android: Option<Android>,
     /// Whether the pane area is shown rather than hidden. Only meaningful
-    /// while a pane is open; hidden panes keep running.
+    /// while the global host has a page; hidden pages keep running.
     panes_visible: bool,
-    /// Which pane the area shows on top when it holds more than one. Runtime
-    /// only: a restart brings the browser back in front.
-    front_pane: PaneSlot,
-    /// The tab bar and tab view holding this group's panes; parented into
-    /// `browser_paned` only while this is the active group and shows a pane.
-    panes: PaneHost,
-    /// Divider position of the terminal/browser split, in pixels.
-    browser_split: f64,
+    /// The page of the global host this group shows (`None`: no explicit
+    /// choice, which resolves to the home, else the first page; see
+    /// `state::resolve_selection`). Runtime only: a restart resolves it to
+    /// the home.
+    selected: Option<PaneKind>,
     /// Where a freshly launched browser for this group starts, already
     /// normalized. `None` = whatever Chromium opens on its own. Editing it never
     /// touches a running browser: it is a launch argument, and only a launch
@@ -489,50 +486,28 @@ struct OverviewData {
     generation: u64,
 }
 
-impl Group {
-    /// Does the pane area hold at least one pane?
-    fn has_panes(&self) -> bool {
-        !self.panes.is_empty()
-    }
-
-    /// The widget of the pane in front, if that pane is open.
-    fn front_widget(&self) -> Option<gtk::Widget> {
-        self.panes.page(self.front_pane).map(|page| page.child())
-    }
-
-    /// Add `kind`'s page holding `widget` and pick the front pane: an
-    /// interactive open puts it in front, a quiet one (CLI, restore) only
-    /// when no other pane is open (see `state::front_after_open`). Leaves
-    /// the area's visibility to the caller; returns whether another pane
-    /// was already open, which that decision needs.
-    fn add_pane(&mut self, kind: PaneSlot, widget: &gtk::Widget, quiet: bool) -> bool {
-        let other_open = self.has_panes();
-        self.panes.add(kind, widget);
-        self.front_pane = state::front_after_open(self.front_pane, kind, other_open, quiet);
-        other_open
-    }
-}
-
-/// A group's pane area: an `adw::TabBar` over an `adw::TabView`, one page
-/// per open pane. Owns no pane: the `Browser`/`Android` on the group do, and
-/// their widgets are only parented here.
+/// The app's one pane area: an `adw::TabBar` over an `adw::TabView`, one
+/// page per running browser plus Android, shared by every group (each group
+/// only picks the page it shows, `Group::selected`). Owns no pane: the
+/// `Browser`s in `App::browser_handles` and the `Android` on its group do,
+/// and their widgets are only parented here. A page is added when its
+/// process starts and closed when it stops; it never leaves this view.
 struct PaneHost {
     root: gtk::Box,
     view: adw::TabView,
     /// The open pages by kind; the view itself has no notion of kinds.
-    pages: RefCell<Vec<(PaneSlot, adw::TabPage)>>,
+    pages: RefCell<Vec<(PaneKind, adw::TabPage)>>,
     /// Set while the app adds, removes or selects pages itself, so the view's
     /// signals do not echo those changes back as messages.
     syncing: Rc<Cell<bool>>,
-    /// What the group's browser menu offers now (`None`: no linked browser);
-    /// the tab context menu enables its actions from it.
-    browser_menu: Rc<Cell<Option<browsers::Menu>>>,
+    /// The active group's home browser and what its menu offers now
+    /// (`None`: no linked browser); the tab context menu enables its actions
+    /// from it, on that browser's tab only.
+    home_menu: Rc<RefCell<Option<(String, browsers::Menu)>>>,
 }
 
 impl PaneHost {
-    /// `group` is the owning group's id; the host's selection messages carry
-    /// it, so a notify from a host that is not attached is ignored.
-    fn new(input: &relm4::Sender<Msg>, group: usize) -> Self {
+    fn new(input: &relm4::Sender<Msg>) -> Self {
         let view = adw::TabView::new();
         // Alt+digits and Ctrl+PgUp/PgDn belong to the window's shortcuts.
         view.set_shortcuts(adw::TabViewShortcuts::NONE);
@@ -561,11 +536,11 @@ impl PaneHost {
                 // A click on a tab's close button. Refuse it here; the close
                 // path tears the pane down and removes the page itself.
                 view.close_page_finish(page, false);
-                match PaneSlot::from_widget_name(page.child().widget_name().as_str()) {
-                    Some(PaneSlot::Browser) => {
-                        let _ = input.send(Msg::CloseBrowser);
+                match PaneKind::from_widget_name(page.child().widget_name().as_str()) {
+                    Some(PaneKind::Browser(uuid)) => {
+                        let _ = input.send(Msg::CloseBrowser { uuid });
                     }
-                    Some(PaneSlot::Android) => {
+                    Some(PaneKind::Android) => {
                         let _ = input.send(Msg::StopAndroid);
                     }
                     None => {}
@@ -581,17 +556,18 @@ impl PaneHost {
                     return;
                 }
                 if let Some(kind) = view.selected_page().and_then(|page| {
-                    PaneSlot::from_widget_name(page.child().widget_name().as_str())
+                    PaneKind::from_widget_name(page.child().widget_name().as_str())
                 }) {
-                    let _ = input.send(Msg::PaneSelected(group, kind));
+                    let _ = input.send(Msg::PaneSelected(kind));
                 }
             }
         });
 
-        // The Browser tab's context menu: its actions live on the host and
-        // are enabled, on opening, only for the Browser page and only as far
-        // as the browser's menu allows; a disabled entry is hidden.
-        let browser_menu: Rc<Cell<Option<browsers::Menu>>> = Rc::new(Cell::new(None));
+        // The home browser's tab context menu: its actions live on the host
+        // and are enabled, on opening, only for the active group's home
+        // browser's page and only as far as its menu allows; a disabled
+        // entry is hidden.
+        let home_menu: Rc<RefCell<Option<(String, browsers::Menu)>>> = Rc::new(RefCell::new(None));
         let actions = gio::SimpleActionGroup::new();
         let menu = gio::Menu::new();
         let mut entries = Vec::new();
@@ -604,11 +580,16 @@ impl PaneHost {
             simple.set_enabled(false);
             simple.connect_activate({
                 let input = input.clone();
+                let home_menu = home_menu.clone();
                 // "Close browser" has its own message, as on the header menu.
                 move |_, _| {
+                    let Some(uuid) = home_menu.borrow().as_ref().map(|(uuid, _)| uuid.clone())
+                    else {
+                        return;
+                    };
                     let _ = input.send(match entry.action() {
                         Some(action) => Msg::BrowserAction(action),
-                        None => Msg::CloseBrowser,
+                        None => Msg::CloseBrowser { uuid },
                     });
                 }
             });
@@ -624,13 +605,14 @@ impl PaneHost {
         root.insert_action_group(TAB_ACTIONS, Some(&actions));
         view.set_menu_model(Some(&menu));
         view.connect_setup_menu({
-            let browser_menu = browser_menu.clone();
+            let home_menu = home_menu.clone();
             move |_, page| {
-                let is_browser = page.is_some_and(|page| {
-                    PaneSlot::from_widget_name(page.child().widget_name().as_str())
-                        == Some(PaneSlot::Browser)
+                let kind = page.and_then(|page| {
+                    PaneKind::from_widget_name(page.child().widget_name().as_str())
                 });
-                let offered = browser_menu.get().filter(|_| is_browser);
+                let offered = home_menu.borrow().as_ref().and_then(|(uuid, menu)| {
+                    (kind.as_ref() == Some(&PaneKind::Browser(uuid.clone()))).then_some(*menu)
+                });
                 for (entry, action) in &entries {
                     action.set_enabled(offered.is_some_and(|menu| entry.enabled(&menu)));
                 }
@@ -642,52 +624,67 @@ impl PaneHost {
             view,
             pages: RefCell::new(Vec::new()),
             syncing,
-            browser_menu,
+            home_menu,
         }
     }
 
-    /// Record what the group's browser menu offers, and show the lock on
-    /// the Browser tab of a persistent browser.
-    fn set_browser_menu(&self, menu: Option<browsers::Menu>) {
-        self.browser_menu.set(menu);
-        if let Some(page) = self.page(PaneSlot::Browser) {
-            let lock = menu.is_some_and(|menu| menu.lock);
+    /// Record the active group's home browser and what its menu offers.
+    fn set_home_menu(&self, home: Option<(String, browsers::Menu)>) {
+        *self.home_menu.borrow_mut() = home;
+    }
+
+    /// Show the lock on browser `uuid`'s tab while it is persistent, and
+    /// title the tab.
+    fn set_page_markers(&self, uuid: &str, title: &str, lock: bool) {
+        if let Some(page) = self.page(&PaneKind::Browser(uuid.to_string())) {
             let icon = lock.then(|| gio::ThemedIcon::new(LOCK_ICON));
             page.set_icon(icon.as_ref());
+            page.set_title(title);
         }
     }
 
-    /// Add a page for `kind` holding `widget`. A kind that already has a page
-    /// is left alone.
-    fn add(&self, kind: PaneSlot, widget: &gtk::Widget) {
-        if self.page(kind).is_some() {
+    /// Add a page for `kind` holding `widget`: at `position` (clamped to the
+    /// end), or appended without one. A kind that already has a page is left
+    /// alone.
+    fn add(&self, kind: PaneKind, widget: &gtk::Widget, position: Option<u32>) {
+        if self.page(&kind).is_some() {
             return;
         }
-        widget.set_widget_name(kind.widget_name());
+        widget.set_widget_name(&kind.widget_name());
+        let n_pages = u32::try_from(self.view.n_pages()).unwrap_or(0);
         self.syncing.set(true);
-        let page = self.view.append(widget);
-        page.set_title(kind.title());
+        let page = match page_insert_position(position, n_pages) {
+            Some(position) => self
+                .view
+                .insert(widget, i32::try_from(position).unwrap_or(i32::MAX)),
+            None => self.view.append(widget),
+        };
+        page.set_title(match kind {
+            PaneKind::Browser(_) => "Browser",
+            PaneKind::Android => "Android",
+        });
         self.syncing.set(false);
         self.pages.borrow_mut().push((kind, page));
     }
 
     /// Remove `kind`'s page; its widget is unparented, not destroyed — the
-    /// pane that owns it decides that.
-    fn remove(&self, kind: PaneSlot) {
+    /// pane that owns it decides that. Returns the page's position in the
+    /// strip, if it had one.
+    fn remove(&self, kind: &PaneKind) -> Option<u32> {
         let page = {
             let mut pages = self.pages.borrow_mut();
-            let Some(index) = pages.iter().position(|(k, _)| *k == kind) else {
-                return;
-            };
+            let index = pages.iter().position(|(k, _)| k == kind)?;
             pages.remove(index).1
         };
+        let position = u32::try_from(self.view.page_position(&page)).ok();
         self.syncing.set(true);
         self.view.close_page(&page);
         self.syncing.set(false);
+        position
     }
 
     /// Show `kind`'s page, if there is one.
-    fn select(&self, kind: PaneSlot) {
+    fn select(&self, kind: &PaneKind) {
         let Some(page) = self.page(kind) else {
             return;
         };
@@ -696,12 +693,33 @@ impl PaneHost {
         self.syncing.set(false);
     }
 
-    fn page(&self, kind: PaneSlot) -> Option<adw::TabPage> {
+    fn page(&self, kind: &PaneKind) -> Option<adw::TabPage> {
         self.pages
             .borrow()
             .iter()
-            .find(|(k, _)| *k == kind)
+            .find(|(k, _)| k == kind)
             .map(|(_, page)| page.clone())
+    }
+
+    /// The kind of the page holding `widget`, if it is here.
+    fn kind_of(&self, widget: &gtk::Widget) -> Option<PaneKind> {
+        self.pages
+            .borrow()
+            .iter()
+            .find(|(_, page)| &page.child() == widget)
+            .map(|(kind, _)| kind.clone())
+    }
+
+    /// The open pages, in tab-strip order.
+    fn kinds(&self) -> Vec<PaneKind> {
+        let mut pages: Vec<(i32, PaneKind)> = self
+            .pages
+            .borrow()
+            .iter()
+            .map(|(kind, page)| (self.view.page_position(page), kind.clone()))
+            .collect();
+        pages.sort_by_key(|(position, _)| *position);
+        pages.into_iter().map(|(_, kind)| kind).collect()
     }
 
     fn is_empty(&self) -> bool {
@@ -739,10 +757,23 @@ pub struct App {
     /// keep the active tab on screen.
     tab_scroller: gtk::ScrolledWindow,
     stack: gtk::Stack,
-    /// Splits the terminal content box (start) from the active group's pane
-    /// area (end). The end child is attached and detached imperatively — only
-    /// the active group's pane host is ever parented.
+    /// Splits the terminal content box (start) from the pane area (end). The
+    /// end child is the global pane host exactly while the active group's
+    /// area is visible and the host has a page, `NONE` otherwise; it is
+    /// attached and detached imperatively (`sync_pane_host`).
     browser_paned: gtk::Paned,
+    /// The one pane host: every running browser's page and Android's, shared
+    /// by every group.
+    panes: PaneHost,
+    /// Divider position of the terminal/pane split, in pixels, one for the
+    /// whole app; persisted as `SavedState::browser_split`. While the host is
+    /// attached the widget holds the live value.
+    browser_split: f64,
+    /// The strip positions of browser pages taken off for a restart (a save
+    /// or reset: the model still wants to run), by browser uuid; the next
+    /// page of that browser goes back there. Dropped once the browser is
+    /// gone or doomed.
+    restart_slots: HashMap<String, u32>,
     /// Wraps the window content; carries the transient failure notices that do
     /// not deserve a dialog.
     toast_overlay: adw::ToastOverlay,
@@ -755,9 +786,8 @@ pub struct App {
     /// button.
     cdp_label: gtk::Label,
     cdp_copy: gtk::Button,
-    /// Which group's pane host is currently the paned's end child, if any.
-    /// Tracked explicitly so detaching works even after the group was pruned.
-    attached_host: Option<usize>,
+    /// Whether the pane host is currently the paned's end child.
+    host_attached: bool,
     /// Groups still waiting for their browser to be restored after a restart,
     /// active group first, and groups whose browser was asked for before
     /// start-up maintenance was done. Drained one per idle callback once
@@ -1002,10 +1032,16 @@ pub enum Msg {
     /// flight), and otherwise start the group's browser (`Event::Start`, or
     /// a new one).
     ToggleBrowser,
-    /// Close the active group's browser (`Event::Close`): an ephemeral one
-    /// ends with its profile, a persistent one stops and is kept. A browser
-    /// only queued for a spawn is taken out of the queue instead.
-    CloseBrowser,
+    /// The header menu's "Close browser": close the active group's home
+    /// browser (`Event::Close`): an ephemeral one ends with its profile, a
+    /// persistent one stops and is kept. A browser only queued for a spawn
+    /// is taken out of the queue instead.
+    CloseHomeBrowser,
+    /// A browser tab's close button or "Close browser" entry: `Event::Close`
+    /// to browser `uuid`, whichever group's home it is.
+    CloseBrowser {
+        uuid: String,
+    },
     /// The Chromium of incarnation `token` of browser `uuid` exited on its
     /// own: reap what is left of it, close the pane, then `Event::Died`.
     BrowserDied {
@@ -1055,10 +1091,9 @@ pub enum Msg {
     },
     /// Copy the active group's CDP endpoint URL to the clipboard.
     CopyCdpEndpoint,
-    /// The user picked a tab in a group's pane area: group id, pane. Acted
-    /// on only while that group's host is the attached one, so a notify from
-    /// a host being disposed (a pruned group) cannot touch another group.
-    PaneSelected(usize, PaneSlot),
+    /// The user picked a tab in the pane area: it becomes the active group's
+    /// selection.
+    PaneSelected(PaneKind),
     /// Show the active group's hidden pane area (the header-bar indicator).
     ShowPanes,
     /// Alt+3 / primary menu: open Android in the active group, or bring it to
@@ -1076,7 +1111,7 @@ pub enum Msg {
     /// Copy the focused terminal's selection to the clipboard — or, with
     /// nothing selected, open a claude tab (both live on Ctrl+Shift+C).
     Copy,
-    /// Capture what the active group's front pane shows.
+    /// Capture the page the active group shows.
     Screenshot,
     /// The capture finished: the frame, or why there is none. The id is the
     /// tab that was active when the capture was asked for — the readback can
@@ -1113,8 +1148,9 @@ pub enum Msg {
     },
     /// A `kabelsalat android` invocation: bring up Android in the group if
     /// nobody has it. Like `OpenBrowser` it takes no focus, raises no window
-    /// and changes no active group; it becomes the front pane only as the
-    /// group's first pane, and the area only appears for the active group.
+    /// and changes no active group; the group selects it only when it has no
+    /// selection of its own, and the area only appears for the active group
+    /// when the pane host was empty.
     OpenAndroid {
         group_uuid: String,
     },
@@ -1470,7 +1506,7 @@ impl SimpleComponent for App {
                                 set_sensitive: model.active_browser_offers(MenuEntry::Close),
                                 connect_clicked[sender, browser_menu] => move |_| {
                                     browser_menu.popdown();
-                                    sender.input(Msg::CloseBrowser);
+                                    sender.input(Msg::CloseHomeBrowser);
                                 },
                             },
 
@@ -1599,9 +1635,9 @@ impl SimpleComponent for App {
                             },
                     },
 
-                    // The browser split. Its end child is the active group's
-                    // WaylandPane, attached and detached imperatively; with no
-                    // browser showing, the terminal box takes the full width.
+                    // The browser split. Its end child is the global pane host,
+                    // attached and detached imperatively; with no pane area
+                    // showing, the terminal box takes the full width.
                     #[wrap(Some)]
                     set_end_child = &browser_paned.clone() {
                         set_orientation: gtk::Orientation::Horizontal,
@@ -1808,7 +1844,10 @@ impl SimpleComponent for App {
                 .css_classes(["flat"])
                 .sensitive(false)
                 .build(),
-            attached_host: None,
+            panes: PaneHost::new(sender.input_sender()),
+            browser_split: state::DEFAULT_BROWSER_SPLIT,
+            restart_slots: HashMap::new(),
+            host_attached: false,
             pending_browser_restore: Vec::new(),
             queued_by_user: HashMap::new(),
             held_notices: Vec::new(),
@@ -2127,11 +2166,12 @@ impl SimpleComponent for App {
                 return;
             }
             Msg::ToggleBrowser => self.toggle_browser(),
-            Msg::CloseBrowser => {
+            Msg::CloseHomeBrowser => {
                 if let Some(group) = self.active_group() {
                     self.close_browser(group);
                 }
             }
+            Msg::CloseBrowser { uuid } => self.browser_event(&uuid, Event::Close),
             Msg::BrowserDied { uuid, token } => self.browser_died(&uuid, token),
             Msg::BrowserStopped { uuid, token } => {
                 if let Some(pane) = self.stopping_panes.remove(&token) {
@@ -2197,22 +2237,22 @@ impl SimpleComponent for App {
                 }
                 return;
             }
-            // Runtime only, like the CDP messages: the front pane is not
+            // Runtime only, like the CDP messages: the selection is not
             // persisted, so this skips the save at the bottom.
-            Msg::PaneSelected(group_id, kind) => {
-                if self.attached_host != Some(group_id) {
-                    return;
+            Msg::PaneSelected(kind) => {
+                let active = self.active_group();
+                if let Some(group) = self.groups.iter_mut().find(|g| Some(g.id) == active) {
+                    group.selected = Some(kind);
                 }
-                if let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) {
-                    group.front_pane = kind;
-                }
+                // The tab titles mark the active group's home; nothing else
+                // changes with a click.
                 self.focus_panes_or_terminal();
                 return;
             }
             Msg::ShowPanes => {
                 if let Some(id) = self.active_group()
+                    && !self.panes.is_empty()
                     && let Some(group) = self.groups.iter_mut().find(|g| g.id == id)
-                    && group.has_panes()
                 {
                     group.panes_visible = true;
                 }
@@ -2623,11 +2663,11 @@ impl SimpleComponent for App {
     /// `exit_browsers`). relm4 runs no `update()` on the way out, so this
     /// does not go through the browsers' models.
     fn shutdown(&mut self, _widgets: &mut Self::Widgets, _output: relm4::Sender<Self::Output>) {
-        // Read the live divider back into its group *before* detaching, then
-        // clear the attachment so the position notify from unparenting cannot
+        // Read the live divider back *before* detaching, then clear the
+        // attachment so the position notify from unparenting cannot
         // overwrite it with a meaningless value.
         self.on_browser_split_changed();
-        self.attached_host = None;
+        self.host_attached = false;
         self.browser_paned.set_end_child(gtk::Widget::NONE);
         // Sessions outlive the app; this is the one moment the app knows the
         // endpoints are dying, so unset them before the browsers are killed
@@ -2723,9 +2763,7 @@ impl App {
             browser_uuid: None,
             android: None,
             panes_visible: false,
-            front_pane: PaneSlot::Browser,
-            panes: PaneHost::new(&self.input, id),
-            browser_split: state::DEFAULT_BROWSER_SPLIT,
+            selected: None,
             default_url: None,
             host: None,
             overview_root: None,
@@ -2799,6 +2837,7 @@ impl App {
         unlink_groups(&mut saved.groups, &broken);
         self.sidebar_visible = saved.sidebar_visible;
         self.sidebar_order = saved.sidebar_order;
+        self.browser_split = state::saved_split(&saved);
         // Kept whether or not any tab comes back: a queued kill belongs to a
         // host, not to a tab, and must survive until that host confirms it.
         self.pending_kills = saved.pending_kills.clone();
@@ -2862,9 +2901,7 @@ impl App {
                 // Restored as "wanted"; the actual pane comes up later, one
                 // group at a time, in start_browser_maintenance().
                 panes_visible: group.browser_open,
-                front_pane: PaneSlot::Browser,
-                panes: PaneHost::new(&self.input, group.id),
-                browser_split: group.browser_split,
+                selected: None,
                 default_url: group.default_url.clone(),
                 host: group.host.clone(),
                 overview_root: group.overview_root.clone(),
@@ -3046,9 +3083,13 @@ impl App {
 
     /// Serialize the current presentation model to disk (atomic write).
     fn save_state(&self) {
-        // The attached group's divider lives in the widget, not the model, so
-        // read it back here rather than on every drag of the handle.
-        let live_split = self.browser_paned.position() as f64;
+        // While the host is attached the divider lives in the widget, not
+        // the model, so read it back here rather than on every drag.
+        let split = self
+            .host_attached
+            .then(|| self.browser_paned.position() as f64)
+            .filter(|position| *position > 0.0)
+            .unwrap_or(self.browser_split);
         let groups = self
             .groups
             .iter()
@@ -3067,11 +3108,9 @@ impl App {
                     &self.pending_browser_restore,
                     g.id,
                 ),
-                browser_split: if self.attached_host == Some(g.id) {
-                    live_split
-                } else {
-                    g.browser_split
-                },
+                // The global split in every group too, so a downgrade to a
+                // per-group split keeps the width.
+                browser_split: split,
                 default_url: g.default_url.clone(),
                 host: g.host.clone(),
                 overview_root: g.overview_root.clone(),
@@ -3126,8 +3165,7 @@ impl App {
             sidebar_order: self.sidebar_order,
             pending_kills: self.pending_kills.clone(),
             android_owner: state::android_owner_desired(live_owner, pending_owner),
-            // Per group until the app has one global host and split.
-            browser_split: None,
+            browser_split: Some(split),
             open_browsers: None,
         };
         self.persist(&state);
@@ -3804,22 +3842,51 @@ impl App {
     /// Does the active group have panes that are currently hidden? Drives
     /// the header-bar indicator.
     fn active_panes_hidden(&self) -> bool {
-        self.active_group()
-            .and_then(|id| self.groups.iter().find(|g| g.id == id))
-            .is_some_and(|g| g.has_panes() && !g.panes_visible)
+        !self.panes.is_empty()
+            && self
+                .active_group()
+                .and_then(|id| self.groups.iter().find(|g| g.id == id))
+                .is_some_and(|g| !g.panes_visible)
     }
 
-    /// Can the active group's front pane be captured right now? Drives the
-    /// screenshot button. The pane's compositor renders the frame, so a pane
-    /// whose compositor died has nothing left to show — and a hidden one has,
-    /// which is why this asks "running", not "visible".
+    /// The page the active group shows (`state::resolve_selection` over the
+    /// global host), visible or not.
+    fn active_selection(&self) -> Option<PaneKind> {
+        let group = self
+            .active_group()
+            .and_then(|id| self.groups.iter().find(|g| g.id == id))?;
+        state::resolve_selection(
+            group.selected.as_ref(),
+            group.browser_uuid.as_deref(),
+            &self.panes.kinds(),
+        )
+    }
+
+    /// The running Chromium of browser `uuid`, if there is one.
+    fn browser_handle(&self, uuid: &str) -> Option<&Browser> {
+        self.browsers
+            .get(uuid)
+            .and_then(BrowserModel::token)
+            .and_then(|token| self.browser_handles.get(&token))
+    }
+
+    /// The Android pane, wherever it runs.
+    fn android_pane(&self) -> Option<&Android> {
+        self.groups.iter().find_map(|g| g.android.as_ref())
+    }
+
+    /// Can the active group's selected page be captured right now? Drives
+    /// the screenshot button. The pane's compositor renders the frame, so a
+    /// pane whose compositor died has nothing left to show — and a hidden
+    /// one has, which is why this asks "running", not "visible".
     fn active_front_running(&self) -> bool {
-        self.active_group()
-            .and_then(|id| self.groups.iter().find(|g| g.id == id))
-            .is_some_and(|g| match g.front_pane {
-                PaneSlot::Browser => self.group_handle(g).is_some_and(Browser::is_running),
-                PaneSlot::Android => g.android.as_ref().is_some_and(Android::is_running),
-            })
+        match self.active_selection() {
+            Some(PaneKind::Browser(uuid)) => {
+                self.browser_handle(&uuid).is_some_and(Browser::is_running)
+            }
+            Some(PaneKind::Android) => self.android_pane().is_some_and(Android::is_running),
+            None => false,
+        }
     }
 
     /// Is Android up anywhere? Drives "Stop Android".
@@ -3827,7 +3894,7 @@ impl App {
         self.groups.iter().any(|g| g.android.is_some())
     }
 
-    /// Ask the active group's front pane for a fresh frame. The pane answers
+    /// Ask the active group's selected page for a fresh frame. The pane answers
     /// on the GTK main context, so the reply comes back as an ordinary
     /// message — carrying the tab the user asked from, because the answer
     /// may take seconds and the user is free to switch tabs meanwhile.
@@ -3836,9 +3903,6 @@ impl App {
             return;
         };
         let tab_id = tab.id;
-        let Some(group) = self.groups.iter().find(|g| g.id == tab.group) else {
-            return;
-        };
         let sender = sender.clone();
         let callback = move |result: Result<CapturedFrame, browser::CaptureError>| {
             sender.input(Msg::ScreenshotCaptured(
@@ -3846,10 +3910,18 @@ impl App {
                 result.map_err(|err| err.to_string()),
             ));
         };
-        match (group.front_pane, self.group_handle(group), &group.android) {
-            (PaneSlot::Browser, Some(browser), _) => browser.capture_frame(callback),
-            (PaneSlot::Android, _, Some(android)) => android.capture_frame(callback),
-            _ => {}
+        match self.active_selection() {
+            Some(PaneKind::Browser(uuid)) => {
+                if let Some(browser) = self.browser_handle(&uuid) {
+                    browser.capture_frame(callback);
+                }
+            }
+            Some(PaneKind::Android) => {
+                if let Some(android) = self.android_pane() {
+                    android.capture_frame(callback);
+                }
+            }
+            None => {}
         }
     }
 
@@ -3926,47 +3998,75 @@ impl App {
         }
     }
 
-    /// Make the split show exactly the active group's pane area, if it has a
-    /// visible one, with its front pane selected. The outgoing host's divider
-    /// position is saved and the host is unparented — its panes are unmapped,
-    /// which pauses their frame pumps, and keep running, so coming back to
-    /// the group is instant with state intact.
+    /// Make the split show the global pane host exactly while the active
+    /// group's area is visible and the host has a page, with the group's
+    /// page selected (`state::resolve_selection`). On detach the divider
+    /// position is read back into `browser_split`; on attach it is applied.
+    /// A detached host's pages are unmapped, which pauses their frame pumps,
+    /// and keep running, so showing the area again is instant with state
+    /// intact. Switching between two groups whose areas are both visible
+    /// keeps the host attached; only the selected page changes.
     fn sync_pane_host(&mut self) {
         // Before anything else: the active group may have changed even when
-        // the attached host does not (e.g. to a group whose panes are hidden),
-        // and the CDP menu must reflect it regardless.
+        // the attachment does not (e.g. to a group whose area is hidden), and
+        // the CDP menu must reflect it regardless.
         self.refresh_cdp_menu();
-        let want = self.active_group().filter(|id| {
-            self.groups
-                .iter()
-                .any(|g| g.id == *id && g.has_panes() && g.panes_visible)
-        });
-        if self.attached_host != want {
-            if let Some(previous) = self.attached_host.take() {
+        let active = self
+            .active_group()
+            .and_then(|id| self.groups.iter().find(|g| g.id == id));
+        let want = !self.panes.is_empty() && active.is_some_and(|g| g.panes_visible);
+        if self.host_attached != want {
+            if self.host_attached {
                 let split = self.browser_paned.position() as f64;
-                if let Some(group) = self.groups.iter_mut().find(|g| g.id == previous) {
-                    group.browser_split = split;
+                if split > 0.0 {
+                    self.browser_split = split;
                 }
+                self.host_attached = false;
                 self.browser_paned.set_end_child(gtk::Widget::NONE);
-            }
-            if let Some(id) = want
-                && let Some(group) = self.groups.iter().find(|g| g.id == id)
-            {
-                let split = group.browser_split as i32;
-                let widget: gtk::Widget = group.panes.root.clone().upcast();
+            } else {
+                let widget: gtk::Widget = self.panes.root.clone().upcast();
                 self.browser_paned.set_end_child(Some(&widget));
-                self.apply_browser_split(split, widget);
-                self.attached_host = Some(id);
+                self.host_attached = true;
+                self.apply_browser_split(self.browser_split as i32, widget);
             }
         }
-        // Every host shows its front pane, attached or not, so coming back to
-        // a group lands on the right tab without a flash of the other one.
-        for group in &self.groups {
-            group.panes.select(group.front_pane);
+        // The active group's page, attached or not, so showing the area
+        // lands on the right tab without a flash of another one. None (an
+        // empty host) leaves the view alone.
+        if let Some(kind) = self.active_selection() {
+            self.panes.select(&kind);
         }
+        self.mark_pages();
         // Every switch path funnels through here, so this is where the new
         // active group's overview mode is restored.
         self.sync_overview();
+    }
+
+    /// Title every browser tab by its browser's name, the active group's
+    /// home marked (`browsers::tab_title`), and show the lock on a
+    /// persistent one's; the tab menu acts on that home only.
+    fn mark_pages(&self) {
+        let home = self
+            .active_group()
+            .and_then(|id| self.groups.iter().find(|g| g.id == id))
+            .and_then(|g| g.browser_uuid.clone());
+        let done = self.browser_maintenance_done;
+        for kind in self.panes.kinds() {
+            let PaneKind::Browser(uuid) = kind else {
+                continue;
+            };
+            let Some(model) = self.browsers.get(&uuid) else {
+                continue;
+            };
+            let is_home = home.as_deref() == Some(uuid.as_str());
+            let title = browsers::tab_title(&model.meta().name, &uuid, is_home);
+            self.panes
+                .set_page_markers(&uuid, &title, model.menu().lock);
+        }
+        self.panes.set_home_menu(home.and_then(|uuid| {
+            let menu = self.browsers.get(&uuid)?.menu().gated(done);
+            Some((uuid, menu))
+        }));
     }
 
     /// Restore a split, waiting for an allocation that can actually hold it.
@@ -3989,8 +4089,8 @@ impl App {
         // `add_tick_callback` takes an `Fn`, so the counter needs interior mutability.
         let waited = Cell::new(0u32);
         paned.add_tick_callback(move |_, _| {
-            // A group switch may have swapped this pane out meanwhile; that group's
-            // own split owns the divider now.
+            // The host may have been detached meanwhile; the next attach
+            // applies the split again.
             if target.end_child().as_ref() != Some(&widget) {
                 return gtk::glib::ControlFlow::Break;
             }
@@ -4018,14 +4118,15 @@ impl App {
     /// The pane mirrors its GTK focus onto the nested compositor's seat: losing
     /// GTK focus clears the seat's keyboard focus, and a pane without it
     /// receives no keys at all — the hosted browser goes deaf. Showing the
-    /// front pane is an explicit request to work in it, so it gets the keyboard;
+    /// area is an explicit request to work in it, so it gets the keyboard;
     /// hiding it gives the keyboard back to the terminal.
     fn focus_panes_or_terminal(&self) {
         let front = self
-            .active_group()
-            .and_then(|id| self.groups.iter().find(|g| g.id == id))
-            .filter(|g| g.panes_visible)
-            .and_then(Group::front_widget);
+            .host_attached
+            .then(|| self.active_selection())
+            .flatten()
+            .and_then(|kind| self.panes.page(&kind))
+            .map(|page| page.child());
         if let Some(widget) = front {
             widget.grab_focus();
         } else if let Some(tab) = self
@@ -4036,8 +4137,8 @@ impl App {
         }
     }
 
-    /// Alt-2: a visible area → hide it, whichever pane is in front; a hidden
-    /// one, or one with nothing in it → show it with the browser in front,
+    /// Alt-2: a visible area → hide it, whichever page is selected; a hidden
+    /// one, or one with nothing in it → show it with the home selected,
     /// starting the group's browser if it has no page and none is coming
     /// from a save's or reset's restart (see `state::browser_key_step`): its
     /// linked browser, or a new ephemeral one. A failed start is told by the
@@ -4052,8 +4153,12 @@ impl App {
         let facts = state::BrowserKeyFacts::new(
             self.page_facts(group),
             group.panes_visible,
-            group.has_panes(),
+            !self.panes.is_empty(),
         );
+        // What the key selects when it shows the area: the home, whatever
+        // was selected before; `None` while there is no home yet, so its
+        // page, once created, is taken as the selection (`exec_spawn`).
+        let home = group.browser_uuid.clone().map(PaneKind::Browser);
         match state::browser_key_step(facts) {
             BrowserKeyStep::Hide => {
                 // Hiding an area whose browser is only queued cancels the
@@ -4065,19 +4170,20 @@ impl App {
             }
             BrowserKeyStep::Select | BrowserKeyStep::Show => {
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                    // The browser is open, or its page comes with the
-                    // restart of a save or reset: the key brings it to the
-                    // front.
-                    group.front_pane = PaneSlot::Browser;
+                    // The home is open, or its page comes with the restart
+                    // of a save or reset: the key selects it.
+                    group.selected = home;
                     group.panes_visible = true;
                 }
             }
+            // Both start the home through `start_group_browser`: the linked
+            // browser (`Start`), or a new one (`Create`).
             BrowserKeyStep::Start | BrowserKeyStep::Create => {
-                // The area opens now with the browser in front; its page
-                // comes with the spawn — now, or when a queued start, a stop
-                // or a copy is done.
+                // The area opens now with the home selected; its page comes
+                // with the spawn — now, or when a queued start, a stop or a
+                // copy is done.
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                    group.front_pane = PaneSlot::Browser;
+                    group.selected = home;
                     group.panes_visible = true;
                 }
                 match browsers::spawn_gate(self.browser_maintenance_done) {
@@ -4103,8 +4209,9 @@ impl App {
     /// and the area closes if nothing else is in it.
     fn close_browser(&mut self, id: usize) {
         if self.cancel_queued(id) {
+            let has_panes = !self.panes.is_empty();
             if let Some(group) = self.groups.iter_mut().find(|g| g.id == id)
-                && !group.has_panes()
+                && !has_panes
             {
                 group.panes_visible = false;
             }
@@ -4135,35 +4242,65 @@ impl App {
         self.browser_event(uuid, Event::Died { token });
     }
 
-    /// Take the browser page holding `widget` off the host of the group it
-    /// is in — found by the page itself, not by a link, so a page whose
-    /// browser has no model or link any more is unparented too before its
-    /// pane closes. With `keep_area` (the browser restarts by itself: a save
-    /// or reset) the area's visibility and the front pane stay as they are,
-    /// so the restarted page comes back where it was; otherwise they follow
-    /// the close. The keyboard moves on if the page held it.
-    fn remove_browser_page(&mut self, widget: &gtk::Widget, keep_area: bool) {
+    /// Take the browser page holding `widget` off the global host — found by
+    /// the page itself, not by a link, so a page whose browser has no model
+    /// or link any more is unparented too before its pane closes. With
+    /// `coming_back` (the browser restarts by itself: a save or reset) its
+    /// strip position is kept for the restarted page (`restart_slots`) and
+    /// every selection of it stays; otherwise the selections of it are
+    /// dropped (`state::selection_after_close`). Area visibility is settled
+    /// by the caller's `browser_run`. The keyboard moves on if the page held
+    /// it.
+    fn remove_browser_page(&mut self, widget: &gtk::Widget, coming_back: bool) {
         let had_focus = pane_has_focus(widget);
-        let Some(group) = self.groups.iter_mut().find(|g| {
-            g.panes
-                .page(PaneSlot::Browser)
-                .is_some_and(|page| &page.child() == widget)
-        }) else {
+        let Some(kind) = self.panes.kind_of(widget) else {
             return;
         };
-        let id = group.id;
         // Unparent first, so the compositor is torn down outside the layout.
-        group.panes.remove(PaneSlot::Browser);
-        if !keep_area {
-            let other_open = group.has_panes();
-            group.front_pane =
-                state::front_after_close(group.front_pane, PaneSlot::Browser, other_open);
-            if !other_open {
-                group.panes_visible = false;
-            }
+        let position = self.panes.remove(&kind);
+        if coming_back
+            && let PaneKind::Browser(uuid) = &kind
+            && let Some(position) = position
+        {
+            self.restart_slots.insert(uuid.clone(), position);
         }
+        self.close_selections(&kind, coming_back);
         self.sync_pane_host();
-        self.refocus_after_close(id, had_focus);
+        self.refocus_after_close(had_focus);
+    }
+
+    /// Every group's selection after `closed` left the host
+    /// (`state::selection_after_close`).
+    fn close_selections(&mut self, closed: &PaneKind, coming_back: bool) {
+        for group in &mut self.groups {
+            group.selected =
+                state::selection_after_close(group.selected.take(), closed, coming_back);
+        }
+    }
+
+    /// The selections after `opened` joined the host: its home groups take it
+    /// unless they chose another page (`state::selection_after_open`, quiet);
+    /// every other group keeps what it shows.
+    fn open_selections(&mut self, opened: &PaneKind) {
+        let acting: Vec<usize> = match opened {
+            PaneKind::Browser(uuid) => {
+                let homes: Vec<(usize, Option<&str>)> = self
+                    .groups
+                    .iter()
+                    .map(|g| (g.id, g.browser_uuid.as_deref()))
+                    .collect();
+                state::home_groups(&homes, uuid)
+            }
+            PaneKind::Android => self
+                .groups
+                .iter()
+                .filter(|g| g.android.is_some())
+                .map(|g| g.id)
+                .collect(),
+        };
+        for group in self.groups.iter_mut().filter(|g| acting.contains(&g.id)) {
+            group.selected = state::selection_after_open(group.selected.take(), opened, false);
+        }
     }
 
     /// Start group `id`'s browser: its linked browser (`Event::Start`), or a
@@ -4298,7 +4435,6 @@ impl App {
             };
         }
         self.retry_meta(uuid);
-        let linked = self.browser_group(uuid);
         if self.browsers.get(uuid).is_none_or(BrowserModel::doomed) {
             for group in self
                 .groups
@@ -4307,10 +4443,9 @@ impl App {
             {
                 group.browser_uuid = None;
             }
+            self.restart_slots.remove(uuid);
         }
-        if let Some(id) = linked {
-            self.settle_area(id, uuid);
-        }
+        self.settle_areas();
         self.refresh_browser_ui();
     }
 
@@ -4358,36 +4493,41 @@ impl App {
         }
     }
 
-    /// After browser `uuid` took its events: group `id`'s area, marked
-    /// visible with nothing in it, stays so only while a page is coming
-    /// (`settled_area`). Only ever hides; focus is left alone.
-    fn settle_area(&mut self, id: usize, uuid: &str) {
-        let wants_running = self
-            .browsers
-            .get(uuid)
-            .is_some_and(BrowserModel::wants_running);
-        let queued = self.pending_browser_restore.contains(&id);
-        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            group.panes_visible = settled_area(
-                group.panes_visible,
-                group.has_panes(),
-                wants_running,
-                queued,
-            );
+    /// After a browser took its events or a page left: every group's area,
+    /// marked visible with nothing in the global host, stays so only while a
+    /// page is coming — its home or selected browser wants to run, or a
+    /// start for it is queued (`settled_area`). Only ever hides; focus is
+    /// left alone.
+    fn settle_areas(&mut self) {
+        let has_panes = !self.panes.is_empty();
+        let settled: Vec<(usize, bool)> = self
+            .groups
+            .iter()
+            .map(|g| {
+                let wants_running =
+                    area_wants_running(g.browser_uuid.as_deref(), g.selected.as_ref(), |uuid| {
+                        self.browsers
+                            .get(uuid)
+                            .is_some_and(BrowserModel::wants_running)
+                    });
+                let queued = self.pending_browser_restore.contains(&g.id);
+                (
+                    g.id,
+                    settled_area(g.panes_visible, has_panes, wants_running, queued),
+                )
+            })
+            .collect();
+        for (id, visible) in settled {
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                group.panes_visible = visible;
+            }
         }
     }
 
-    /// Show every group's browser state: the lock on the Browser tab, what
-    /// the tab menu offers, the pane area and the CDP menu
+    /// Show every browser's state: the tab titles and locks and what the tab
+    /// menu offers (`mark_pages`), the pane area and the CDP menu
     /// (`sync_pane_host`), and the CLI snapshot.
     fn refresh_browser_ui(&mut self) {
-        let done = self.browser_maintenance_done;
-        for group in &self.groups {
-            group.panes.set_browser_menu(
-                self.linked_model(group)
-                    .map(|model| model.menu().gated(done)),
-            );
-        }
         self.sync_pane_host();
         self.publish_groups();
     }
@@ -4429,10 +4569,9 @@ impl App {
     /// `Effect::Spawn`: launch Chromium on the browser's `profile/` (after a
     /// set-aside `profile.old` or an owed migration rename is put in place,
     /// see `browser::spawn_existing`), with the linked group's default URL.
-    /// Its page joins the linked group's host quietly — no focus, the front
-    /// pane only when it is the first; whether the area shows is the
-    /// caller's — or no host without a group. Returns `Spawned` or
-    /// `SpawnFailed`.
+    /// Its page joins the global host quietly — no focus, selected only by
+    /// its home groups that have no selection of their own; whether an area
+    /// shows is the caller's. Returns `Spawned` or `SpawnFailed`.
     fn exec_spawn(
         &mut self,
         uuid: &str,
@@ -4457,11 +4596,14 @@ impl App {
             Ok(browser) => {
                 let binary = browser.binary().to_owned();
                 let profile = browser.profile().to_path_buf();
-                if let Some(group) =
-                    group_id.and_then(|id| self.groups.iter_mut().find(|g| g.id == id))
-                {
-                    group.add_pane(PaneSlot::Browser, browser.widget().upcast_ref(), true);
-                }
+                // Into the global host, back in its restart slot if it had
+                // one; quiet: no focus, and only its home groups without a
+                // choice of their own select it.
+                let kind = PaneKind::Browser(uuid.to_string());
+                let slot = self.restart_slots.remove(uuid);
+                self.panes
+                    .add(kind.clone(), browser.widget().upcast_ref(), slot);
+                self.open_selections(&kind);
                 self.browser_handles.insert(token, browser);
                 self.start_browser_poll();
                 self.start_cdp_poll(uuid, token, &profile);
@@ -4477,8 +4619,8 @@ impl App {
         }
     }
 
-    /// `Effect::Stop`: take the Chromium apart, its page off the host (the
-    /// area and the front pane stay when the browser restarts by itself),
+    /// `Effect::Stop`: take the Chromium apart, its page off the host (its
+    /// strip position and selections stay when it restarts by itself),
     /// its pane into `stopping_panes`, and stop it off the GTK thread; the
     /// worker reports `Msg::BrowserStopped`. Nothing is deleted here. With
     /// nothing running for `token`, it is stopped already: `Stopped` now.
@@ -4693,28 +4835,26 @@ impl App {
         browser::remove_all_at_exit(remove, deadline);
     }
 
-    /// After a pane of group `id` closed: if it held the keyboard, hand it to
-    /// what is in front now (another pane or the terminal), so nothing is
-    /// left focused-on-nothing. A pane that did not have focus moves nothing.
-    fn refocus_after_close(&self, id: usize, had_focus: bool) {
-        if had_focus && self.active_group() == Some(id) {
+    /// After a page of the global host closed: if it held the keyboard, hand
+    /// it to what is in front now (another page or the terminal), so nothing
+    /// is left focused-on-nothing. A pane that did not have focus moves
+    /// nothing.
+    fn refocus_after_close(&self, had_focus: bool) {
+        if had_focus {
             self.focus_panes_or_terminal();
         }
     }
 
-    /// Remember the divider position of the split the user just dragged, on
-    /// the group it belongs to. Persisting happens with the next layout
-    /// mutation or at shutdown, not per drag step.
+    /// Remember the divider position of the split the user just dragged, for
+    /// the whole app. Persisting happens with the next layout mutation or at
+    /// shutdown, not per drag step.
     fn on_browser_split_changed(&mut self) {
-        let Some(id) = self.attached_host else {
-            return;
-        };
-        let position = self.browser_paned.position() as f64;
-        if position <= 0.0 {
+        if !self.host_attached {
             return;
         }
-        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            group.browser_split = position;
+        let position = self.browser_paned.position() as f64;
+        if position > 0.0 {
+            self.browser_split = position;
         }
     }
 
@@ -5105,7 +5245,7 @@ impl App {
 
     /// Bring a restored group's Android back, hidden: the area's visibility
     /// is left as restored, and `spawn_android` adds the page quietly, so
-    /// the front pane only changes when Android is the group's only pane. A
+    /// the group selects it only when it has no selection of its own. A
     /// group that vanished or got an Android meanwhile is skipped, and so,
     /// with a log line only, is one whose Android another group took
     /// meanwhile. A failure is reported once and forgets the owner, so a
@@ -5293,8 +5433,8 @@ impl App {
         {
             return;
         }
-        // Whether another pane was open before the browser's page joins.
-        let other_open = group.has_panes();
+        // Whether the global host had a page before the browser's joins.
+        let other_open = !self.panes.is_empty();
         let active = self.active_group() == Some(id);
         match browsers::spawn_gate(self.browser_maintenance_done) {
             SpawnGate::Now => self.start_group_browser(id),
@@ -5311,8 +5451,8 @@ impl App {
             .find(|g| g.id == id)
             .is_some_and(|g| self.page_facts(g).coming());
         if coming && let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            // Quiet: the front pane and the area only change when this is
-            // the group's first pane (see the state.rs tests).
+            // Quiet: the area only shows for the active group when the host
+            // was empty (`state::quiet_open_visible`).
             group.panes_visible =
                 state::quiet_open_visible(group.panes_visible, active, other_open);
         }
@@ -5327,9 +5467,9 @@ impl App {
             .map_or_else(|| uuid.to_string(), |g| g.name.clone())
     }
 
-    /// Bring Android up in group `id` and add its page. Quiet: the front
-    /// pane only changes when Android is the group's first pane (see
-    /// `Group::add_pane`), and the area's visibility is left alone — the
+    /// Bring Android up in group `id` and add its page to the global host.
+    /// Quiet: the group selects it only when it has no selection of its own
+    /// (`open_selections`), and the area's visibility is left alone — the
     /// caller decides those. Already up here is success; up in another
     /// group, or a remote group, is refused.
     fn spawn_android(&mut self, id: usize) -> Result<(), String> {
@@ -5369,10 +5509,14 @@ impl App {
             let _ = input.send(msg);
         })
         .map_err(|err| err.to_string())?;
+        let widget: gtk::Widget = android.widget().clone().upcast();
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            group.add_pane(PaneSlot::Android, android.widget().upcast_ref(), true);
             group.android = Some(android);
         }
+        // Owner first, so the owner is the group whose selection the quiet
+        // open may set.
+        self.panes.add(PaneKind::Android, &widget, None);
+        self.open_selections(&PaneKind::Android);
         // The exit poll reaps Android's session too.
         self.start_browser_poll();
         Ok(())
@@ -5389,8 +5533,8 @@ impl App {
             return;
         }
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-            // Open now, freshly or already: the key brings it to the front.
-            group.front_pane = PaneSlot::Android;
+            // Open now, freshly or already: the key selects it.
+            group.selected = Some(PaneKind::Android);
             group.panes_visible = true;
         }
         self.sync_pane_host();
@@ -5398,9 +5542,9 @@ impl App {
     }
 
     /// `kabelsalat android`: bring Android up quietly — never focus, never
-    /// switch groups, never raise. `spawn_android` adds the page quietly (it
-    /// becomes the front pane only when it is the group's first); this shows
-    /// the area only for the active group's first pane. Refusals (owned
+    /// switch groups, never raise. `spawn_android` adds the page quietly (the
+    /// group selects it only without a selection of its own); this shows the
+    /// area only for the active group when the host was empty. Refusals (owned
     /// elsewhere since the CLI's snapshot, Waydroid missing) are reported
     /// like `open_browser`'s.
     fn open_android(&mut self, group_uuid: &str) {
@@ -5408,7 +5552,7 @@ impl App {
             .groups
             .iter()
             .find(|g| g.uuid == group_uuid)
-            .map(|g| (g.id, g.has_panes(), g.android.is_some()))
+            .map(|g| (g.id, !self.panes.is_empty(), g.android.is_some()))
         else {
             eprintln!("android request for unknown group {group_uuid}");
             return;
@@ -5459,18 +5603,14 @@ impl App {
             return;
         };
         let had_focus = pane_has_focus(android.widget().upcast_ref());
-        group.panes.remove(PaneSlot::Android);
-        let other_open = group.has_panes();
-        group.front_pane =
-            state::front_after_close(group.front_pane, PaneSlot::Android, other_open);
-        if !other_open {
-            group.panes_visible = false;
-        }
+        self.panes.remove(&PaneKind::Android);
+        self.close_selections(&PaneKind::Android, false);
+        self.settle_areas();
         self.sync_pane_host();
         android.teardown();
         drop(android);
         self.publish_groups();
-        self.refocus_after_close(id, had_focus);
+        self.refocus_after_close(had_focus);
     }
 
     /// The boot thread's success: record the serial, publish the pair. A
@@ -6052,20 +6192,23 @@ impl App {
     /// Drop every group that has no tabs left. A pruned group's linked
     /// browser hears `Event::OriginRemoved` first (an ephemeral one ends, a
     /// persistent one is stopped and kept without a group), then the link
-    /// goes with the group. Nothing here touches its Android: the `Android`
-    /// is dropped with the group, and its `Drop` tears it down (stops the
-    /// session, closes the pane). An attached pane host is unparented
-    /// first.
+    /// goes with the group. A pruned group that owns Android has it closed
+    /// first (`close_android`), so its page leaves the global host.
     fn prune_empty_groups(&mut self) {
         let live: HashSet<usize> = self.tabs.iter().map(|t| t.group).collect();
         if self.groups.iter().all(|g| live.contains(&g.id)) {
             return;
         }
-        if let Some(attached) = self.attached_host
-            && !live.contains(&attached)
-        {
-            self.browser_paned.set_end_child(gtk::Widget::NONE);
-            self.attached_host = None;
+        // The global host stays where it is; a pruned owner's Android is
+        // torn down explicitly, so its page leaves the host with it.
+        let owners: Vec<usize> = self
+            .groups
+            .iter()
+            .filter(|g| !live.contains(&g.id) && g.android.is_some())
+            .map(|g| g.id)
+            .collect();
+        for id in owners {
+            self.close_android(id);
         }
         // What happens to each browser is its model's to say; a running
         // one is stopped off the GTK thread. Nothing here waits on a
@@ -6115,7 +6258,7 @@ impl App {
         // stamps and reorders.
         arm_later(&tab.armed, tab.armed.disarm());
         self.rebuild_list();
-        // The main funnel for swapping the parented pane host. Not the
+        // The main funnel for attaching and detaching the pane host. Not the
         // only one: a tab *move* changes the active group with no tab
         // change, so the move handlers re-sync themselves.
         self.sync_pane_host();
@@ -7413,6 +7556,27 @@ fn held_dialog(held: &mut Vec<String>) -> Option<String> {
 /// browser rather than hiding nothing. Never shows a hidden area. Pure.
 fn settled_area(panes_visible: bool, has_panes: bool, wants_running: bool, queued: bool) -> bool {
     panes_visible && (has_panes || wants_running || queued)
+}
+
+/// Whether a group's area waits for a page: its home or its selected
+/// browser wants to run (`wants_running`, by browser uuid). Android does not
+/// count; its page is there or not. Pure.
+fn area_wants_running(
+    home: Option<&str>,
+    selected: Option<&PaneKind>,
+    wants_running: impl Fn(&str) -> bool,
+) -> bool {
+    let selected = selected.and_then(|kind| match kind {
+        PaneKind::Browser(uuid) => Some(uuid.as_str()),
+        PaneKind::Android => None,
+    });
+    home.into_iter().chain(selected).any(wants_running)
+}
+
+/// Where a page goes back into a strip of `n_pages`: its restart slot,
+/// clamped to the end, or appended (`None`) without one. Pure.
+fn page_insert_position(slot: Option<u32>, n_pages: u32) -> Option<u32> {
+    slot.map(|slot| slot.min(n_pages))
 }
 
 /// The browsers `groups` link, in order: what a group dropped with them
@@ -9295,8 +9459,9 @@ mod tests {
     }
 
     #[test]
-    fn an_area_with_a_page_or_one_coming_stays_as_it_is() {
-        // settled_area(panes_visible, has_panes, wants_running, queued)
+    fn an_area_with_a_page_in_the_global_host_or_one_coming_stays_as_it_is() {
+        // settled_area(panes_visible, has_panes, wants_running, queued);
+        // `has_panes` is "the global host has a page", whoever's it is.
         assert!(settled_area(true, true, false, false));
         // Saved or reset: the browser restarts by itself.
         assert!(settled_area(true, false, true, false));
@@ -9312,6 +9477,35 @@ mod tests {
     fn an_empty_area_without_a_page_coming_is_hidden() {
         // A failed start, or a close or a failed restart during a save.
         assert!(!settled_area(true, false, false, false));
+    }
+
+    #[test]
+    fn a_group_waits_for_a_page_of_its_home_or_its_selected_browser() {
+        let running = |uuid: &str| uuid == "up";
+        let up = PaneKind::Browser("up".into());
+        let down = PaneKind::Browser("down".into());
+        // The home wants to run.
+        assert!(area_wants_running(Some("up"), None, running));
+        assert!(area_wants_running(Some("up"), Some(&down), running));
+        // The selected browser wants to run.
+        assert!(area_wants_running(Some("down"), Some(&up), running));
+        assert!(area_wants_running(None, Some(&up), running));
+        // Neither, or Android selected: nothing to wait for.
+        assert!(!area_wants_running(Some("down"), Some(&down), running));
+        assert!(!area_wants_running(None, Some(&PaneKind::Android), running));
+        assert!(!area_wants_running(None, None, running));
+    }
+
+    #[test]
+    fn a_page_goes_back_to_its_restart_slot_within_the_strip() {
+        // No slot: appended.
+        assert_eq!(page_insert_position(None, 3), None);
+        // A slot inside the strip is kept.
+        assert_eq!(page_insert_position(Some(0), 3), Some(0));
+        assert_eq!(page_insert_position(Some(3), 3), Some(3));
+        // One past the end (pages closed meanwhile) is clamped.
+        assert_eq!(page_insert_position(Some(7), 2), Some(2));
+        assert_eq!(page_insert_position(Some(1), 0), Some(0));
     }
 
     #[test]
