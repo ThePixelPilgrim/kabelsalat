@@ -1877,9 +1877,12 @@ fn copy_dirs(op: CopyOp) -> (&'static str, &'static str) {
 /// leftover `.tmp`, or a `.old` next to its target, is stale and replaced.
 /// On a failed copy the `.tmp` is removed and the target is untouched. If
 /// the `.tmp` cannot be renamed to the target, the `.old` is renamed back;
-/// should that fail too, the error says so and nothing is removed (the
-/// target is missing, the `.old` holds the previous version, and the next
-/// start renames it back). Runs on the caller's thread.
+/// should that fail too, the error says so and nothing is removed: the
+/// target is missing and the `.old` holds the previous version. A lone
+/// `profile.old` is renamed back by the browser's next start
+/// ([`start_step`]); a lone `baseline.old` by the next app start's sweep,
+/// if the browser's meta is known then, or else by the next Save or Reset
+/// (the first step above). Runs on the caller's thread.
 pub fn swap_copy(browser_dir: &Path, op: CopyOp) -> Result<(), CopyError> {
     swap_copy_by(browser_dir, op, |from, to| fs::rename(from, to))
 }

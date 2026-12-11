@@ -4190,7 +4190,12 @@ impl App {
     /// 5. The tab icons, the menus, the pane area and the CLI snapshot are
     ///    refreshed.
     ///
-    /// The `update()` that called this ends with the usual `save_state()`.
+    /// It does not save: it relies on the `save_state()` at the end of
+    /// `update()`, which every message that reaches it falls through to.
+    /// So every caller must run inside `update()` and not return before
+    /// that save, or call `save_state()` itself; otherwise a changed link,
+    /// or a browser that no longer wants to run, is not on disk until some
+    /// later save.
     fn browser_event(&mut self, uuid: &str, event: Event) {
         self.browser_run(uuid, VecDeque::from([event]), Vec::new());
     }
@@ -5824,8 +5829,10 @@ impl App {
     /// Drop every group that has no tabs left. A pruned group's linked
     /// browser hears `Event::OriginRemoved` first (an ephemeral one ends, a
     /// persistent one is stopped and kept without a group), then the link
-    /// goes with the group; its `Android` goes too (stop the session, close
-    /// the pane). Its pane host must be unparented first.
+    /// goes with the group. Nothing here touches its Android: the `Android`
+    /// is dropped with the group, and its `Drop` tears it down (stops the
+    /// session, closes the pane). An attached pane host is unparented
+    /// first.
     fn prune_empty_groups(&mut self) {
         let live: HashSet<usize> = self.tabs.iter().map(|t| t.group).collect();
         if self.groups.iter().all(|g| live.contains(&g.id)) {
