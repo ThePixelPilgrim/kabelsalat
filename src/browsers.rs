@@ -168,9 +168,10 @@ pub fn read_meta(dir: &Path) -> MetaRead {
     }
 }
 
-/// Entry names starting with this are trash (as `browser::TRASH_PREFIX`):
-/// a renamed-away directory waiting to be deleted.
-const TRASH_PREFIX: &str = ".trash-";
+/// Entry names starting with this are trash: a directory renamed away to be
+/// deleted, by its stop worker or by the next start-up sweep. The one prefix
+/// for both roots.
+pub const TRASH_PREFIX: &str = ".trash-";
 
 fn is_trash(name: &str) -> bool {
     name.starts_with(TRASH_PREFIX)
@@ -378,6 +379,27 @@ pub fn plan_links(groups: &[GroupRef], scan: &Scan) -> Vec<String> {
         })
         .map(|group| group.uuid.clone())
         .collect()
+}
+
+/// What a start of a linked browser does first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartStep {
+    /// Spawn on the browser's `profile/` (fresh if there is none).
+    Spawn,
+    /// A migration rename that failed at start-up is still owed: move
+    /// `browsers/<old>` into the browser first, and spawn only if that works.
+    RenameFirst { old: String },
+}
+
+/// Decide [`StartStep`] for the browser `meta`, given whether its directory
+/// has a `profile/` and whether `<state_dir>/browsers/<migrated_from>` still
+/// exists. Spawning fresh while the old profile waits would cut it off from
+/// its group for good, so the rename comes first.
+pub fn start_step(meta: &BrowserMeta, has_profile: bool, old_exists: bool) -> StartStep {
+    match &meta.migrated_from {
+        Some(old) if !has_profile && old_exists => StartStep::RenameFirst { old: old.clone() },
+        Some(_) | None => StartStep::Spawn,
+    }
 }
 
 #[cfg(test)]
@@ -984,5 +1006,34 @@ mod tests {
             old: vec![],
         };
         assert_eq!(plan_links(&groups, &scan), Vec::<String>::new());
+    }
+
+    #[test]
+    fn start_step_with_a_profile_spawns() {
+        let m = meta("u", "n", Some("g"), Some("g"));
+        assert_eq!(start_step(&m, true, true), StartStep::Spawn);
+    }
+
+    #[test]
+    fn start_step_without_profile_and_old_dir_gone_spawns_fresh() {
+        let m = meta("u", "n", Some("g"), Some("g"));
+        assert_eq!(start_step(&m, false, false), StartStep::Spawn);
+    }
+
+    #[test]
+    fn start_step_without_profile_and_old_dir_present_renames_first() {
+        let m = meta("u", "n", Some("g"), Some("g"));
+        assert_eq!(
+            start_step(&m, false, true),
+            StartStep::RenameFirst {
+                old: "g".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn start_step_of_a_browser_never_migrated_spawns() {
+        let m = meta("u", "n", Some("g"), None);
+        assert_eq!(start_step(&m, false, true), StartStep::Spawn);
     }
 }
