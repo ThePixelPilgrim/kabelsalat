@@ -514,8 +514,12 @@ pub fn isolate_process_group(command: &mut Command) -> &mut Command {
 /// Send `signal` to `pid`'s whole process group, falling back to the single
 /// process if there is no such group.
 ///
-/// `pid` must still be an unreaped child of ours: it is a group leader (see
-/// [`isolate_process_group`]), so its pgid equals its pid. A child that was
+/// The caller must know that `pid` still names the process it means, since
+/// the fallback `kill` reaches a bare pid. Two kinds of caller do: for an
+/// unreaped child of ours, which cannot have been recycled, and which is a
+/// group leader (see [`isolate_process_group`]) so its pgid equals its pid;
+/// and `reap_orphans_in`, for an orphan that is *not* our child, whose argv
+/// `lock_owner` checked against the profile just before. A process that was
 /// *not* spawned into its own group has no group of that id, `killpg` fails
 /// with `ESRCH`, and the fallback `kill` reaches it directly. Every error —
 /// `ESRCH` above all — is deliberately ignored: nothing to signal is success.
@@ -524,9 +528,11 @@ fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
     if pid <= 0 {
         return;
     }
-    // SAFETY: `killpg`/`kill` on the group of our own not-yet-reaped child.
-    // The pid cannot have been recycled because we have not waited on it.
-    // Both return `-1`/`ESRCH` rather than doing anything when the target is
+    // SAFETY: `killpg`/`kill` take plain integers and touch no memory of
+    // ours. That `pid` is still the intended process is the caller's
+    // guarantee (see above): an unreaped child of ours cannot be recycled,
+    // and an orphan's argv was checked by `lock_owner` just before. Both
+    // return `-1`/`ESRCH` rather than doing anything when the target is
     // already gone, which is why the return value is discarded.
     let sent = unsafe { libc::killpg(pid, signal) };
     if sent != 0 {
@@ -737,7 +743,7 @@ impl LivePids {
 /// profile already moved aside, if any) and then calls `done`.
 ///
 /// If the thread cannot be spawned, the stop happens here without any grace
-/// ([`stop_without_thread`]); the caller is never blocked by a wait.
+/// (`stop_without_thread`); the caller is never blocked by a wait.
 pub fn stop_in_background(
     child: Child,
     trash: Option<PathBuf>,
@@ -888,8 +894,10 @@ pub fn stop_all_at_exit(mut children: Vec<Child>, pids: &LivePids, grace: Durati
 /// Each entry is a profile directory and the paths that count as its
 /// `--user-data-dir`. The owner named by `<profile>/SingletonLock` is ended if
 /// [`crate::browsers::lock_owner`] says it is ours: `SIGTERM` to every owner's
-/// process group, one shared `grace` for them to go, `SIGKILL` for the rest.
-/// Blocks up to `grace`; call it off the GTK thread.
+/// process group, one shared `grace` for them to go, then `SIGKILL` to every
+/// owner's process group, alive or not, since an owner that exited on
+/// `SIGTERM` can leave helpers behind. Blocks up to `grace`; call it off the
+/// GTK thread.
 pub fn reap_orphans(profiles: &[(PathBuf, Vec<PathBuf>)], grace: Duration) {
     #[cfg(unix)]
     {
@@ -903,13 +911,13 @@ pub fn reap_orphans(profiles: &[(PathBuf, Vec<PathBuf>)], grace: Duration) {
     let _ = (profiles, grace);
 }
 
-/// The [`reap_orphans`] input for the start-up `scan` of `state_dir`: the
-/// `profile/` of every browser directory that has one (trash aside), and the
-/// old `browsers/<migrated_from>` of one whose migration rename is still
-/// owed, with
-/// that path and, for a migrated browser, `browsers/<migrated_from>` — the
-/// path a Chromium started before the migration still names — as the
-/// `--user-data-dir`s that count. Pure.
+/// The [`reap_orphans`] input for the start-up `scan` of `state_dir`, trash
+/// aside. Per browser directory with a `profile/`: that profile, with itself
+/// and, for a migrated browser, `browsers/<migrated_from>` (the path a
+/// Chromium started before the migration still names) as the
+/// `--user-data-dir`s that count. Per migrated browser without `profile/`
+/// whose `browsers/<migrated_from>` is still in the scan (its migration
+/// rename is owed): that old directory, with itself as the only path. Pure.
 pub fn orphan_candidates(state_dir: &Path, scan: &Scan) -> Vec<(PathBuf, Vec<PathBuf>)> {
     let live = scan
         .browsers
@@ -1532,8 +1540,9 @@ fn resolve_pinned(pinned: Option<&str>) -> Option<(String, PathBuf)> {
     resolve_pinned_in(pinned, &path)
 }
 
-/// Pure form of [`resolve_binary`]: first candidate present as an executable
-/// file in one of the `path_var` entries wins. Candidate order beats PATH order.
+/// The lookup behind [`resolve_pinned_in`]: the first of `candidates`
+/// present as an executable file in one of the `path_var` entries wins.
+/// Candidate order beats PATH order. Pure but for reading file metadata.
 pub fn resolve_binary_in(candidates: &[&str], path_var: &OsStr) -> Option<PathBuf> {
     for candidate in candidates {
         for dir in std::env::split_paths(path_var) {
