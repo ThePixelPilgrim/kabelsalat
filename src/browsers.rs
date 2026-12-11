@@ -1369,6 +1369,222 @@ fn restart_if_stay(then: AfterCopy) -> AfterCopy {
     }
 }
 
+/// What the app does with a browser on exit, which does not go through
+/// [`BrowserModel::step`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuitAction {
+    Keep,
+    /// Remove the browser directory within the exit budget.
+    Remove,
+}
+
+/// The "Save baseline" entry of the browser menus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaveEntry {
+    /// "Save baseline", without confirmation.
+    Save,
+    /// "Update baseline…": replaces the saved one, with confirmation.
+    Update,
+    Unavailable,
+}
+
+/// What the header and tab menus of a browser offer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Menu {
+    pub save: SaveEntry,
+    pub reset: bool,
+    pub delete: bool,
+    pub close: bool,
+    /// The lock icon on the tab: the browser is persistent.
+    pub lock: bool,
+}
+
+/// A browser menu action that may need a confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserAction {
+    SaveBaseline,
+    ResetToBaseline,
+    Delete,
+}
+
+/// The texts of a confirmation dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Confirm {
+    pub heading: String,
+    pub body: String,
+    pub confirm_label: String,
+    pub destructive: bool,
+}
+
+impl BrowserModel {
+    /// The CDP endpoint, only while `Ready`.
+    pub fn endpoint(&self) -> Option<&CdpEndpoint> {
+        match self {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Ready { endpoint, .. } => Some(endpoint),
+                EphemeralLife::Starting { .. } | EphemeralLife::Stopping { .. } => None,
+            },
+            BrowserModel::Persistent { life, .. } => match life {
+                PersistentLife::Ready { endpoint, .. } => Some(endpoint),
+                PersistentLife::Stopped
+                | PersistentLife::Starting { .. }
+                | PersistentLife::Stopping { .. }
+                | PersistentLife::Copying { .. } => None,
+            },
+        }
+    }
+
+    /// Whether the browser runs or will run again by itself; what
+    /// `browser_open` of its group saves.
+    pub fn wants_running(&self) -> bool {
+        match self {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Starting { .. } | EphemeralLife::Ready { .. } => true,
+                EphemeralLife::Stopping { .. } => false,
+            },
+            BrowserModel::Persistent { life, .. } => match life {
+                PersistentLife::Starting { .. } | PersistentLife::Ready { .. } => true,
+                PersistentLife::Stopped => false,
+                PersistentLife::Stopping { then, .. } => match then {
+                    AfterStop::Restart => true,
+                    AfterStop::Stay | AfterStop::Delete => false,
+                    AfterStop::Copy { then, .. } => restarts(then),
+                },
+                PersistentLife::Copying { then, .. } => restarts(then),
+            },
+        }
+    }
+
+    /// Whether the browser can only end: no event leads out of here.
+    pub fn doomed(&self) -> bool {
+        match self {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Stopping { .. } => true,
+                EphemeralLife::Starting { .. } | EphemeralLife::Ready { .. } => false,
+            },
+            BrowserModel::Persistent { life, .. } => match life {
+                PersistentLife::Stopped
+                | PersistentLife::Starting { .. }
+                | PersistentLife::Ready { .. } => false,
+                PersistentLife::Stopping { then, .. } => match then {
+                    AfterStop::Delete => true,
+                    AfterStop::Stay | AfterStop::Restart => false,
+                    AfterStop::Copy { then, .. } => deletes(then),
+                },
+                PersistentLife::Copying { then, .. } => deletes(then),
+            },
+        }
+    }
+
+    /// Every ephemeral and every doomed persistent browser is removed on exit.
+    pub fn quit(&self) -> QuitAction {
+        match self {
+            BrowserModel::Ephemeral { .. } => QuitAction::Remove,
+            BrowserModel::Persistent { .. } => {
+                if self.doomed() {
+                    QuitAction::Remove
+                } else {
+                    QuitAction::Keep
+                }
+            }
+        }
+    }
+
+    pub fn menu(&self) -> Menu {
+        let busy = |lock| Menu {
+            save: SaveEntry::Unavailable,
+            reset: false,
+            delete: !self.doomed(),
+            close: self.wants_running(),
+            lock,
+        };
+        match self {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Starting { .. } | EphemeralLife::Ready { .. } => Menu {
+                    save: SaveEntry::Save,
+                    reset: false,
+                    delete: true,
+                    close: true,
+                    lock: false,
+                },
+                EphemeralLife::Stopping { .. } => busy(false),
+            },
+            BrowserModel::Persistent { baseline, life, .. } => {
+                let (save, reset) = match baseline {
+                    Baseline::None => (SaveEntry::Save, false),
+                    Baseline::Saved => (SaveEntry::Update, true),
+                };
+                let idle = |close| Menu {
+                    save,
+                    reset,
+                    delete: true,
+                    close,
+                    lock: true,
+                };
+                match life {
+                    PersistentLife::Stopped => idle(false),
+                    PersistentLife::Starting { .. } | PersistentLife::Ready { .. } => idle(true),
+                    PersistentLife::Stopping { .. } | PersistentLife::Copying { .. } => busy(true),
+                }
+            }
+        }
+    }
+}
+
+fn restarts(then: &AfterCopy) -> bool {
+    match then {
+        AfterCopy::Restart => true,
+        AfterCopy::Stay | AfterCopy::Delete => false,
+    }
+}
+
+fn deletes(then: &AfterCopy) -> bool {
+    match then {
+        AfterCopy::Delete => true,
+        AfterCopy::Restart | AfterCopy::Stay => false,
+    }
+}
+
+/// The confirmation `action` needs, given what the menu offered; `None`: go
+/// on without asking. Only the first "Save baseline" goes on at once (and an
+/// unavailable one, which the model ignores).
+pub fn confirm(action: UserAction, menu: &Menu) -> Option<Confirm> {
+    let ask = |heading: &str, body: &str, confirm_label: &str| {
+        Some(Confirm {
+            heading: heading.into(),
+            body: body.into(),
+            confirm_label: confirm_label.into(),
+            destructive: true,
+        })
+    };
+    match action {
+        UserAction::SaveBaseline => match menu.save {
+            SaveEntry::Save | SaveEntry::Unavailable => None,
+            SaveEntry::Update => ask(
+                "Update baseline?",
+                "The saved baseline is replaced by the browser's current state. \
+                 The old baseline cannot be restored.",
+                "Update",
+            ),
+        },
+        UserAction::ResetToBaseline => ask(
+            "Reset to baseline?",
+            "The browser's profile is replaced by its saved baseline: history, \
+             open pages and logins since then are lost.",
+            "Reset",
+        ),
+        UserAction::Delete => {
+            let body = if menu.lock {
+                "The browser's profile, its baseline and its settings are deleted. \
+                 This cannot be undone."
+            } else {
+                "The browser is closed and its profile deleted."
+            };
+            ask("Delete browser completely?", body, "Delete")
+        }
+    }
+}
+
 // lifecycle:end
 
 /// Regenerable Chromium caches, skipped by [`copy_profile`] at any depth.
@@ -4157,6 +4373,17 @@ mod tests {
                 | Effect::Notice(_) => {}
             }
         }
+        assert!(!(before.wants_running() && before.doomed()), "{what}");
+        if let Some(after) = after {
+            assert!(!(after.wants_running() && after.doomed()), "{what}");
+        }
+        if before.doomed() {
+            assert!(after.as_ref().is_none_or(BrowserModel::doomed), "{what}");
+            assert!(
+                !effects.iter().any(|e| matches!(e, Effect::Spawn { .. })),
+                "{what}"
+            );
+        }
         let removes = effects.iter().filter(|e| **e == Effect::RemoveDir).count();
         assert_eq!(removes, usize::from(after.is_none()), "{what}");
         if after.is_none() && is_persistent(before) {
@@ -4208,6 +4435,171 @@ mod tests {
                 ..
             }
         )
+    }
+
+    // --- phase 3: derived accessors ---------------------------------------
+
+    /// Persistent life indices (`state_index` − 3 − 18 × baseline).
+    const P_STOPPED: usize = 0;
+    const P_RUNNING: [usize; 2] = [1, 2];
+    /// `Stopping` with `Restart` or `Copy{_, Restart}`, `Copying` with `Restart`.
+    const P_RESTARTING: [usize; 5] = [4, 6, 9, 12, 15];
+    /// `Stopping(Delete)`, `Stopping(Copy{_, Delete})`, `Copying(_, Delete)`.
+    const P_DOOMED: [usize; 5] = [5, 8, 11, 14, 17];
+
+    /// Every state with its index, split into the ephemeral index or the
+    /// persistent baseline and life index.
+    /// `Ok(ephemeral index)` or `Err((baseline, persistent life index))`.
+    type Split = Result<usize, (Baseline, usize)>;
+
+    fn every_state() -> Vec<(BrowserModel, Split)> {
+        samples(&pinned(), &mut TokenSource::new())
+            .into_iter()
+            .map(|model| {
+                let index = state_index(&model);
+                let split = if index < 3 {
+                    Ok(index)
+                } else {
+                    let baseline = if index < 3 + 18 {
+                        Baseline::None
+                    } else {
+                        Baseline::Saved
+                    };
+                    Err((baseline, (index - 3) % 18))
+                };
+                (model, split)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn endpoint_is_there_only_while_ready() {
+        for (model, split) in every_state() {
+            let ready = matches!(split, Ok(1) | Err((_, 2)));
+            let want = ready.then(|| endpoint(9222));
+            assert_eq!(model.endpoint(), want.as_ref(), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn wants_running_for_every_state() {
+        for (model, split) in every_state() {
+            let want = match split {
+                Ok(e) => e < 2,
+                Err((_, life)) => P_RUNNING.contains(&life) || P_RESTARTING.contains(&life),
+            };
+            assert_eq!(model.wants_running(), want, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn doomed_for_every_state() {
+        for (model, split) in every_state() {
+            let want = match split {
+                Ok(e) => e == 2,
+                Err((_, life)) => P_DOOMED.contains(&life),
+            };
+            assert_eq!(model.doomed(), want, "{model:?}");
+            assert_eq!(model.doomed(), doomed_by_spec(&model), "{model:?}");
+        }
+    }
+
+    #[test]
+    fn quit_removes_every_ephemeral_and_every_doomed_browser() {
+        for (model, split) in every_state() {
+            let want = match split {
+                Ok(_) => QuitAction::Remove,
+                Err((_, life)) if P_DOOMED.contains(&life) => QuitAction::Remove,
+                Err(_) => QuitAction::Keep,
+            };
+            assert_eq!(model.quit(), want, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn menu_for_every_state() {
+        let by_baseline = |baseline| match baseline {
+            Baseline::None => SaveEntry::Save,
+            Baseline::Saved => SaveEntry::Update,
+        };
+        for (model, split) in every_state() {
+            let busy = |persistent: bool, doomed: bool, restarting: bool| Menu {
+                save: SaveEntry::Unavailable,
+                reset: false,
+                delete: !doomed,
+                close: restarting,
+                lock: persistent,
+            };
+            let want = match split {
+                Ok(2) => busy(false, true, false),
+                Ok(_) => Menu {
+                    save: SaveEntry::Save,
+                    reset: false,
+                    delete: true,
+                    close: true,
+                    lock: false,
+                },
+                Err((baseline, P_STOPPED)) => Menu {
+                    save: by_baseline(baseline),
+                    reset: baseline == Baseline::Saved,
+                    delete: true,
+                    close: false,
+                    lock: true,
+                },
+                Err((baseline, life)) if P_RUNNING.contains(&life) => Menu {
+                    save: by_baseline(baseline),
+                    reset: baseline == Baseline::Saved,
+                    delete: true,
+                    close: true,
+                    lock: true,
+                },
+                Err((_, life)) => {
+                    busy(true, P_DOOMED.contains(&life), P_RESTARTING.contains(&life))
+                }
+            };
+            assert_eq!(model.menu(), want, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn confirm_for_each_action_and_save_entry() {
+        for save in [SaveEntry::Save, SaveEntry::Update, SaveEntry::Unavailable] {
+            for lock in [false, true] {
+                let menu = Menu {
+                    save,
+                    reset: true,
+                    delete: true,
+                    close: true,
+                    lock,
+                };
+                let asks = |action| {
+                    let got = confirm(action, &menu);
+                    if let Some(c) = &got {
+                        assert!(c.destructive, "{action:?}");
+                        assert!(!c.heading.is_empty() && !c.body.is_empty());
+                        assert!(!c.confirm_label.is_empty());
+                    }
+                    got.is_some()
+                };
+                assert_eq!(asks(UserAction::SaveBaseline), save == SaveEntry::Update);
+                assert!(asks(UserAction::ResetToBaseline));
+                assert!(asks(UserAction::Delete));
+            }
+        }
+    }
+
+    #[test]
+    fn confirm_of_delete_mentions_the_baseline_only_of_a_persistent_browser() {
+        let menu = |lock| Menu {
+            save: SaveEntry::Save,
+            reset: false,
+            delete: true,
+            close: true,
+            lock,
+        };
+        let body = |lock| confirm(UserAction::Delete, &menu(lock)).unwrap().body;
+        assert!(body(true).contains("baseline"));
+        assert!(!body(false).contains("baseline"));
     }
 
     #[test]
