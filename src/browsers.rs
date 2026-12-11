@@ -803,8 +803,17 @@ pub enum Event {
     SaveBaseline,
     ResetToBaseline,
     Delete,
-    /// The browser's group is gone.
-    OriginRemoved,
+    /// The browser's origin group is gone; `keep`: a remaining group uses
+    /// the browser (as its home or its selection), so it only loses its
+    /// origin.
+    OriginRemoved {
+        keep: bool,
+    },
+    /// The user renamed the browser; the app has checked `name` with
+    /// [`check_name`].
+    Rename {
+        name: String,
+    },
 }
 
 /// What the app does for a step, in order.
@@ -954,7 +963,11 @@ impl BrowserModel {
             Event::SaveBaseline => self.on_save_baseline(),
             Event::ResetToBaseline => self.on_reset_to_baseline(),
             Event::Delete => self.on_delete(),
-            Event::OriginRemoved => self.on_origin_removed(),
+            Event::OriginRemoved { keep } => match keep {
+                false => self.on_origin_removed(),
+                true => self.on_origin_kept(),
+            },
+            Event::Rename { name } => self.on_rename(name),
         }
     }
 
@@ -1306,6 +1319,40 @@ impl BrowserModel {
         }
     }
 
+    /// A remaining group uses the browser: it only loses its origin. A
+    /// stopping ephemeral browser ends anyway.
+    fn on_origin_kept(self) -> Step {
+        match &self {
+            BrowserModel::Ephemeral { life, .. } => match life {
+                EphemeralLife::Stopping { .. } => unchanged(self),
+                EphemeralLife::Starting { .. } | EphemeralLife::Ready { .. } => {
+                    self.with_identity(|id| id.origin_group = None)
+                }
+            },
+            BrowserModel::Persistent { .. } => self.with_identity(|id| id.origin_group = None),
+        }
+    }
+
+    /// Every browser that is not doomed takes a new name; the same name, or
+    /// a doomed browser, changes nothing.
+    fn on_rename(self, name: String) -> Step {
+        match self.doomed() {
+            true => unchanged(self),
+            false => match self.id().name == name {
+                true => unchanged(self),
+                false => self.with_identity(|id| id.name = name),
+            },
+        }
+    }
+
+    /// The same state with `change` made to its identity: [WriteMeta].
+    fn with_identity(mut self, change: impl FnOnce(&mut Identity)) -> Step {
+        match &mut self {
+            BrowserModel::Ephemeral { id, .. } | BrowserModel::Persistent { id, .. } => change(id),
+        }
+        (Some(self), vec![Effect::WriteMeta])
+    }
+
     fn on_origin_removed(self) -> Step {
         match self {
             BrowserModel::Ephemeral { id, life } => stop_ephemeral(id, life),
@@ -1433,7 +1480,8 @@ impl Event {
             | Event::SaveBaseline
             | Event::ResetToBaseline
             | Event::Delete
-            | Event::OriginRemoved => None,
+            | Event::OriginRemoved { .. }
+            | Event::Rename { .. } => None,
         }
     }
 }
@@ -1539,6 +1587,21 @@ pub struct Menu {
     pub close: bool,
     /// The lock icon on the tab: the browser is persistent.
     pub lock: bool,
+    /// "Rename…": every browser that is not doomed.
+    pub rename: bool,
+}
+
+/// Where a browser is on its way, as the `+` menu and the CLI snapshot see
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RunState {
+    Ready(CdpEndpoint),
+    /// Runs or will run by itself, without an endpoint yet.
+    Coming,
+    /// Stopped, or stopping and staying stopped.
+    Stopped,
+    /// Doomed: it can only end.
+    Going,
 }
 
 /// A browser menu action that may need a confirmation.
@@ -1629,6 +1692,21 @@ impl BrowserModel {
         }
     }
 
+    /// `Ready` while ready, `Coming` while it wants to run without an
+    /// endpoint, `Going` while doomed, `Stopped` otherwise.
+    pub fn run_state(&self) -> RunState {
+        match self.doomed() {
+            true => RunState::Going,
+            false => match self.endpoint() {
+                Some(endpoint) => RunState::Ready(endpoint.clone()),
+                None => match self.wants_running() {
+                    true => RunState::Coming,
+                    false => RunState::Stopped,
+                },
+            },
+        }
+    }
+
     pub fn menu(&self) -> Menu {
         let busy = |lock| Menu {
             save: SaveEntry::Unavailable,
@@ -1636,6 +1714,7 @@ impl BrowserModel {
             delete: !self.doomed(),
             close: self.wants_running(),
             lock,
+            rename: !self.doomed(),
         };
         match self {
             BrowserModel::Ephemeral { life, .. } => match life {
@@ -1645,6 +1724,7 @@ impl BrowserModel {
                     delete: true,
                     close: true,
                     lock: false,
+                    rename: true,
                 },
                 EphemeralLife::Stopping { .. } => busy(false),
             },
@@ -1659,6 +1739,7 @@ impl BrowserModel {
                     delete: true,
                     close,
                     lock: true,
+                    rename: true,
                 };
                 match life {
                     PersistentLife::Stopped => idle(false),
@@ -1893,6 +1974,7 @@ pub fn action_event(action: UserAction) -> Event {
 /// them enabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuEntry {
+    Rename,
     SaveBaseline,
     UpdateBaseline,
     Reset,
@@ -1902,7 +1984,8 @@ pub enum MenuEntry {
 
 impl MenuEntry {
     /// Every entry, in menu order.
-    pub const ALL: [MenuEntry; 5] = [
+    pub const ALL: [MenuEntry; 6] = [
+        MenuEntry::Rename,
         MenuEntry::SaveBaseline,
         MenuEntry::UpdateBaseline,
         MenuEntry::Reset,
@@ -1918,17 +2001,18 @@ impl MenuEntry {
             MenuEntry::Reset => menu.reset,
             MenuEntry::Delete => menu.delete,
             MenuEntry::Close => menu.close,
+            MenuEntry::Rename => menu.rename,
         }
     }
 
     /// The user action behind the entry; `None` for "Close browser", which
-    /// has its own message.
+    /// has its own message, and for "Rename…", which opens a dialog.
     pub fn action(self) -> Option<UserAction> {
         match self {
             MenuEntry::SaveBaseline | MenuEntry::UpdateBaseline => Some(UserAction::SaveBaseline),
             MenuEntry::Reset => Some(UserAction::ResetToBaseline),
             MenuEntry::Delete => Some(UserAction::Delete),
-            MenuEntry::Close => None,
+            MenuEntry::Close | MenuEntry::Rename => None,
         }
     }
 
@@ -1939,6 +2023,7 @@ impl MenuEntry {
             MenuEntry::Reset => "Reset to baseline…",
             MenuEntry::Delete => "Delete completely…",
             MenuEntry::Close => "Close browser",
+            MenuEntry::Rename => "Rename…",
         }
     }
 
@@ -1950,6 +2035,7 @@ impl MenuEntry {
             MenuEntry::Reset => "reset-to-baseline",
             MenuEntry::Delete => "delete",
             MenuEntry::Close => "close",
+            MenuEntry::Rename => "rename",
         }
     }
 }
@@ -4648,7 +4734,7 @@ mod tests {
     fn origin_removed_on_a_stopped_browser_only_unlinks_it() {
         let model = p_model(pinned(), Baseline::Saved, PersistentLife::Stopped);
         assert_eq!(
-            run(model, Event::OriginRemoved),
+            run(model, Event::OriginRemoved { keep: false }),
             (
                 Some(p_model(
                     unlinked(),
@@ -4665,7 +4751,7 @@ mod tests {
         assert_eq!(
             run(
                 p_model(pinned(), Baseline::None, ready()),
-                Event::OriginRemoved
+                Event::OriginRemoved { keep: false }
             ),
             (
                 Some(p_model(
@@ -4698,7 +4784,7 @@ mod tests {
             assert_eq!(
                 run(
                     p_model(pinned(), Baseline::None, from),
-                    Event::OriginRemoved
+                    Event::OriginRemoved { keep: false }
                 ),
                 (
                     Some(p_model(unlinked(), Baseline::None, to)),
@@ -4711,7 +4797,136 @@ mod tests {
     #[test]
     fn origin_removed_deletes_an_ephemeral_browser() {
         assert_eq!(
-            run(e_model(pinned(), e_ready()), Event::OriginRemoved),
+            run(
+                e_model(pinned(), e_ready()),
+                Event::OriginRemoved { keep: false }
+            ),
+            (
+                Some(e_model(pinned(), EphemeralLife::Stopping { token: T })),
+                vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }]
+            )
+        );
+    }
+
+    // --- phase 4: rename and kept origins -----------------------------------
+
+    fn named(name: &str) -> Identity {
+        Identity {
+            name: name.into(),
+            ..pinned()
+        }
+    }
+
+    #[test]
+    fn rename_on_a_ready_browser_writes_the_meta() {
+        assert_eq!(
+            run(
+                p_model(pinned(), Baseline::Saved, ready()),
+                Event::Rename { name: "web".into() }
+            ),
+            (
+                Some(p_model(named("web"), Baseline::Saved, ready())),
+                vec![Effect::WriteMeta]
+            )
+        );
+        assert_eq!(
+            run(
+                e_model(pinned(), e_ready()),
+                Event::Rename { name: "web".into() }
+            ),
+            (
+                Some(e_model(named("web"), e_ready())),
+                vec![Effect::WriteMeta]
+            )
+        );
+    }
+
+    #[test]
+    fn rename_on_a_doomed_browser_is_ignored() {
+        for model in [
+            e_model(pinned(), EphemeralLife::Stopping { token: T }),
+            p_model(pinned(), Baseline::None, stopping(AfterStop::Delete)),
+            p_model(
+                pinned(),
+                Baseline::Saved,
+                copying(CopyOp::ResetToBaseline, AfterCopy::Delete),
+            ),
+        ] {
+            let event = Event::Rename { name: "web".into() };
+            assert_eq!(run(model.clone(), event), (Some(model), vec![]));
+        }
+    }
+
+    #[test]
+    fn rename_to_the_same_name_is_ignored() {
+        let model = p_model(pinned(), Baseline::None, PersistentLife::Stopped);
+        let event = Event::Rename {
+            name: pinned().name,
+        };
+        assert_eq!(run(model.clone(), event), (Some(model), vec![]));
+    }
+
+    #[test]
+    fn origin_removed_kept_leaves_a_ready_ephemeral_browser_running_without_origin() {
+        assert_eq!(
+            run(
+                e_model(pinned(), e_ready()),
+                Event::OriginRemoved { keep: true }
+            ),
+            (
+                Some(e_model(unlinked(), e_ready())),
+                vec![Effect::WriteMeta]
+            )
+        );
+    }
+
+    #[test]
+    fn origin_removed_kept_leaves_a_save_in_progress_alone() {
+        let save = CopyOp::SaveBaseline;
+        for life in [
+            stopping(copy_then(save, AfterCopy::Restart)),
+            copying(save, AfterCopy::Restart),
+        ] {
+            assert_eq!(
+                run(
+                    p_model(pinned(), Baseline::None, life.clone()),
+                    Event::OriginRemoved { keep: true }
+                ),
+                (
+                    Some(p_model(unlinked(), Baseline::None, life)),
+                    vec![Effect::WriteMeta]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn origin_removed_not_kept_is_phase_three() {
+        // Phase 3's `OriginRemoved`: a running persistent browser is
+        // unlinked and closed, a running ephemeral one ends.
+        assert_eq!(
+            run(
+                p_model(pinned(), Baseline::None, ready()),
+                Event::OriginRemoved { keep: false }
+            ),
+            (
+                Some(p_model(
+                    unlinked(),
+                    Baseline::None,
+                    stopping(AfterStop::Stay)
+                )),
+                vec![
+                    Effect::WriteMeta,
+                    Effect::UnpublishEndpoint,
+                    Effect::Stop { token: T }
+                ]
+            )
+        );
+        assert_eq!(
+            run(
+                e_model(pinned(), e_ready()),
+                Event::OriginRemoved { keep: false }
+            ),
             (
                 Some(e_model(pinned(), EphemeralLife::Stopping { token: T })),
                 vec![Effect::UnpublishEndpoint, Effect::Stop { token: T }]
@@ -4747,7 +4962,7 @@ mod tests {
     /// Ephemeral first, then persistent baseline × life.
     const STATES: usize = E_LIFE_COUNT + BASELINE_COUNT * P_LIFE_COUNT;
     /// `CopyDone` counts twice, `Ok` and `Err`; changes with `event_index`.
-    const EVENTS: usize = 14;
+    const EVENTS: usize = 16;
 
     fn op_index(op: CopyOp) -> usize {
         match op {
@@ -4820,7 +5035,11 @@ mod tests {
             Event::SaveBaseline => 10,
             Event::ResetToBaseline => 11,
             Event::Delete => 12,
-            Event::OriginRemoved => 13,
+            Event::OriginRemoved { keep } => match keep {
+                false => 13,
+                true => 14,
+            },
+            Event::Rename { .. } => 15,
         }
     }
 
@@ -4961,7 +5180,15 @@ mod tests {
             Event::SaveBaseline,
             Event::ResetToBaseline,
             Event::Delete,
-            Event::OriginRemoved,
+            Event::OriginRemoved { keep: false },
+            Event::OriginRemoved { keep: true },
+            Event::Rename {
+                name: "renamed".into(),
+            },
+            // The samples' own name: a rename to the same name.
+            Event::Rename {
+                name: pinned().name,
+            },
         ]
     }
 
@@ -4995,7 +5222,8 @@ mod tests {
             | Event::SaveBaseline
             | Event::ResetToBaseline
             | Event::Delete
-            | Event::OriginRemoved => None,
+            | Event::OriginRemoved { .. }
+            | Event::Rename { .. } => None,
         }
     }
 
@@ -5004,12 +5232,49 @@ mod tests {
     /// The transition tables of the spec, column by column (state first,
     /// then event), written from the tables and not from `step`. `None`: the
     /// cell is `—`. `fresh` is the token a `Spawn` must carry.
+    // The phase-4 rows fall through to the per-life tables with a `_` arm.
+    #[allow(clippy::wildcard_enum_match_arm)]
     fn expected(model: &BrowserModel, event: &Event, fresh: Token) -> Outcome {
         let unchanged = (Some(model.clone()), Vec::new());
         if let Some(token) = event_token(event)
             && model_token(model) != Some(token)
         {
             return unchanged;
+        }
+        // Phase 4: rows the same for every state but the doomed ones.
+        let doomed = doomed_by_spec(model);
+        let relabelled = |change: &dyn Fn(&mut Identity)| {
+            let mut after = model.clone();
+            match &mut after {
+                BrowserModel::Ephemeral { id, .. } | BrowserModel::Persistent { id, .. } => {
+                    change(id)
+                }
+            }
+            (Some(after), vec![Effect::WriteMeta])
+        };
+        match event {
+            Event::Rename { name } => {
+                return if doomed || model.id().name == *name {
+                    unchanged
+                } else {
+                    relabelled(&|id| id.name = name.clone())
+                };
+            }
+            Event::OriginRemoved { keep: true } => {
+                let ephemeral_stopping = matches!(
+                    model,
+                    BrowserModel::Ephemeral {
+                        life: EphemeralLife::Stopping { .. },
+                        ..
+                    }
+                );
+                return if ephemeral_stopping {
+                    unchanged
+                } else {
+                    relabelled(&|id| id.origin_group = None)
+                };
+            }
+            _ => {}
         }
         let cell = match model.clone() {
             BrowserModel::Ephemeral { id, life } => expected_ephemeral(id, life, event),
@@ -5058,7 +5323,9 @@ mod tests {
         // `Ready` behaves as `Starting` for these events.
         let starting_or_ready = |id: Identity, token: Token| match event {
             Event::Died { .. } => Some((None, vec![Effect::UnpublishEndpoint, Effect::RemoveDir])),
-            Event::Close | Event::Delete | Event::OriginRemoved => Some(stopping(id, token)),
+            Event::Close | Event::Delete | Event::OriginRemoved { keep: false } => {
+                Some(stopping(id, token))
+            }
             Event::SaveBaseline => Some((
                 per(
                     id,
@@ -5182,7 +5449,7 @@ mod tests {
                     vec![Effect::Copy(CopyOp::ResetToBaseline)],
                 )),
                 Event::Delete => Some((None, vec![Effect::RemoveDir])),
-                Event::OriginRemoved => Some((
+                Event::OriginRemoved { keep: false } => Some((
                     per(unlinked(&id), baseline, PersistentLife::Stopped),
                     vec![Effect::WriteMeta],
                 )),
@@ -5245,7 +5512,7 @@ mod tests {
                         vec![],
                     )),
                     Event::Delete => Some(stop_into(id, token, AfterStop::Delete, vec![])),
-                    Event::OriginRemoved => Some(stop_into(
+                    Event::OriginRemoved { keep: false } => Some(stop_into(
                         unlinked(&id),
                         token,
                         AfterStop::Stay,
@@ -5304,7 +5571,7 @@ mod tests {
                     }),
                     Event::Close => Some((stopping(id, closed), vec![])),
                     Event::Delete => Some((stopping(id, AfterStop::Delete), vec![])),
-                    Event::OriginRemoved => {
+                    Event::OriginRemoved { keep: false } => {
                         Some((stopping(unlinked(&id), closed), vec![Effect::WriteMeta]))
                     }
                     _ => None,
@@ -5359,7 +5626,7 @@ mod tests {
                     }
                     Event::Close => Some((copying(id, baseline, closed), vec![])),
                     Event::Delete => Some((copying(id, baseline, AfterCopy::Delete), vec![])),
-                    Event::OriginRemoved => Some((
+                    Event::OriginRemoved { keep: false } => Some((
                         copying(unlinked(&id), baseline, closed),
                         vec![Effect::WriteMeta],
                     )),
@@ -5444,6 +5711,7 @@ mod tests {
     }
 
     /// The invariants of "Coverage test" that hold for one step.
+    #[allow(clippy::wildcard_enum_match_arm)]
     fn check_step(
         before: &BrowserModel,
         event: &Event,
@@ -5499,6 +5767,40 @@ mod tests {
                 !effects.iter().any(|e| matches!(e, Effect::Spawn { .. })),
                 "{what}"
             );
+        }
+        match event {
+            Event::Rename { .. } => {
+                let after = after.as_ref().expect(&what);
+                let mut renamed_back = after.clone();
+                match &mut renamed_back {
+                    BrowserModel::Ephemeral { id, .. } | BrowserModel::Persistent { id, .. } => {
+                        id.name = before.id().name.clone()
+                    }
+                }
+                assert_eq!(&renamed_back, before, "only the name changes: {what}");
+                assert!(effects.iter().all(|e| *e == Effect::WriteMeta), "{what}");
+            }
+            Event::OriginRemoved { keep } => {
+                if *keep {
+                    let after = after.as_ref().expect(&what);
+                    assert_eq!(state_index(after), state_index(before), "{what}");
+                    assert!(
+                        !effects.iter().any(|e| matches!(
+                            e,
+                            Effect::Stop { .. } | Effect::Spawn { .. } | Effect::RemoveDir
+                        )),
+                        "{what}"
+                    );
+                }
+                // A doomed browser is gone but for its stop or copy.
+                assert!(
+                    after
+                        .as_ref()
+                        .is_none_or(|after| after.id().origin_group.is_none() || after.doomed()),
+                    "{what}"
+                );
+            }
+            _ => {}
         }
         let removes = effects.iter().filter(|e| **e == Effect::RemoveDir).count();
         assert_eq!(removes, usize::from(after.is_none()), "{what}");
@@ -5665,6 +5967,7 @@ mod tests {
                 delete: !doomed,
                 close: restarting,
                 lock: persistent,
+                rename: !doomed,
             };
             let want = match split {
                 Ok(2) => busy(false, true, false),
@@ -5674,6 +5977,7 @@ mod tests {
                     delete: true,
                     close: true,
                     lock: false,
+                    rename: true,
                 },
                 Err((baseline, P_STOPPED)) => Menu {
                     save: by_baseline(baseline),
@@ -5681,6 +5985,7 @@ mod tests {
                     delete: true,
                     close: false,
                     lock: true,
+                    rename: true,
                 },
                 Err((baseline, life)) if P_RUNNING.contains(&life) => Menu {
                     save: by_baseline(baseline),
@@ -5688,12 +5993,40 @@ mod tests {
                     delete: true,
                     close: true,
                     lock: true,
+                    rename: true,
                 },
                 Err((_, life)) => {
                     busy(true, P_DOOMED.contains(&life), P_RESTARTING.contains(&life))
                 }
             };
             assert_eq!(model.menu(), want, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn run_state_for_every_state() {
+        for (model, split) in every_state() {
+            let want = match split {
+                Ok(0) => RunState::Coming,
+                Ok(1) => RunState::Ready(endpoint(9222)),
+                Ok(_) => RunState::Going,
+                Err((_, 2)) => RunState::Ready(endpoint(9222)),
+                Err((_, life)) if life == 1 || P_RESTARTING.contains(&life) => RunState::Coming,
+                Err((_, life)) if P_DOOMED.contains(&life) => RunState::Going,
+                Err(_) => RunState::Stopped,
+            };
+            assert_eq!(model.run_state(), want, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn rename_is_offered_for_every_state_but_the_doomed() {
+        for (model, split) in every_state() {
+            let doomed = match split {
+                Ok(e) => e == 2,
+                Err((_, life)) => P_DOOMED.contains(&life),
+            };
+            assert_eq!(model.menu().rename, !doomed, "{model:?}");
         }
     }
 
@@ -5707,6 +6040,7 @@ mod tests {
                     delete: true,
                     close: true,
                     lock,
+                    rename: true,
                 };
                 let asks = |action| {
                     let got = confirm(action, &menu);
@@ -5732,6 +6066,7 @@ mod tests {
             delete: true,
             close: true,
             lock,
+            rename: true,
         };
         let body = |lock| confirm(UserAction::Delete, &menu(lock)).unwrap().body;
         assert!(body(true).contains("baseline"));
@@ -6151,6 +6486,7 @@ mod tests {
             delete,
             close,
             lock: true,
+            rename: true,
         }
     }
 
@@ -6179,6 +6515,17 @@ mod tests {
         assert!(MenuEntry::Reset.enabled(&only_reset));
         assert!(!MenuEntry::Delete.enabled(&only_reset));
         assert!(!MenuEntry::Close.enabled(&only_reset));
+    }
+
+    #[test]
+    fn rename_has_no_action_and_follows_the_menu() {
+        let mut offered = menu(SaveEntry::Unavailable, false, false, false);
+        assert!(MenuEntry::Rename.enabled(&offered));
+        offered.rename = false;
+        assert!(!MenuEntry::Rename.enabled(&offered));
+        assert_eq!(MenuEntry::Rename.action(), None);
+        assert_eq!(MenuEntry::Rename.label(), "Rename…");
+        assert_eq!(MenuEntry::ALL[0], MenuEntry::Rename);
     }
 
     #[test]
@@ -6497,6 +6844,7 @@ mod tests {
             delete: true,
             close: true,
             lock: true,
+            rename: true,
         };
         assert_eq!(full.gated(true), full);
         let gated = full.gated(false);

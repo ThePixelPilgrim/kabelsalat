@@ -595,7 +595,11 @@ impl PaneHost {
         let actions = gio::SimpleActionGroup::new();
         let menu = gio::Menu::new();
         let mut entries = Vec::new();
-        for entry in MenuEntry::ALL {
+        // "Rename…" has no dialog yet; its `None` action is not "Close".
+        for entry in MenuEntry::ALL
+            .into_iter()
+            .filter(|entry| *entry != MenuEntry::Rename)
+        {
             let simple = gio::SimpleAction::new(entry.name(), None);
             simple.set_enabled(false);
             simple.connect_activate({
@@ -2834,7 +2838,7 @@ impl App {
             // stopped, so this only writes metas — before the maintenance
             // below, as `prune_empty_groups` does on the restore path.
             for uuid in linked_browsers(&saved.groups) {
-                self.browser_event(&uuid, Event::OriginRemoved);
+                self.browser_event(&uuid, Event::OriginRemoved { keep: false });
             }
             // No group gets a browser back here, but the trash sweep must
             // still run.
@@ -6070,7 +6074,7 @@ impl App {
             .filter_map(|g| g.browser_uuid.clone())
             .collect();
         for uuid in links {
-            self.browser_event(&uuid, Event::OriginRemoved);
+            self.browser_event(&uuid, Event::OriginRemoved { keep: false });
         }
         // Group ids are reused: a pruned group's queued spawn must not come
         // up in the next group that gets its id.
