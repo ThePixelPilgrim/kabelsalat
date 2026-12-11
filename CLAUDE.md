@@ -53,14 +53,21 @@ This file provides guidance to Claude Code when working with code in this reposi
   rejects tuple matches, those needles and any `if`/`else` keyword on a code
   line. It is a line-based tripwire, not a proof.
 - A CLI-created tab must not steal focus: no activate, no window raise, no
-  active-group change, and no touching the group's panes. `kabelsalat
-  browser` and `kabelsalat android` are the two commands that touch a pane —
-  only the named group's, brought up hidden unless that group is active —
-  under the same no-focus, no-raise, no-switch rules. `android` additionally
-  forwards control-socket commands, to the named group's own Android pane
-  only. `kabelsalat overview root` and `kabelsalat overview issues` touch no
-  pane and never change a group's overview mode, the active group or focus;
-  the user flips "Terminals | Overview" in the header bar themselves.
+  active-group change, and no change to a group's selected pane. `kabelsalat
+  browser` and `kabelsalat android` are the two commands that touch the
+  shared pane host. `browser [-g G]` starts G's home browser and shows the
+  area only when G is active and the host was empty; `browser <name>`
+  starts a stopped browser and changes no group's area; neither selects a
+  page in a group that has a selection. `android` forwards control-socket
+  commands to the Android pane of the named group, which must own it.
+  `kabelsalat overview root` and `kabelsalat overview issues` touch no pane
+  and never change a group's overview mode, the active group or focus; the
+  user flips "Terminals | Overview" in the header bar themselves.
+- Browser and Android pages live in one app-wide pane host (`App.panes`)
+  with one tab strip and one split width; per group only `selected`,
+  `panes_visible` and the home link remain. Pane selection and visibility
+  rules are in `src/state.rs`; naming, home choice and the `+` / header
+  start menu are in `src/browsers.rs`.
 - `src/overview/{model,layout,tagger,issues}.rs` are pure and unit-tested —
   frontmatter parsing and the node graph, layout and tiers, the tagger's
   watermark/significance/prompt/response rules and config, issue derivation
@@ -83,7 +90,7 @@ This file provides guidance to Claude Code when working with code in this reposi
 ## Runtime facts
 
 - State: `$XDG_STATE_HOME/kabelsalat/state.json` (fallback `~/.local/state`), written atomically.
-- Browser profiles: `$XDG_STATE_HOME/kabelsalat/browser-profiles/<browser-uuid>/{meta.json,profile/,baseline/}`. `meta.json` is the browser's source of truth (name, origin group, persistence, baseline); `state.json` only links a group to a browser uuid (`SavedGroup.browser`). An ephemeral browser's directory is deleted when it stops; a persistent one is kept.
+- Browser profiles: `$XDG_STATE_HOME/kabelsalat/browser-profiles/<browser-uuid>/{meta.json,profile/,baseline/}`. `meta.json` is the browser's source of truth (name, origin group, persistence, baseline); `state.json` only links a group to a browser uuid. An ephemeral browser's directory is deleted when it stops; a persistent one is kept. `SavedGroup.browser` is the group's home browser and may be shared by several groups; `SavedState.open_browsers` (open tabs in strip order) and `SavedState.browser_split` are global. A group rename does not rename browsers.
 - Nothing automatic deletes a persistent profile: only the user's "Delete completely" does. The start-up sweep reads `meta.json`, never `state.json`, so a corrupt or missing `state.json` cannot cost a profile.
 - Private tmux server socket: `$XDG_RUNTIME_DIR/kabelsalat/tmux.sock`, launched under `systemd-run --user --scope --collect`. Full logout survival additionally needs `loginctl enable-linger`.
 - Boot resume (opt-in, from the primary menu): `$XDG_CONFIG_HOME/systemd/user/kabelsalat-resume.service`, a oneshot running `kabelsalat resume`, which recreates the claude sessions of saved tabs on the tmux server without a GUI. Its state is read from the system (file, `is-enabled`, lingering), never persisted.
