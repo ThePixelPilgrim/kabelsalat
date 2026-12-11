@@ -1144,3 +1144,11 @@ by name.
     (empty-named) group adopted the same persistent `browser` and its
     saved logins. `name_base` is unchanged; the private `given_name_base`
     is it without the fallback.
+29. **The start-up prune no longer hides the restored area.** The prune runs
+    before the restore queue is filled, so the `OriginRemoved` it sends
+    settles every area (`settle_areas`) while nothing is queued and hides a
+    restored, still-empty one. `start_browser_maintenance` therefore sets
+    every area's visibility itself: visible exactly for the active group
+    when it was saved `browser_open` and a start for it is queued, hidden
+    for every other group. The saved open groups are passed in; a group
+    saved closed stays hidden even when a listed browser serves it.

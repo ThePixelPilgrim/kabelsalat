@@ -3126,7 +3126,7 @@ impl App {
             }
             // No group gets a browser back here, but the trash sweep must
             // still run.
-            self.start_browser_maintenance(&scan, Vec::new());
+            self.start_browser_maintenance(&scan, Vec::new(), &[]);
             self.save_state();
             return;
         }
@@ -3295,7 +3295,16 @@ impl App {
         // RestoreBrowser save. The links are checked (`plan_links` above),
         // so a home without a model is no home here.
         let starts = state::restore_starts(&saved, |uuid| self.browsers.contains_key(uuid));
-        self.start_browser_maintenance(&scan, starts);
+        // The prune above may have hidden a restored area (its browsers'
+        // `OriginRemoved` settles every area while the queue is still
+        // empty); the maintenance shows it again from the saved flag.
+        let restored_open: Vec<usize> = saved
+            .groups
+            .iter()
+            .filter(|g| g.browser_open)
+            .map(|g| g.id)
+            .collect();
+        self.start_browser_maintenance(&scan, starts, &restored_open);
         self.queue_android_restore();
         self.save_state();
     }
@@ -5743,7 +5752,18 @@ impl App {
     /// spawns before that; the restored ones are queued here and come up on
     /// its arrival, sequentially, the active group first, one per idle
     /// callback so the window is interactive immediately.
-    fn start_browser_maintenance(&mut self, scan: &browsers::Scan, starts: Vec<RestoreStart>) {
+    ///
+    /// The active group's area is visible exactly when it was saved open
+    /// (`restored_open`, group ids) and a start for it is queued; every
+    /// other area is hidden. It is set here, not kept from the restore,
+    /// because the start-up prune may have hidden it before the queue was
+    /// filled.
+    fn start_browser_maintenance(
+        &mut self,
+        scan: &browsers::Scan,
+        starts: Vec<RestoreStart>,
+        restored_open: &[usize],
+    ) {
         // Neither depends on `state.json`: a corrupt state file cannot cause
         // a deletion.
         let orphans = browser::orphan_candidates(&self.state_dir, scan);
@@ -5792,9 +5812,7 @@ impl App {
         });
         let shown = shown.map(|g| g.id);
         for group in self.groups.iter_mut() {
-            if Some(group.id) != shown {
-                group.panes_visible = false;
-            }
+            group.panes_visible = Some(group.id) == shown && restored_open.contains(&group.id);
         }
         for start in pending {
             queue_browser_spawn(&mut self.pending_browser_restore, start);
