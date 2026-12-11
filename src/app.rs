@@ -3943,7 +3943,14 @@ impl App {
         };
         let token = self.tokens.next();
         let result = browser::spawn_linked(&self.state_dir, &mut link, new_meta, |profile| {
-            Browser::spawn(profile, default_url.as_deref(), token, &self.live_pids)
+            Browser::spawn(
+                profile,
+                default_url.as_deref(),
+                token,
+                &self.live_pids,
+                None,
+                None,
+            )
         });
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
             group.browser_uuid = link;

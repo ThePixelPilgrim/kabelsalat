@@ -244,6 +244,8 @@ pub struct Browser {
     /// CDP endpoint, once discovery has read `DevToolsActivePort`. Runtime
     /// state only; `None` until discovery completes, and forever if it fails.
     cdp: Option<CdpEndpoint>,
+    /// The candidate name of the binary this incarnation runs.
+    binary: String,
 }
 
 /// A [`Browser`] taken apart to be stopped: the pane must outlive the process
@@ -272,11 +274,17 @@ impl Browser {
     ///
     /// `token` names this incarnation; the child's pid goes into `pids` until
     /// it is reaped.
+    ///
+    /// `port` is the remote-debugging port to ask for; `None` lets Chromium
+    /// pick one. `binary` is the candidate name the browser is pinned to
+    /// ([`resolve_pinned_in`]); [`Browser::binary`] reports the one used.
     pub fn spawn(
         profile: &Path,
         default_url: Option<&str>,
         token: Token,
         pids: &LivePids,
+        port: Option<u16>,
+        binary: Option<&str>,
     ) -> Result<Self, BrowserError> {
         let pane = WaylandPane::new();
         // `wayland_socket() == None` is the startup-failure signal; the message
@@ -292,8 +300,8 @@ impl Browser {
             }
         };
 
-        let binary = match resolve_binary() {
-            Some(binary) => binary,
+        let (binary_name, binary) = match resolve_pinned(binary) {
+            Some(found) => found,
             None => {
                 pane.close();
                 return Err(BrowserError::NoBinary);
@@ -334,7 +342,7 @@ impl Browser {
             .arg("--hide-crash-restore-bubble")
             // Port 0: Chromium binds a free port and writes it (plus the
             // browser websocket path) to <profile>/DevToolsActivePort.
-            .arg("--remote-debugging-port=0")
+            .arg(debugging_port_arg(port))
             .env("WAYLAND_DISPLAY", &socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -384,7 +392,15 @@ impl Browser {
             token,
             pids: pids.clone(),
             cdp: None,
+            binary: binary_name,
         })
+    }
+
+    /// The candidate name of the Chromium binary actually used.
+    // Task 9 records it in the browser's meta.
+    #[allow(dead_code)]
+    pub fn binary(&self) -> &str {
+        &self.binary
     }
 
     /// This browser's incarnation token.
@@ -876,29 +892,39 @@ pub fn reap_orphans(profiles: &[(PathBuf, Vec<PathBuf>)], grace: Duration) {
 }
 
 /// The [`reap_orphans`] input for the start-up `scan` of `state_dir`: the
-/// `profile/` of every browser directory that has one (trash aside), with
+/// `profile/` of every browser directory that has one (trash aside), and the
+/// old `browsers/<migrated_from>` of one whose migration rename is still
+/// owed, with
 /// that path and, for a migrated browser, `browsers/<migrated_from>` — the
 /// path a Chromium started before the migration still names — as the
 /// `--user-data-dir`s that count. Pure.
 pub fn orphan_candidates(state_dir: &Path, scan: &Scan) -> Vec<(PathBuf, Vec<PathBuf>)> {
-    scan.browsers
+    let live = scan
+        .browsers
         .iter()
-        .filter(|entry| !entry.name.starts_with(TRASH_PREFIX))
-        .filter(|entry| entry.children.iter().any(|c| c == PROFILE_CHILD))
-        .map(|entry| {
+        .filter(|entry| !entry.name.starts_with(TRASH_PREFIX));
+    let mut out = Vec::new();
+    for entry in live {
+        let old = match &entry.meta {
+            MetaRead::Ok(meta) => meta.migrated_from.as_ref(),
+            MetaRead::Missing | MetaRead::Unreadable(_) => None,
+        };
+        let old_path = old.map(|old| state_dir.join(OLD_ROOT).join(old));
+        if entry.children.iter().any(|c| c == PROFILE_CHILD) {
             let profile = profile_path(&browser_dir(state_dir, &entry.name));
             let mut paths = vec![profile.clone()];
-            match &entry.meta {
-                MetaRead::Ok(meta) => {
-                    if let Some(old) = &meta.migrated_from {
-                        paths.push(state_dir.join(OLD_ROOT).join(old));
-                    }
-                }
-                MetaRead::Missing | MetaRead::Unreadable(_) => {}
-            }
-            (profile, paths)
-        })
-        .collect()
+            paths.extend(old_path);
+            out.push((profile, paths));
+        } else if let (Some(old), Some(path)) = (old, old_path)
+            && scan.old.contains(old)
+        {
+            // Migration still owes this browser its profile: a Chromium
+            // started before it holds `browsers/<old>`, and the rename must
+            // not move the profile out from under it.
+            out.push((path.clone(), vec![path]));
+        }
+    }
+    out
 }
 
 /// The name of a browser directory's profile child, as [`profile_path`]
@@ -1426,10 +1452,11 @@ fn seed_profile(profile: &Path) -> std::io::Result<()> {
     std::fs::write(default.join(PREFERENCES_FILE), DEFAULT_PREFERENCES)
 }
 
-/// Resolve the Chromium binary from [`BROWSER_CANDIDATES`] against `PATH`.
-pub fn resolve_binary() -> Option<PathBuf> {
+/// Resolve the Chromium binary against `PATH`, preferring the candidate
+/// `pinned` ([`resolve_pinned_in`]).
+fn resolve_pinned(pinned: Option<&str>) -> Option<(String, PathBuf)> {
     let path = std::env::var_os("PATH")?;
-    resolve_binary_in(BROWSER_CANDIDATES, &path)
+    resolve_pinned_in(pinned, &path)
 }
 
 /// Pure form of [`resolve_binary`]: first candidate present as an executable
@@ -1447,6 +1474,89 @@ pub fn resolve_binary_in(candidates: &[&str], path_var: &OsStr) -> Option<PathBu
         }
     }
     None
+}
+
+/// The Chromium to run for a browser pinned to candidate `pinned`: that
+/// candidate if it is on `path`, otherwise the first of [`BROWSER_CANDIDATES`]
+/// that is. Returns the candidate *name* used with its full path, so the
+/// caller can pin it. A pinned name that is no candidate counts as absent.
+///
+/// A browser's cookies are encrypted with a key that belongs to one binary's
+/// keyring entry, so a copied profile only logs in again under the same one.
+pub fn resolve_pinned_in(pinned: Option<&str>, path: &OsStr) -> Option<(String, PathBuf)> {
+    let found = |name: &str| resolve_binary_in(&[name], path).map(|p| (name.to_string(), p));
+    pinned
+        .and_then(|name| BROWSER_CANDIDATES.iter().find(|c| **c == name))
+        .and_then(|name| found(name))
+        .or_else(|| BROWSER_CANDIDATES.iter().find_map(|name| found(name)))
+}
+
+/// The remote-debugging flag: `None` lets Chromium pick a free port.
+fn debugging_port_arg(port: Option<u16>) -> String {
+    format!("--remote-debugging-port={}", port.unwrap_or(0))
+}
+
+/// Total time the app may spend on exit: stopping the browsers and removing
+/// the directories owed removal. What is left is the next start's sweep.
+// Task 9 wires `shutdown` to it.
+#[allow(dead_code)]
+pub const EXIT_BUDGET: Duration = Duration::from_secs(5);
+
+/// Rename every directory in `dirs` to a `.trash-*` sibling and return the
+/// trash paths. A directory that cannot be moved is left alone and not
+/// returned: it is never deleted under its own name.
+fn rename_all_to_trash(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| move_profile_aside(dir))
+        .collect()
+}
+
+/// Remove `dirs` within `deadline`: first rename them all to trash (cheap),
+/// then delete the trash on worker threads, waiting for them until `deadline`.
+/// What the deadline cuts off stays as `.trash-*` for the next start's sweep.
+// Task 9 calls it from `shutdown`.
+#[allow(dead_code)]
+pub fn remove_all_at_exit(dirs: Vec<PathBuf>, deadline: Instant) {
+    remove_trash_by(rename_all_to_trash(&dirs), deadline, |trash| {
+        if let Err(err) = remove_profile(trash) {
+            eprintln!("kabelsalat: could not remove {}: {err}", trash.display());
+        }
+    });
+}
+
+/// The delete-and-wait half of [`remove_all_at_exit`], with the deletion
+/// injected so a test can make it slow.
+fn remove_trash_by<F>(trash: Vec<PathBuf>, deadline: Instant, remove: F)
+where
+    F: Fn(&Path) + Send + Sync + 'static,
+{
+    let remove = Arc::new(remove);
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let mut pending = 0usize;
+    for path in trash {
+        let remove = Arc::clone(&remove);
+        let done = done.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kabelsalat-exit-rm".to_string())
+            .spawn(move || {
+                remove(&path);
+                let _ = done.send(());
+            });
+        match spawned {
+            Ok(_) => pending += 1,
+            // Out of threads: do not delete here and block the exit; the
+            // trash is the next start's sweep.
+            Err(err) => eprintln!("kabelsalat: no thread to remove browser trash: {err}"),
+        }
+    }
+    drop(done);
+    while pending > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if finished.recv_timeout(left).is_err() {
+            return;
+        }
+        pending -= 1;
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -2915,6 +3025,161 @@ mod tests {
                 (a.clone(), vec![a, state.join(OLD_ROOT).join("g")]),
                 (b.clone(), vec![b]),
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_pinned_uses_the_pinned_candidate_when_present() {
+        let dir = tmp_dir("pinned-present");
+        touch_exec(&dir.join("chromium"));
+        touch_exec(&dir.join("google-chrome"));
+        let path = std::env::join_paths([&dir]).unwrap();
+        assert_eq!(
+            resolve_pinned_in(Some("google-chrome"), &path),
+            Some(("google-chrome".to_string(), dir.join("google-chrome")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_pinned_falls_back_to_the_first_candidate_when_absent() {
+        let dir = tmp_dir("pinned-absent");
+        touch_exec(&dir.join("chromium-browser"));
+        touch_exec(&dir.join("google-chrome"));
+        let path = std::env::join_paths([&dir]).unwrap();
+        let expected = Some(("chromium-browser".to_string(), dir.join("chromium-browser")));
+        assert_eq!(resolve_pinned_in(Some("chromium"), &path), expected);
+        assert_eq!(resolve_pinned_in(None, &path), expected);
+        // A name that is no candidate is treated as absent.
+        assert_eq!(resolve_pinned_in(Some("firefox"), &path), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_pinned_finds_nothing_in_an_empty_path() {
+        assert_eq!(resolve_pinned_in(None, &OsString::from("")), None);
+        assert_eq!(
+            resolve_pinned_in(Some("chromium"), &OsString::from("")),
+            None
+        );
+    }
+
+    #[test]
+    fn debugging_port_arg_is_zero_without_a_port_and_explicit_with_one() {
+        assert_eq!(debugging_port_arg(None), "--remote-debugging-port=0");
+        assert_eq!(
+            debugging_port_arg(Some(9333)),
+            "--remote-debugging-port=9333"
+        );
+    }
+
+    fn trash_entries(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(TRASH_PREFIX))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn remove_all_at_exit_renames_everything_away_and_deletes_it() {
+        let dir = tmp_dir("exit-removes");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d.join("profile")).unwrap();
+            std::fs::write(d.join("profile/f"), b"x").unwrap();
+        }
+        remove_all_at_exit(vec![a.clone(), b.clone()], Instant::now() + EXIT_BUDGET);
+        assert!(!a.exists() && !b.exists());
+        assert!(trash_entries(&dir).is_empty(), "trash left after the wait");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_all_at_exit_with_an_expired_deadline_leaves_the_trash_on_disk() {
+        let dir = tmp_dir("exit-expired");
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(a.join("f"), b"x").unwrap();
+        let trash = rename_all_to_trash(std::slice::from_ref(&a));
+        // A deletion slower than the deadline: it must not be waited for.
+        let started = Instant::now();
+        remove_trash_by(trash.clone(), Instant::now(), |_| {
+            std::thread::sleep(Duration::from_millis(400));
+        });
+        assert!(started.elapsed() < Duration::from_millis(300));
+        assert!(!a.exists());
+        assert!(trash[0].is_dir(), "the trash must still be on disk");
+        // The public entry point also returns at once on a deadline in the past.
+        let b = dir.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        remove_all_at_exit(vec![b.clone()], Instant::now());
+        assert!(!b.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_all_at_exit_renames_every_directory_before_any_deletion() {
+        let dir = tmp_dir("exit-order");
+        let dirs: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("d{i}"))).collect();
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let trash = rename_all_to_trash(&dirs);
+        assert_eq!(trash.len(), 3);
+        for d in &dirs {
+            assert!(!d.exists(), "{} still at its path", d.display());
+        }
+        for t in &trash {
+            assert!(
+                t.is_dir(),
+                "{} not on disk before any deletion",
+                t.display()
+            );
+        }
+        assert_eq!(trash_entries(&dir).len(), 3);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_include_an_old_directory_still_owed_its_rename() {
+        let state = Path::new("/s");
+        let scan = crate::browsers::Scan {
+            browsers: vec![
+                // Owed: migrated_from "g", no profile/, browsers/g exists.
+                crate::browsers::ScanEntry {
+                    name: "a".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("a", Some("g"))),
+                    children: vec!["meta.json".into()],
+                },
+                // No profile/ and its old directory is gone: nothing to reap.
+                crate::browsers::ScanEntry {
+                    name: "b".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("b", Some("h"))),
+                    children: vec!["meta.json".into()],
+                },
+                // Not migrated, no profile/: nothing.
+                crate::browsers::ScanEntry {
+                    name: "c".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("c", None)),
+                    children: vec!["meta.json".into()],
+                },
+            ],
+            old: vec!["g".to_string()],
+        };
+        let old = state.join(OLD_ROOT).join("g");
+        assert_eq!(
+            orphan_candidates(state, &scan),
+            vec![(old.clone(), vec![old])]
         );
     }
 
