@@ -1,5 +1,10 @@
 # Per-group browser pane
 
+> **Note (2026-12-11):** Two rules here have changed. An ephemeral browser that
+> dies now loses its profile, and profiles no longer live under
+> `browsers/<group-uuid>` but under `browser-profiles/<browser-uuid>`. See
+> [2026-12-02-persistent-browser-profiles-design.md](2026-12-02-persistent-browser-profiles-design.md).
+
 Integrate the `klamottenkiste` widget into kabelsalat as a browser pane owned by a
 tab group, toggled with `Alt-2`.
 

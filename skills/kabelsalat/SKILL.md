@@ -105,7 +105,8 @@ it is.
 
 The endpoint is **unauthenticated**: any process running as any user on
 this machine can connect to the same browser. Do not treat it as a private
-channel.
+channel. A persistent, logged-in profile (see below) is just as reachable:
+any local process can use its sessions through the endpoint.
 
 Fetch the endpoint and group identity once per task (a running shell's
 inherited environment may be stale; the tmux table is live):
@@ -120,8 +121,8 @@ group.
 
 ### Bringing the browser up
 
-The browser is transient: it may never have been opened, and a crashed one
-is not restarted by anything. When `KABELSALAT_CDP` is unset, ask for it:
+The browser may never have been opened, and a crashed one is not restarted
+by anything. When `KABELSALAT_CDP` is unset, ask for it:
 
     kabelsalat browser            # the group is taken from your KABELSALAT_GROUP
     kabelsalat browser -g <name|uuid>
@@ -175,7 +176,18 @@ failure:
         # page is the tab the user is looking at: read, evaluate, screenshot.
 
 A failed `connect_over_cdp` (connection refused) means the browser restarted:
-re-run the fetch and retry.
+re-run the fetch and retry. The endpoint is kept across the user's save and
+reset within one session, but it can still change, so on any connection
+error re-resolve it with `kabelsalat browser` before giving up.
+
+### Logins and persistence
+
+The browser is ephemeral unless the user saved a baseline: its profile —
+logins and cookies included — is deleted when the browser is closed, dies or
+the app exits. You cannot save a baseline; only the user can, from the browser
+menu. When a workflow needs a login to last, ask the user to log in in the
+browser and choose "Save baseline", then carry on. Do not try to log in on
+their behalf or to keep the profile some other way.
 
 ## Driving Firefox for Android (Waydroid)
 

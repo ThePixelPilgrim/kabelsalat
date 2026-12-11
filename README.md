@@ -23,7 +23,8 @@ colour-coded groups.
 - **Tabs live in groups.** Colour-coded, nameable, drag-and-drop; the
   sidebar collapses to a compact tab bar.
 - **One browser per project.** `Alt+2` opens a per-group Chromium pane with
-  its own profile and start page.
+  its own profile and start page. The profile is throwaway until you save a
+  baseline (see "Persistent browser profiles").
 - **Your AI agent sees the web page you see.** Each group's embedded browser
   hands its CDP endpoint to the group's terminals automatically — an agent
   running there inspects and drives the page in front of you, zero
@@ -333,8 +334,35 @@ disabled until it is fixed.
 Editing that URL never touches a browser that is already running: it is a launch
 argument, not navigation, and a relaunched pane restores its own session instead
 of stacking another copy of the default tab on top of it. So a group that
-already has a browser picks up a new default only after **Close browser** —
-which deletes that pane's profile — and a fresh `Alt+2`.
+already has a browser picks up a new default only after **Close browser** and
+a fresh `Alt+2`. Closing an ephemeral browser deletes its profile (see
+"Persistent browser profiles").
+
+### Persistent browser profiles
+
+A group's browser is **ephemeral** until you save a baseline: its profile is
+deleted when you choose **Close browser**, when Chromium dies, when it
+publishes no CDP endpoint within 10 seconds, and when the app exits. Nothing
+else removes it, and nothing restarts a browser that died.
+
+Three actions live in the header-bar browser menu and in the right-click menu
+of the Browser tab, and work on a running or a stopped browser:
+
+- **Save baseline** copies the profile (logins, cookies) aside as the
+  baseline, and the browser becomes persistent at once. Once a baseline exists
+  the entry reads **Update baseline…**, asks for confirmation, and replaces
+  the old baseline for good.
+- **Reset to baseline…** replaces the profile with a copy of the baseline.
+  Only offered when a baseline exists; asks for confirmation.
+- **Delete completely…** removes the profile, the baseline and the browser
+  itself, after confirmation.
+
+A lock icon on the Browser tab marks a persistent browser. **Close browser**
+stops a persistent browser but keeps its profile; `Alt+2` starts it again from
+where it left off. Only **Delete completely** removes a persistent profile; no
+crash, restart or removed group does. Save and reset restart Chromium, and the
+browser tab is gone while that happens. The profiles live under
+`$XDG_STATE_HOME/kabelsalat/browser-profiles/`.
 
 ### Screenshot into the terminal
 
@@ -409,8 +437,12 @@ is frozen at spawn, the live values are always available from tmux:
     tmux show-environment KABELSALAT_CDP
 
 An agent whose group has no browser yet asks for one with `kabelsalat
-browser`. The browser is transient — nothing restarts a crashed one — so the
-same command brings it back.
+browser`. Nothing restarts a crashed browser, so the same command brings it
+back. A persistent browser keeps its CDP port across save and reset within one
+app session, but the port can change (after a crash, or when another process
+takes it meanwhile); re-resolve the endpoint with `kabelsalat browser` when a
+connection fails. A persistent profile stays logged in, so the unauthenticated
+endpoint exposes those logins to any local process.
 
 The tmux server keeps running after the last tab closes (this is what makes
 the crash and logout guarantees work). To stop it entirely:

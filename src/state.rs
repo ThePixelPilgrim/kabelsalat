@@ -23,8 +23,10 @@ pub struct SavedGroup {
     /// Stable UUID assigned at group creation, in the same hyphenated v4 form
     /// as `SavedTab::uuid`. Group *ids* are reused (the next id is
     /// `max(id) + 1`, so deleting the highest group hands its id to the next
-    /// one), therefore anything that owns per-group data on disk — the browser
-    /// profile directory — must key off this uuid, never off `id`.
+    /// one), therefore anything that owns per-group data must key off this uuid,
+    /// never off `id`. The browser profile is not such data: profiles are keyed
+    /// by browser uuid under `browser-profiles/`, and `SavedGroup.browser`
+    /// links a group to one.
     /// `serde(default)` so state files predating this field load with an empty
     /// string; `load()` backfills a fresh uuid for every such group.
     #[serde(default)]

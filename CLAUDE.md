@@ -15,7 +15,8 @@ This file provides guidance to Claude Code when working with code in this reposi
   before its failing test; a test that passes on first run proves nothing and
   needs to be made to fail first.
 - Logic that is hard to test under this rule belongs in the pure modules
-  (`src/state.rs`, `src/cli.rs`, `src/claude.rs`, `src/tmuxctl.rs`) behind
+  (`src/state.rs`, `src/cli.rs`, `src/claude.rs`, `src/tmuxctl.rs`,
+  `src/browsers.rs`) behind
   parameters that tests can fabricate (a directory, an output string, a
   `/proc` root), not in `src/app.rs`.
 - The GTK layer in `src/app.rs` is the one untested exception: keep it to
@@ -25,7 +26,7 @@ This file provides guidance to Claude Code when working with code in this reposi
 
 - `cargo build` needs system dev headers, not just Rust: GTK 4.18+, libadwaita 1.5+, VTE 0.82+ (Fedora: `gtk4-devel libadwaita-devel vte291-gtk4-devel`). A build failure in the `gtk4`/`vte4` sys crates usually means a missing header, not a code bug.
 - CI (`.github/workflows/ci.yml`, Fedora container) runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` on every push. Run them yourself before claiming work is done; where the GTK/VTE headers are missing locally, push and check the CI run instead.
-- Tests are unit tests in a `mod tests` at the end of each module: the pure modules (`src/state.rs`, `src/cli.rs`, `src/claude.rs`, `src/tmuxctl.rs`, `src/remote.rs`, `src/remote_worker.rs`, `src/autostart.rs`, `src/android.rs`, `src/browser.rs`, `src/control.rs`, `src/overview/{model,layout,tagger,issues}.rs`) and the pure helpers of `src/app.rs`; `src/overview/canvas.rs` has none. Single test: `cargo test <name>`.
+- Tests are unit tests in a `mod tests` at the end of each module: the pure modules (`src/state.rs`, `src/cli.rs`, `src/claude.rs`, `src/tmuxctl.rs`, `src/remote.rs`, `src/remote_worker.rs`, `src/autostart.rs`, `src/android.rs`, `src/browser.rs`, `src/browsers.rs`, `src/control.rs`, `src/overview/{model,layout,tagger,issues}.rs`) and the pure helpers of `src/app.rs`; `src/overview/canvas.rs` has none. Single test: `cargo test <name>`.
 
 ## Architecture invariants
 
@@ -37,6 +38,18 @@ This file provides guidance to Claude Code when working with code in this reposi
   of what an invocation prints and exits with. No GTK, no gio, no tmux, no I/O;
   it is where the CLI's unit tests live. `src/control.rs` holds the gio glue and
   the group snapshot the command-line handler reads.
+- `src/browsers.rs` is pure logic — incarnation tokens, `meta.json`, the scan
+  of `browser-profiles/`, migration/sweep/link planning, the `BrowserModel`
+  state machine and the profile copy. No GTK, no signals, no threads; file I/O
+  only below a directory a test passes in. Processes, signals and worker
+  threads live in `src/browser.rs`; `src/app.rs` only executes the effects the
+  model returns.
+- Lifecycle code is fenced by `// lifecycle:begin` / `// lifecycle:end` in
+  `src/browsers.rs` and around the effect executor in `src/app.rs`. Inside:
+  no catch-all arms (no `_`, no bare-binding arm), one enum per match, and
+  only `match` decides — no `matches!`, `if let`, `while let` or let-chains.
+  Clippy lints deny the catch-alls and `browsers::lifecycle_violations`, run
+  over both files by a test, catches the rest.
 - A CLI-created tab must not steal focus: no activate, no window raise, no
   active-group change, and no touching the group's panes. `kabelsalat
   browser` and `kabelsalat android` are the two commands that touch a pane —
@@ -68,6 +81,8 @@ This file provides guidance to Claude Code when working with code in this reposi
 ## Runtime facts
 
 - State: `$XDG_STATE_HOME/kabelsalat/state.json` (fallback `~/.local/state`), written atomically.
+- Browser profiles: `$XDG_STATE_HOME/kabelsalat/browser-profiles/<browser-uuid>/{meta.json,profile/,baseline/}`. `meta.json` is the browser's source of truth (name, origin group, persistence, baseline); `state.json` only links a group to a browser uuid (`SavedGroup.browser`). An ephemeral browser's directory is deleted when it stops; a persistent one is kept.
+- Nothing automatic deletes a persistent profile: only the user's "Delete completely" does. The start-up sweep reads `meta.json`, never `state.json`, so a corrupt or missing `state.json` cannot cost a profile.
 - Private tmux server socket: `$XDG_RUNTIME_DIR/kabelsalat/tmux.sock`, launched under `systemd-run --user --scope --collect`. Full logout survival additionally needs `loginctl enable-linger`.
 - Boot resume (opt-in, from the primary menu): `$XDG_CONFIG_HOME/systemd/user/kabelsalat-resume.service`, a oneshot running `kabelsalat resume`, which recreates the claude sessions of saved tabs on the tmux server without a GUI. Its state is read from the system (file, `is-enabled`, lingering), never persisted.
 - Overview: a group's root and mode are in `state.json` (`overview_root`, `overview_mode`); the node files are the repository's own, documented in `skills/kabelsalat/overview-format.md`. Tagger config: `$XDG_CONFIG_HOME/kabelsalat/overview.json` (`tagger_command` argv, `roles`), missing file = defaults. Per-tab tags live on the tab's tmux session as `KABELSALAT_LINKS` (JSON: links, activity, topic) and `KABELSALAT_TAG_MARK` (`<uuid>:<offset>` or `title:<title>`); without tmux they are in memory only.
