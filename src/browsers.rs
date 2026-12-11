@@ -1,7 +1,13 @@
 //! Pure helpers for the persistent browser profiles: incarnation tokens,
-//! the SingletonLock owner check and the spawn gate.
+//! the SingletonLock owner check, the spawn gate, and the disk layout of
+//! `<state_dir>/browser-profiles/` with its start-up plans (sweep, migration,
+//! links). File I/O happens only below a directory the caller passes in.
 
-use std::path::Path;
+use std::fs;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 /// One browser incarnation. Only [`TokenSource::next`] makes one, so a
 /// message can carry a token back but never fabricate one.
@@ -72,6 +78,93 @@ pub fn spawn_gate(maintenance_done: bool) -> SpawnGate {
         SpawnGate::Now
     } else {
         SpawnGate::Queue
+    }
+}
+
+/// The pre-phase-2 profile root, `<state_dir>/browsers/<group-uuid>`.
+pub const OLD_ROOT: &str = "browsers";
+/// The browser root, `<state_dir>/browser-profiles/<browser-uuid>`.
+pub const ROOT: &str = "browser-profiles";
+const META_FILE: &str = "meta.json";
+const META_TMP: &str = ".meta.json.tmp";
+const PROFILE_DIR: &str = "profile";
+
+/// A browser's identity, `<browser dir>/meta.json`. Unknown fields are
+/// ignored on read, so a newer meta still loads.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserMeta {
+    pub uuid: String,
+    /// The group's name at creation.
+    pub name: String,
+    /// The group uuid the browser was created for; `None` = no group.
+    pub origin_group: Option<String>,
+    /// The old directory name (a group uuid) under [`OLD_ROOT`].
+    pub migrated_from: Option<String>,
+}
+
+/// What [`read_meta`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MetaRead {
+    Ok(BrowserMeta),
+    Missing,
+    Unreadable(String),
+}
+
+pub fn root(state_dir: &Path) -> PathBuf {
+    state_dir.join(ROOT)
+}
+
+pub fn browser_dir(state_dir: &Path, uuid: &str) -> PathBuf {
+    root(state_dir).join(uuid)
+}
+
+pub fn meta_path(dir: &Path) -> PathBuf {
+    dir.join(META_FILE)
+}
+
+/// Chromium's `--user-data-dir` inside a browser directory.
+pub fn profile_path(dir: &Path) -> PathBuf {
+    dir.join(PROFILE_DIR)
+}
+
+/// Write `meta` to `dir/meta.json` atomically (temp file, `sync_all`,
+/// rename, like `state::save`), creating `dir` with mode 0700 first.
+pub fn write_meta(dir: &Path, meta: &BrowserMeta) -> io::Result<()> {
+    create_private_dir(dir)?;
+    let json = serde_json::to_vec_pretty(meta).map_err(io::Error::other)?;
+    let tmp = dir.join(META_TMP);
+    let written = fs::File::create(&tmp).and_then(|mut file| {
+        file.write_all(&json)?;
+        file.sync_all()
+    });
+    let result = written.and_then(|()| fs::rename(&tmp, meta_path(dir)));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// `create_dir_all` with mode 0700 for every directory it creates.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(dir)
+}
+
+/// Read `dir/meta.json`.
+pub fn read_meta(dir: &Path) -> MetaRead {
+    match fs::read(meta_path(dir)) {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(meta) => MetaRead::Ok(meta),
+            Err(err) => MetaRead::Unreadable(err.to_string()),
+        },
+        Err(err) if err.kind() == io::ErrorKind::NotFound => MetaRead::Missing,
+        Err(err) => MetaRead::Unreadable(err.to_string()),
     }
 }
 
@@ -207,5 +300,83 @@ mod tests {
     #[test]
     fn spawn_gate_not_done_queues() {
         assert_eq!(spawn_gate(false), SpawnGate::Queue);
+    }
+
+    fn meta(uuid: &str, name: &str, origin: Option<&str>, from: Option<&str>) -> BrowserMeta {
+        BrowserMeta {
+            uuid: uuid.into(),
+            name: name.into(),
+            origin_group: origin.map(Into::into),
+            migrated_from: from.map(Into::into),
+        }
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn paths_follow_the_layout() {
+        let state = Path::new("/s");
+        assert_eq!(root(state), PathBuf::from("/s/browser-profiles"));
+        let dir = browser_dir(state, "u1");
+        assert_eq!(dir, PathBuf::from("/s/browser-profiles/u1"));
+        assert_eq!(
+            meta_path(&dir),
+            PathBuf::from("/s/browser-profiles/u1/meta.json")
+        );
+        assert_eq!(
+            profile_path(&dir),
+            PathBuf::from("/s/browser-profiles/u1/profile")
+        );
+        assert_eq!(OLD_ROOT, "browsers");
+    }
+
+    #[test]
+    fn meta_round_trip() {
+        let dir = browser_dir(&temp_dir("meta-round-trip"), "u1");
+        let m = meta("u1", "work", Some("g1"), Some("g1"));
+        write_meta(&dir, &m).unwrap();
+        assert_eq!(read_meta(&dir), MetaRead::Ok(m));
+    }
+
+    #[test]
+    fn meta_with_unknown_field_is_accepted() {
+        let dir = temp_dir("meta-unknown-field");
+        fs::write(
+            meta_path(&dir),
+            r#"{"uuid":"u1","name":"n","origin_group":null,"migrated_from":null,"persistence":"persistent"}"#,
+        )
+        .unwrap();
+        assert_eq!(read_meta(&dir), MetaRead::Ok(meta("u1", "n", None, None)));
+    }
+
+    #[test]
+    fn read_meta_missing() {
+        let dir = temp_dir("meta-missing");
+        assert_eq!(read_meta(&dir), MetaRead::Missing);
+    }
+
+    #[test]
+    fn read_meta_truncated_json_is_unreadable() {
+        let dir = temp_dir("meta-truncated");
+        fs::write(meta_path(&dir), r#"{"uuid":"u1","na"#).unwrap();
+        assert!(matches!(read_meta(&dir), MetaRead::Unreadable(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_meta_creates_dir_0700_and_leaves_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = browser_dir(&temp_dir("meta-0700"), "u1");
+        write_meta(&dir, &meta("u1", "n", None, None)).unwrap();
+        let mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        assert_eq!(names_in(&dir), vec!["meta.json".to_string()]);
     }
 }
