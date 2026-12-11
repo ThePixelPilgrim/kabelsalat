@@ -1855,6 +1855,23 @@ pub fn effective_links(groups: &[GroupRef], scan: &Scan) -> Vec<GroupRef> {
         .collect()
 }
 
+/// The save entry a menu shows for `model`, whatever its life state: "Update
+/// baseline…" once it has a baseline, else "Save baseline" (so the label
+/// does not flip while a save or reset makes the entry unavailable). Pure.
+pub fn save_entry(model: &BrowserModel) -> MenuEntry {
+    match model {
+        BrowserModel::Persistent {
+            baseline: Baseline::Saved,
+            ..
+        } => MenuEntry::UpdateBaseline,
+        BrowserModel::Persistent {
+            baseline: Baseline::None,
+            ..
+        }
+        | BrowserModel::Ephemeral { .. } => MenuEntry::SaveBaseline,
+    }
+}
+
 /// The event a menu action feeds the browser's model.
 pub fn action_event(action: UserAction) -> Event {
     match action {
@@ -5392,6 +5409,17 @@ mod tests {
                 (model, split)
             })
             .collect()
+    }
+
+    #[test]
+    fn the_save_entry_follows_the_baseline_in_every_life_state() {
+        for (model, split) in every_state() {
+            let want = match split {
+                Err((Baseline::Saved, _)) => MenuEntry::UpdateBaseline,
+                Ok(_) | Err((Baseline::None, _)) => MenuEntry::SaveBaseline,
+            };
+            assert_eq!(save_entry(&model), want, "{model:?}");
+        }
     }
 
     #[test]

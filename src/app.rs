@@ -3764,17 +3764,14 @@ impl App {
         })
     }
 
-    /// The header's save entry: "Update baseline…" once there is a baseline
-    /// (also while maintenance keeps it insensitive).
+    /// The header's save entry: "Update baseline…" once there is a baseline,
+    /// also while a save, a reset or maintenance keeps it insensitive
+    /// (`browsers::save_entry`).
     fn active_save_entry(&self) -> MenuEntry {
-        if self
-            .active_browser()
-            .is_some_and(|(_, model)| MenuEntry::UpdateBaseline.enabled(&model.menu()))
-        {
-            MenuEntry::UpdateBaseline
-        } else {
-            MenuEntry::SaveBaseline
-        }
+        self.active_browser()
+            .map_or(MenuEntry::SaveBaseline, |(_, model)| {
+                browsers::save_entry(model)
+            })
     }
 
     /// Does the active group have panes that are currently hidden? Drives
