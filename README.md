@@ -394,9 +394,10 @@ picked a tab shows its home browser.
   lose `KABELSALAT_CDP`, and its next `Alt+2` restarts a persistent home or
   finds a new one for an ephemeral home. There is no confirmation.
 - **Removing a group** (closing its last tab) does not end a browser created
-  in it that another group still has as home or shows: that browser stays,
-  under "no group". Otherwise an ephemeral browser created there ends and a
-  persistent one is stopped.
+  in it that another group still has as its home or has selected (picked its
+  tab there): that browser stays, under "no group". A tab that is merely
+  open in the shared strip does not keep it. Otherwise an ephemeral browser
+  created there ends and a persistent one is stopped.
 - **The header popover** shows the active group's home endpoint
   ("This group's browser (KABELSALAT_CDP)") with a copy button, above the
   start menu.
