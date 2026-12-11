@@ -790,7 +790,7 @@ pub fn reap_dead(mut child: Child, pids: &LivePids) {
 /// not landed yet): the child is then left an unreaped zombie of ours, which
 /// keeps the pid from being reused, so the registry has nothing to guard.
 ///
-/// The group gets `killpg` only ([`kill_group_remnants`]), never a bare
+/// The group gets `killpg` only (`kill_group_remnants`), never a bare
 /// `kill(pid)`: a poll may have reaped the child already, and its pid may
 /// since belong to someone else. The child itself gets `Child::kill`, which
 /// does nothing once std has reaped it.

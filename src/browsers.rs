@@ -467,7 +467,7 @@ fn replay_target(scan: &Scan, old: &str) -> Option<String> {
 }
 
 /// The uuids of groups whose `browser` names a browser that yields no model
-/// ([`yields_model`]): its directory is missing or trash, its meta
+/// (`yields_model`): its directory is missing or trash, its meta
 /// unreadable or naming another uuid, or [`BrowserModel::load`] skips it
 /// (`Ephemeral`, `Unknown`) — and of groups linking a browser an earlier
 /// group in `groups` already links: a browser belongs to one group, the
@@ -1838,7 +1838,7 @@ pub fn action_allowed(action: UserAction, maintenance_done: bool) -> bool {
 }
 
 /// `groups` as [`plan_migration`] should see them: a link to a browser of
-/// the pre-migration `scan` that yields no model ([`yields_model`]: its
+/// the pre-migration `scan` that yields no model (`yields_model`: its
 /// directory missing or trash, its meta unreadable, `Unknown`, `Ephemeral`
 /// or naming another uuid) is absent, and so is every link to a browser an
 /// earlier group links already, so the migration may link the group to its
@@ -2069,7 +2069,7 @@ const OLD_SUFFIX: &str = ".old";
 
 /// Copy the profile tree `from` to the new directory `to` (its parent must
 /// exist). Symlinks are recreated as symlinks, never followed; the runtime
-/// files and [`CACHE_DIRS`] are skipped; file modes are kept and every
+/// files and `CACHE_DIRS` are skipped; file modes are kept and every
 /// directory is created 0700. Other file types (sockets, fifos) are skipped.
 /// On error `to` may hold a partial copy; the caller removes it.
 pub fn copy_profile(from: &Path, to: &Path) -> io::Result<()> {
