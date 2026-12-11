@@ -252,6 +252,11 @@ selected before. `focus_panes_or_terminal` follows, as today.
   - With `base = name_base(group_name)` (below), the first persistent,
     non-doomed browser whose name equals `base` exactly is adopted, whether
     it runs or not.
+  - A group without a real name (empty, blank, dashes only or reserved,
+    where `name_base` falls back to `browser`) never adopts: it always gets
+    `Create(auto_name("browser", all names))`, a new ephemeral browser.
+    New groups start with an empty name, so adopting would hand one
+    persistent `browser`'s saved logins to every unnamed group.
   - Otherwise `Create(auto_name(base, all names))`.
   - The app passes the candidates sorted by uuid, so the choice is
     deterministic.
@@ -596,7 +601,8 @@ Order of work:
   - ignores a doomed one;
   - with no match → `Create(auto_name)`;
   - with two adoptable browsers → the first in input order;
-  - for an empty group name → base `browser`.
+  - for an empty or reserved group name → base `browser`, never adopts
+    (also not a persistent `browser`); a group named `browser` adopts it.
 - `start_menu`: sections in group order then "No group"; an origin naming a
   pruned group goes to "No group"; sorted by name then uuid; empty sections
   omitted; an unnamed group is labelled.
@@ -1128,3 +1134,13 @@ by name.
     instead of the open-ended `until` loop above, which would spin forever
     on exit 3 or 4. `CLAUDE.md` names `src/cli.rs`'s browser resolution and
     the snapshot of groups and browsers in `src/control.rs`.
+
+### Final review
+
+28. **Unnamed groups never adopt.** `home_choice` adopts only
+    when the group has a real name: where `name_base` falls back to
+    `browser` (empty, blank, dashes only, reserved), it always creates a new
+    ephemeral browser named `auto_name("browser", …)`. Before, every new
+    (empty-named) group adopted the same persistent `browser` and its
+    saved logins. `name_base` is unchanged; the private `given_name_base`
+    is it without the fallback.

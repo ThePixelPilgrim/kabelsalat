@@ -368,7 +368,8 @@ picked a tab shows its home browser.
   first `Alt+2` (or `kabelsalat browser`): a persistent browser whose name is
   the group's name is adopted, otherwise a new ephemeral browser is created
   under the group's name (`web 2` and so on if that is taken). Several groups
-  can share a home this way.
+  can share a home this way. A group without a name never adopts: it always
+  gets a new ephemeral browser named `browser` (or `browser 2` and so on).
 - **The `+` menu** at the end of the strip, and the same menu in the header
   bar's browser popover (reachable while no pane is shown): **New browser…**
   creates an ephemeral browser under a name you choose and shows it; below

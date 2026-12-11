@@ -2375,15 +2375,21 @@ pub fn check_name(name: &str, taken: &[&str]) -> Result<String, NameError> {
 /// leading '-' stripped (then trimmed again), "browser" if empty or
 /// reserved. Pure.
 pub fn name_base(group_name: &str) -> String {
+    given_name_base(group_name).unwrap_or_else(|| "browser".to_string())
+}
+
+/// [`name_base`] without the fallback: `None` where it would fall back to
+/// "browser" because the group has no usable name. Pure.
+fn given_name_base(group_name: &str) -> Option<String> {
     let spaced: String = group_name
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
     let base = spaced.trim().trim_start_matches('-').trim();
     if base.is_empty() || RESERVED_NAMES.contains(&base) {
-        "browser".to_string()
+        None
     } else {
-        base.to_string()
+        Some(base.to_string())
     }
 }
 
@@ -2437,13 +2443,17 @@ pub enum HomeChoice {
 /// The home of group `group_name`: the first persistent, non-doomed browser
 /// of `browsers` named exactly [`name_base`]`(group_name)`, running or not;
 /// else a new browser named [`auto_name`] of that base among all names. An
-/// ephemeral browser is never adopted. The app passes `browsers` sorted by
-/// uuid, so the choice is deterministic. Pure.
+/// ephemeral browser is never adopted, and a group without a usable name
+/// (empty, blank, dashes only or reserved, where [`name_base`] falls back
+/// to "browser") never adopts: it always gets a new browser, so an unnamed
+/// group cannot take over another's saved logins. The app passes `browsers`
+/// sorted by uuid, so the choice is deterministic. Pure.
 pub fn home_choice(group_name: &str, browsers: &[HomeCandidate]) -> HomeChoice {
+    let given = given_name_base(group_name);
     let base = name_base(group_name);
     match browsers
         .iter()
-        .find(|b| b.persistent && !b.doomed && b.name == base)
+        .find(|b| b.persistent && !b.doomed && given.as_deref() == Some(b.name.as_str()))
     {
         Some(browser) => HomeChoice::Adopt(browser.uuid.clone()),
         None => {
@@ -7270,14 +7280,41 @@ mod tests {
     }
 
     #[test]
-    fn home_choice_for_an_empty_group_name_uses_the_base_browser() {
+    fn home_choice_for_an_unnamed_group_never_adopts() {
+        // A new group has an empty name: adopting the persistent `browser`
+        // would hand one group's saved logins to every unnamed group.
         assert_eq!(home_choice("", &[]), HomeChoice::Create("browser".into()));
         let browsers = [candidate("a", "browser", true, false)];
-        assert_eq!(home_choice("", &browsers), HomeChoice::Adopt("a".into()));
+        assert_eq!(
+            home_choice("", &browsers),
+            HomeChoice::Create("browser 2".into())
+        );
+        assert_eq!(
+            home_choice("  ", &browsers),
+            HomeChoice::Create("browser 2".into())
+        );
         let browsers = [candidate("a", "browser", false, false)];
         assert_eq!(
             home_choice("", &browsers),
             HomeChoice::Create("browser 2".into())
+        );
+    }
+
+    #[test]
+    fn home_choice_for_a_reserved_group_name_never_adopts() {
+        let browsers = [candidate("a", "browser", true, false)];
+        assert_eq!(
+            home_choice("list", &browsers),
+            HomeChoice::Create("browser 2".into())
+        );
+    }
+
+    #[test]
+    fn home_choice_for_a_group_named_browser_adopts_its_browser() {
+        let browsers = [candidate("a", "browser", true, false)];
+        assert_eq!(
+            home_choice("browser", &browsers),
+            HomeChoice::Adopt("a".into())
         );
     }
 

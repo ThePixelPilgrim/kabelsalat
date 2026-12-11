@@ -142,8 +142,9 @@ not restarted by anything. When `KABELSALAT_CDP` is unset, ask for it:
 
 If the home browser is already up, the endpoint is printed and you are done.
 Otherwise nothing is printed and the home is being brought up — a stopped
-persistent home is restarted; a group without one adopts a persistent browser
-named like the group, or gets a new browser. Its tab is shown only if that
+persistent home is restarted; a named group without one adopts a persistent
+browser named like the group, or gets a new browser (an unnamed group always
+gets a new one). Its tab is shown only if that
 group is the active one and no other page was open, and the user's focus
 and selected tab never change. Poll `tmux show-environment KABELSALAT_CDP`
 about once a second for up to ten seconds until it is set. Exit 1 means
