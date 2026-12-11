@@ -309,6 +309,16 @@ browser is **not** started — a notice is shown and directory, link and old
 profile stay untouched. A `CreateMeta` that fails drops its `Link` and
 `Rename` and is reported in the same single notice; the next start re-plans.
 
+**A set-aside `profile.old` is put back before the browser starts** (added
+2026-12-11, same review). If `profile.old` exists without `profile/` — a save
+or reset was interrupted and the sweep's rename back did not happen — a spawn
+would create a fresh `profile/`, and the next sweep or reset would then delete
+`profile.old`, the only real copy. So `start_step` returns `RestoreOld` in that
+case, which takes precedence over an owed migration rename: `profile.old` is
+renamed back first, and if that fails the browser is not started and nothing
+is deleted. `swap_copy` does the same for its target before a save or reset,
+and reports a failed rollback instead of removing anything.
+
 **Downgrade.** An older binary never sees `browser-profiles/`; it starts fresh
 per-group profiles under `browsers/` and drops `group.browser` from
 `state.json`. Re-upgrading migrates those directories as further browsers
