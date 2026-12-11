@@ -1214,10 +1214,14 @@ pub fn run_migration(
 ///
 /// Defence in depth, since this deletes trees: a step whose path is not a
 /// plain relative path below `state_dir` (absolute, `..`, `.`) is refused,
-/// and so is a `RemoveTree` whose last component is not a `.trash-*` name.
-/// A `RemoveTree` never follows a symlink: a link or a file is removed
-/// itself. A `RemoveEmptyDir` is `rmdir`, silent when the directory is not
-/// empty or gone.
+/// and so is a `RemoveTree` whose last component is neither a `.trash-*`
+/// name nor a [`crate::browsers::Leftover`] directly inside a browser
+/// directory (a `<target>.old` only while `<target>` exists). A `Rename` must
+/// be `<target>.old` -> `<target>` within one browser directory, onto a
+/// missing target. A `RemoveEphemeral` must name a browser directory whose
+/// `meta.json`, re-read here, says `Ephemeral`. Removals never follow a
+/// symlink: a link or a file is removed itself. A `RemoveEmptyDir` is
+/// `rmdir`, silent when the directory is not empty or gone.
 pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
     for step in steps {
         match step {
@@ -1226,7 +1230,7 @@ pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
                     .file_name()
                     .and_then(OsStr::to_str)
                     .is_some_and(|name| name.starts_with(TRASH_PREFIX));
-                if !below_state_dir(rel) || !is_trash {
+                if !below_state_dir(rel) || !(is_trash || removable_leftover(state_dir, rel)) {
                     eprintln!("kabelsalat: sweep refused to remove {}", rel.display());
                     continue;
                 }
@@ -1259,8 +1263,104 @@ pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
                     }
                 }
             }
+            SweepStep::Rename { from, to } => {
+                if !below_state_dir(from) || !below_state_dir(to) || !old_back_to_target(from, to) {
+                    eprintln!(
+                        "kabelsalat: sweep refused to rename {} to {}",
+                        from.display(),
+                        to.display()
+                    );
+                    continue;
+                }
+                // rename(2) would silently replace an empty target directory.
+                if std::fs::symlink_metadata(state_dir.join(to)).is_ok() {
+                    eprintln!(
+                        "kabelsalat: sweep refused to rename onto existing {}",
+                        to.display()
+                    );
+                    continue;
+                }
+                if let Err(err) = std::fs::rename(state_dir.join(from), state_dir.join(to)) {
+                    eprintln!(
+                        "kabelsalat: sweep could not rename {} to {}: {err}",
+                        from.display(),
+                        to.display()
+                    );
+                }
+            }
+            SweepStep::RemoveEphemeral(rel) => {
+                let ephemeral = browser_dir_name(rel).is_some()
+                    && below_state_dir(rel)
+                    && match read_meta(&state_dir.join(rel)) {
+                        MetaRead::Ok(meta) => {
+                            meta.persistence == Some(crate::browsers::PersistenceMeta::Ephemeral)
+                        }
+                        MetaRead::Missing | MetaRead::Unreadable(_) => false,
+                    };
+                if !ephemeral {
+                    eprintln!("kabelsalat: sweep refused to remove {}", rel.display());
+                    continue;
+                }
+                if let Err(err) = remove_entry(&state_dir.join(rel))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "kabelsalat: sweep could not remove {}: {err}",
+                        rel.display()
+                    );
+                }
+            }
         }
     }
+}
+
+/// `Some(name)` if `rel` is `<ROOT>/<name>`, a non-trash browser directory.
+fn browser_dir_name(rel: &Path) -> Option<&str> {
+    let mut parts = rel.components().map(|c| c.as_os_str().to_str());
+    let (Some(Some(root)), Some(Some(name)), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    (root == crate::browsers::ROOT && !name.starts_with(TRASH_PREFIX)).then_some(name)
+}
+
+/// `(browser dir, name)` if `rel` is `<ROOT>/<browser>/<name>`.
+fn in_browser_dir(rel: &Path) -> Option<(&Path, &str)> {
+    let name = rel.file_name()?.to_str()?;
+    let dir = rel.parent()?;
+    browser_dir_name(dir)?;
+    Some((dir, name))
+}
+
+/// Whether `rel` is a copy or meta leftover directly inside a browser
+/// directory that may go: a `.tmp` always, a `<target>.old` only while
+/// `<target>` exists next to it.
+fn removable_leftover(state_dir: &Path, rel: &Path) -> bool {
+    let Some((dir, name)) = in_browser_dir(rel) else {
+        return false;
+    };
+    match crate::browsers::leftover(name) {
+        Some(crate::browsers::Leftover::Temp) => true,
+        Some(crate::browsers::Leftover::Old { target }) => {
+            std::fs::symlink_metadata(state_dir.join(dir).join(target)).is_ok()
+        }
+        None => false,
+    }
+}
+
+/// Whether `from` -> `to` is `<target>.old` -> `<target>` inside one browser
+/// directory.
+fn old_back_to_target(from: &Path, to: &Path) -> bool {
+    let (Some((from_dir, from_name)), Some((to_dir, to_name))) =
+        (in_browser_dir(from), in_browser_dir(to))
+    else {
+        return false;
+    };
+    from_dir == to_dir
+        && match crate::browsers::leftover(from_name) {
+            Some(crate::browsers::Leftover::Old { target }) => target == to_name,
+            Some(crate::browsers::Leftover::Temp) | None => false,
+        }
 }
 
 /// Whether `rel` is a non-empty relative path of plain names only.
@@ -2583,6 +2683,204 @@ mod tests {
             )],
         );
         assert!(!file.exists(), "trash file kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- phase 3: copy leftovers and ephemeral browsers -------------------
+
+    fn in_browser(uuid: &str, name: &str) -> PathBuf {
+        PathBuf::from(ROOT).join(uuid).join(name)
+    }
+
+    #[test]
+    fn run_sweep_removes_copy_leftovers() {
+        let dir = tmp_dir("run-sweep-leftovers");
+        let tmp = full_dir(&dir, &format!("{ROOT}/u/baseline.tmp"));
+        let meta_tmp = dir.join(ROOT).join("u").join(".meta.json.tmp");
+        std::fs::write(&meta_tmp, b"{").unwrap();
+        let old = full_dir(&dir, &format!("{ROOT}/u/profile.old"));
+        let profile = full_dir(&dir, &format!("{ROOT}/u/profile"));
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(in_browser("u", "baseline.tmp")),
+                SweepStep::RemoveTree(in_browser("u", ".meta.json.tmp")),
+                SweepStep::RemoveTree(in_browser("u", "profile.old")),
+            ],
+        );
+        assert!(!tmp.exists(), "baseline.tmp kept");
+        assert!(!meta_tmp.exists(), ".meta.json.tmp kept");
+        assert!(!old.exists(), "profile.old kept next to profile");
+        assert!(profile.join("f").exists(), "profile lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_an_old_target_without_its_target_and_other_names() {
+        let dir = tmp_dir("run-sweep-old-alone");
+        let old = full_dir(&dir, &format!("{ROOT}/u/baseline.old"));
+        let profile = full_dir(&dir, &format!("{ROOT}/u/profile"));
+        let nested = full_dir(&dir, &format!("{ROOT}/u/profile/baseline.tmp"));
+        let outside = full_dir(&dir, "elsewhere/u/profile.tmp");
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(in_browser("u", "baseline.old")),
+                SweepStep::RemoveTree(in_browser("u", "profile")),
+                SweepStep::RemoveTree(in_browser("u", "profile").join("baseline.tmp")),
+                SweepStep::RemoveTree(PathBuf::from("elsewhere/u/profile.tmp")),
+            ],
+        );
+        assert!(old.join("f").exists(), "the only baseline was removed");
+        assert!(profile.join("f").exists(), "a profile was removed");
+        assert!(
+            nested.join("f").exists(),
+            "a tree inside a profile was removed"
+        );
+        assert!(
+            outside.join("f").exists(),
+            "a leftover name outside the root was removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_renames_an_old_target_back() {
+        let dir = tmp_dir("run-sweep-rename");
+        full_dir(&dir, &format!("{ROOT}/u/profile.old"));
+        run_sweep(
+            &dir,
+            &[SweepStep::Rename {
+                from: in_browser("u", "profile.old"),
+                to: in_browser("u", "profile"),
+            }],
+        );
+        let root = dir.join(ROOT).join("u");
+        assert!(root.join("profile").join("f").exists(), "not renamed back");
+        assert!(!root.join("profile.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_renames_it_did_not_plan() {
+        let dir = tmp_dir("run-sweep-rename-refused");
+        let root = dir.join(ROOT);
+        // Onto an existing (even empty) target: rename(2) would replace it.
+        full_dir(&dir, &format!("{ROOT}/a/profile.old"));
+        std::fs::create_dir_all(root.join("a").join("profile")).unwrap();
+        // Across browser directories, and between unrelated names.
+        full_dir(&dir, &format!("{ROOT}/b/profile.old"));
+        full_dir(&dir, &format!("{ROOT}/c/baseline.old"));
+        full_dir(&dir, &format!("{ROOT}/d/meta.json.old"));
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::Rename {
+                    from: in_browser("a", "profile.old"),
+                    to: in_browser("a", "profile"),
+                },
+                SweepStep::Rename {
+                    from: in_browser("b", "profile.old"),
+                    to: in_browser("x", "profile"),
+                },
+                SweepStep::Rename {
+                    from: in_browser("c", "baseline.old"),
+                    to: in_browser("c", "profile"),
+                },
+                SweepStep::Rename {
+                    from: in_browser("d", "meta.json.old"),
+                    to: in_browser("d", "meta.json"),
+                },
+                SweepStep::Rename {
+                    from: PathBuf::from("..").join("profile.old"),
+                    to: PathBuf::from("..").join("profile"),
+                },
+            ],
+        );
+        assert!(root.join("a/profile.old/f").exists(), "replaced a target");
+        assert!(
+            root.join("b/profile.old/f").exists(),
+            "moved across browsers"
+        );
+        assert!(!root.join("x").exists(), "moved across browsers");
+        assert!(
+            root.join("c/baseline.old/f").exists(),
+            "renamed to another target"
+        );
+        assert!(
+            root.join("d/meta.json.old/f").exists(),
+            "renamed a non-copy name"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn browser_with_meta(dir: &Path, uuid: &str, meta: Option<&str>) -> PathBuf {
+        let path = full_dir(dir, &format!("{ROOT}/{uuid}/profile"));
+        let browser = path.parent().unwrap().to_path_buf();
+        if let Some(json) = meta {
+            std::fs::write(browser.join("meta.json"), json).unwrap();
+        }
+        browser
+    }
+
+    #[test]
+    fn run_sweep_removes_an_ephemeral_browser() {
+        let dir = tmp_dir("run-sweep-ephemeral");
+        let mut meta = bmeta("e", None);
+        meta.persistence = Some(crate::browsers::PersistenceMeta::Ephemeral);
+        let browser = browser_with_meta(&dir, "e", None);
+        write_meta(&browser, &meta).unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveEphemeral(PathBuf::from(ROOT).join("e"))],
+        );
+        assert!(!browser.exists(), "ephemeral browser kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_never_removes_a_browser_whose_meta_is_not_ephemeral() {
+        let dir = tmp_dir("run-sweep-not-ephemeral");
+        let base = r#""uuid":"p","name":"n","origin_group":null,"migrated_from":null"#;
+        let cases = [
+            (
+                "persistent",
+                Some(format!(
+                    r#"{{{base},"persistence":{{"kind":"persistent"}}}}"#
+                )),
+            ),
+            ("phase2", Some(format!("{{{base}}}"))),
+            (
+                "unknown",
+                Some(format!(r#"{{{base},"persistence":{{"kind":"later"}}}}"#)),
+            ),
+            ("unreadable", Some("{".to_string())),
+            ("missing", None),
+        ];
+        let mut steps = Vec::new();
+        for (uuid, json) in &cases {
+            browser_with_meta(&dir, uuid, json.as_deref());
+            steps.push(SweepStep::RemoveEphemeral(PathBuf::from(ROOT).join(uuid)));
+        }
+        // Not a browser directory: the root itself, and a path inside one.
+        let mut meta = bmeta("e", None);
+        meta.persistence = Some(crate::browsers::PersistenceMeta::Ephemeral);
+        let inner = browser_with_meta(&dir, "e", None).join("profile");
+        write_meta(&inner, &meta).unwrap();
+        write_meta(&dir.join(ROOT), &meta).unwrap();
+        steps.push(SweepStep::RemoveEphemeral(in_browser("e", "profile")));
+        steps.push(SweepStep::RemoveEphemeral(PathBuf::from(ROOT)));
+        run_sweep(&dir, &steps);
+        for (uuid, _) in &cases {
+            assert!(
+                dir.join(ROOT).join(uuid).join("profile/f").exists(),
+                "{uuid} browser removed"
+            );
+        }
+        assert!(
+            inner.join("f").exists(),
+            "a profile was removed as ephemeral"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

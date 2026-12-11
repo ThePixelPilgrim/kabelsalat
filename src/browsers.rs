@@ -258,15 +258,51 @@ fn child_names(dir: &Path) -> Vec<String> {
 /// One start-up deletion, with paths relative to the state directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SweepStep {
-    /// Delete the tree (a `.trash-*` entry).
+    /// Delete the tree: a `.trash-*` entry, or a [`Leftover`] inside a
+    /// browser directory.
     RemoveTree(PathBuf),
     /// `rmdir`: fails harmlessly while the directory is not empty or gone.
     RemoveEmptyDir(PathBuf),
+    /// Move `<target>.old` back to `<target>` inside one browser directory.
+    Rename { from: PathBuf, to: PathBuf },
+    /// Delete a whole browser directory whose meta says `Ephemeral`; the
+    /// executor re-reads the meta and refuses anything else.
+    RemoveEphemeral(PathBuf),
 }
 
-/// The start-up sweep over `scan`: every `.trash-*` entry of both roots is
-/// removed, an empty browser directory and the old root are `rmdir`ed. No
-/// other browser directory is touched, and `state.json` plays no part.
+/// A name inside a browser directory that the sweep may clean up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Leftover {
+    /// A `.tmp` of a copy or of `write_meta`: never the only version.
+    Temp,
+    /// `<target>.old` of a copy: removable only while `target` exists.
+    Old { target: &'static str },
+}
+
+/// Which [`Leftover`] `name` is, if any.
+pub fn leftover(name: &str) -> Option<Leftover> {
+    if name == META_TMP {
+        return Some(Leftover::Temp);
+    }
+    [BASELINE_DIR, PROFILE_DIR].into_iter().find_map(|target| {
+        let suffix = name.strip_prefix(target)?;
+        if suffix == TMP_SUFFIX {
+            Some(Leftover::Temp)
+        } else if suffix == OLD_SUFFIX {
+            Some(Leftover::Old { target })
+        } else {
+            None
+        }
+    })
+}
+
+/// The start-up sweep over `scan`. Every `.trash-*` entry of both roots is
+/// removed, an empty browser directory (or one holding nothing but a
+/// `write_meta` temp file) and the old root are `rmdir`ed. A browser whose
+/// meta is `Ephemeral` is removed whole; one that loads as persistent has its
+/// interrupted copies cleaned (`.tmp` removed, a `.old` renamed back when its
+/// target is missing, else removed). A browser with an `Unknown`, unreadable
+/// or missing meta is not touched. `state.json` plays no part.
 pub fn plan_sweep(scan: &Scan) -> Vec<SweepStep> {
     let mut steps = Vec::new();
     for entry in &scan.browsers {
@@ -275,6 +311,19 @@ pub fn plan_sweep(scan: &Scan) -> Vec<SweepStep> {
             steps.push(SweepStep::RemoveTree(path));
         } else if entry.children.is_empty() {
             steps.push(SweepStep::RemoveEmptyDir(path));
+        } else if entry.children == [META_TMP] {
+            steps.push(SweepStep::RemoveTree(path.join(META_TMP)));
+            steps.push(SweepStep::RemoveEmptyDir(path));
+        } else if let MetaRead::Ok(meta) = &entry.meta {
+            match &meta.persistence {
+                Some(PersistenceMeta::Ephemeral) => {
+                    steps.push(SweepStep::RemoveEphemeral(path));
+                }
+                None | Some(PersistenceMeta::Persistent { .. }) => {
+                    sweep_copies(&path, &entry.children, &mut steps);
+                }
+                Some(PersistenceMeta::Unknown) => {}
+            }
         }
     }
     for name in scan.old.iter().filter(|name| is_trash(name)) {
@@ -282,6 +331,30 @@ pub fn plan_sweep(scan: &Scan) -> Vec<SweepStep> {
     }
     steps.push(SweepStep::RemoveEmptyDir(PathBuf::from(OLD_ROOT)));
     steps
+}
+
+/// The cleanup of interrupted copies in the browser directory `path` (whose
+/// children are `children`): per target, the `.tmp` goes, then a `.old` is
+/// renamed back if the target is missing (the old version wins) or removed.
+fn sweep_copies(path: &Path, children: &[String], steps: &mut Vec<SweepStep>) {
+    let has = |name: &str| children.iter().any(|c| c == name);
+    for target in [BASELINE_DIR, PROFILE_DIR] {
+        let tmp = format!("{target}{TMP_SUFFIX}");
+        let old = format!("{target}{OLD_SUFFIX}");
+        if has(&tmp) {
+            steps.push(SweepStep::RemoveTree(path.join(tmp)));
+        }
+        if has(&old) {
+            if has(target) {
+                steps.push(SweepStep::RemoveTree(path.join(old)));
+            } else {
+                steps.push(SweepStep::Rename {
+                    from: path.join(old),
+                    to: path.join(target),
+                });
+            }
+        }
+    }
 }
 
 /// A group as the migration and the link check see it.
@@ -1227,6 +1300,171 @@ mod tests {
             old: vec![],
         };
         assert_eq!(plan_sweep(&scan), vec![old_root_rmdir()]);
+    }
+
+    fn in_b1(name: &str) -> PathBuf {
+        PathBuf::from("browser-profiles/b1").join(name)
+    }
+
+    fn sweep_of(meta: MetaRead, children: &[&str]) -> Vec<SweepStep> {
+        plan_sweep(&Scan {
+            browsers: vec![entry("b1", meta, children)],
+            old: vec![],
+        })
+    }
+
+    fn persistent_saved() -> MetaRead {
+        MetaRead::Ok(meta_with(Some(PersistenceMeta::Persistent {
+            baseline: Baseline::Saved,
+        })))
+    }
+
+    #[test]
+    fn sweep_removes_a_meta_temp_file_left_alone_and_then_its_directory() {
+        assert_eq!(
+            sweep_of(MetaRead::Missing, &[".meta.json.tmp"]),
+            vec![
+                SweepStep::RemoveTree(in_b1(".meta.json.tmp")),
+                SweepStep::RemoveEmptyDir(PathBuf::from("browser-profiles/b1")),
+                old_root_rmdir(),
+            ]
+        );
+        assert_eq!(
+            sweep_of(MetaRead::Missing, &[".meta.json.tmp", "profile"]),
+            vec![old_root_rmdir()]
+        );
+    }
+
+    #[test]
+    fn sweep_removes_copy_temporaries_of_persistent_and_phase_two_browsers() {
+        for meta in [persistent_saved(), MetaRead::Ok(meta_with(None))] {
+            assert_eq!(
+                sweep_of(
+                    meta,
+                    &[
+                        "baseline",
+                        "baseline.tmp",
+                        "meta.json",
+                        "profile",
+                        "profile.tmp"
+                    ]
+                ),
+                vec![
+                    SweepStep::RemoveTree(in_b1("baseline.tmp")),
+                    SweepStep::RemoveTree(in_b1("profile.tmp")),
+                    old_root_rmdir(),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_renames_an_old_target_back_and_the_old_version_wins() {
+        assert_eq!(
+            sweep_of(
+                persistent_saved(),
+                &["baseline.old", "baseline.tmp", "meta.json", "profile"]
+            ),
+            vec![
+                SweepStep::RemoveTree(in_b1("baseline.tmp")),
+                SweepStep::Rename {
+                    from: in_b1("baseline.old"),
+                    to: in_b1("baseline"),
+                },
+                old_root_rmdir(),
+            ]
+        );
+        assert_eq!(
+            sweep_of(
+                persistent_saved(),
+                &["baseline", "meta.json", "profile.old"]
+            ),
+            vec![
+                SweepStep::Rename {
+                    from: in_b1("profile.old"),
+                    to: in_b1("profile"),
+                },
+                old_root_rmdir(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_removes_an_old_target_next_to_its_target() {
+        assert_eq!(
+            sweep_of(
+                persistent_saved(),
+                &[
+                    "baseline",
+                    "baseline.old",
+                    "meta.json",
+                    "profile",
+                    "profile.old"
+                ]
+            ),
+            vec![
+                SweepStep::RemoveTree(in_b1("baseline.old")),
+                SweepStep::RemoveTree(in_b1("profile.old")),
+                old_root_rmdir(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_removes_an_ephemeral_browser_instead_of_its_leftovers() {
+        assert_eq!(
+            sweep_of(
+                MetaRead::Ok(meta_with(Some(PersistenceMeta::Ephemeral))),
+                &["meta.json", "profile", "profile.old", "profile.tmp"]
+            ),
+            vec![
+                SweepStep::RemoveEphemeral(PathBuf::from("browser-profiles/b1")),
+                old_root_rmdir(),
+            ]
+        );
+    }
+
+    #[test]
+    fn sweep_leaves_unknown_and_unreadable_metas_alone_even_with_tmp() {
+        for meta in [
+            MetaRead::Ok(meta_with(Some(PersistenceMeta::Unknown))),
+            MetaRead::Unreadable("eof".into()),
+            MetaRead::Missing,
+        ] {
+            assert_eq!(
+                sweep_of(
+                    meta.clone(),
+                    &["baseline.old", "baseline.tmp", "meta.json", "profile.tmp"]
+                ),
+                vec![old_root_rmdir()],
+                "{meta:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leftover_names_inside_a_browser_directory() {
+        assert_eq!(leftover("baseline.tmp"), Some(Leftover::Temp));
+        assert_eq!(leftover("profile.tmp"), Some(Leftover::Temp));
+        assert_eq!(leftover(".meta.json.tmp"), Some(Leftover::Temp));
+        assert_eq!(
+            leftover("baseline.old"),
+            Some(Leftover::Old { target: "baseline" })
+        );
+        assert_eq!(
+            leftover("profile.old"),
+            Some(Leftover::Old { target: "profile" })
+        );
+        for name in [
+            "profile",
+            "baseline",
+            "meta.json",
+            "x.tmp",
+            "x.old",
+            ".trash-a",
+        ] {
+            assert_eq!(leftover(name), None, "{name}");
+        }
     }
 
     fn group(uuid: &str, name: &str, browser: Option<&str>) -> GroupRef {
