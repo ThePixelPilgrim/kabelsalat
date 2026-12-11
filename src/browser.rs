@@ -1,7 +1,11 @@
 //! Per-group browser pane: a klamottenkiste `WaylandPane` plus the Chromium
-//! process hosted inside it, owned as one unit.
+//! process hosted inside it, owned as one unit, and the process and file work
+//! around it: stopping, orphan reaping, the start-up sweep and migration of
+//! the browser directories `crate::browsers` plans.
 //!
-//! Nothing else in the codebase touches `WaylandPane` or spawns a browser.
+//! Nothing else spawns a browser. The one `WaylandPane` that leaves this
+//! module is a stopping browser's pane (`BrowserParts::pane`), which `app.rs`
+//! keeps alive until its Chromium is gone and then closes.
 //! Every fallible path returns `Result`; stopping a browser never panics.
 
 use std::collections::HashSet;
@@ -16,7 +20,10 @@ use std::time::{Duration, Instant};
 use klamottenkiste::WaylandPane;
 use relm4::gtk::prelude::WidgetExt;
 
-use crate::browsers::Token;
+use crate::browsers::{
+    BrowserMeta, MetaRead, MigrationStep, OLD_ROOT, Scan, StartStep, SweepStep, TRASH_PREFIX,
+    Token, browser_dir, profile_path, read_meta, start_step, write_meta,
+};
 
 /// A captured pane frame and why a capture failed. Re-exported so the rest of
 /// the app can name them without reaching into klamottenkiste itself.
@@ -24,14 +31,6 @@ pub use klamottenkiste::{CaptureError, CapturedFrame};
 
 /// Chromium binaries tried at spawn time, in order.
 pub const BROWSER_CANDIDATES: &[&str] = &["chromium", "chromium-browser", "google-chrome"];
-
-/// Directory under the state dir holding one profile per group *uuid*.
-///
-/// Group ids are reused (`max(id) + 1`), so a profile must never be keyed by
-/// id: a freshly created group could inherit a directory that is still queued
-/// for deletion. The per-group uuid from `state::SavedGroup` is stable and
-/// never reused, which makes that collision impossible.
-pub const PROFILES_SUBDIR: &str = "browsers";
 
 /// Sentinel Chromium looks for in a user-data-dir to decide whether this is a
 /// first run. Its presence — not its contents — is what matters.
@@ -74,11 +73,6 @@ pub const BROWSER_STOP_GRACE: Duration = Duration::from_secs(3);
 /// Poll interval while waiting out a grace period.
 const TERM_POLL: Duration = Duration::from_millis(5);
 
-/// Prefix of the temporary name a profile is renamed to before it is deleted
-/// in the background. Never equals a group uuid, so the startup sweep treats
-/// leftovers as stale and finishes the job.
-pub const TRASH_PREFIX: &str = ".trash-";
-
 /// Everything that can go wrong bringing a browser up.
 #[derive(Debug)]
 pub enum BrowserError {
@@ -88,6 +82,9 @@ pub enum BrowserError {
     NoBinary,
     /// The profile directory could not be created.
     Profile(std::io::Error),
+    /// A migration rename still owed for this browser failed; it was not
+    /// started, so its old profile is not cut off by a fresh one.
+    Migration(std::io::Error),
     /// `Command::spawn` failed.
     Spawn(std::io::Error),
 }
@@ -109,6 +106,11 @@ impl fmt::Display for BrowserError {
                     "The browser profile directory could not be created: {err}"
                 )
             }
+            Self::Migration(err) => write!(
+                f,
+                "The browser's profile could not be moved to its new place: {err}. \
+                 It was left where it was, and the browser was not started."
+            ),
             Self::Spawn(err) => write!(f, "Chromium could not be started: {err}"),
         }
     }
@@ -228,6 +230,9 @@ pub fn normalize_default_url(input: &str) -> Result<Option<String>, DefaultUrlEr
 /// [`stop_in_background`], [`reap_dead`] or [`stop_all_at_exit`]. Dropping a
 /// `Browser` whole is a bug path: `Drop` kills it at once ([`kill_now`]) and
 /// deletes nothing.
+///
+/// Every field added here must also be read out in [`Browser::into_parts`]:
+/// that function bypasses `Drop`, so a field it skips is leaked.
 pub struct Browser {
     pane: WaylandPane,
     child: Child,
@@ -254,10 +259,11 @@ pub struct BrowserParts {
 impl Browser {
     /// Create a pane, then launch Chromium into its Wayland socket.
     ///
-    /// `state_dir` is the kabelsalat state directory; the profile lives at
-    /// `<state_dir>/browsers/<group_uuid>`. On any failure the pane is torn
-    /// down before returning, so no blank pane is ever left behind, and a
-    /// profile directory this call created is rolled back.
+    /// `profile` is Chromium's `--user-data-dir`, a browser directory's
+    /// `profile/` (see [`spawn_linked`]); it is created with mode 0700 if
+    /// missing. On any failure the pane is torn down before returning, so no
+    /// blank pane is ever left behind, and a profile directory this call
+    /// created is rolled back.
     ///
     /// `default_url` is the group's configured start page. It is used only for a
     /// launch into a profile this call creates, and an unusable value is dropped
@@ -267,8 +273,7 @@ impl Browser {
     /// `token` names this incarnation; the child's pid goes into `pids` until
     /// it is reaped.
     pub fn spawn(
-        group_uuid: &str,
-        state_dir: &Path,
+        profile: &Path,
         default_url: Option<&str>,
         token: Token,
         pids: &LivePids,
@@ -295,11 +300,11 @@ impl Browser {
             }
         };
 
-        let profile = profile_dir(state_dir, group_uuid);
+        let profile = profile.to_path_buf();
         // Remember whether the directory was already there, so a later failure
         // only rolls back a directory *this* call created.
         let profile_existed = profile.is_dir();
-        if let Err(err) = std::fs::create_dir_all(&profile) {
+        if let Err(err) = create_profile_dir(&profile) {
             pane.close();
             return Err(BrowserError::Profile(err));
         }
@@ -870,20 +875,35 @@ pub fn reap_orphans(profiles: &[(PathBuf, Vec<PathBuf>)], grace: Duration) {
     let _ = (profiles, grace);
 }
 
-/// The [`reap_orphans`] input for the profile root `root`: every directory in
-/// it, each with its own path as the only `--user-data-dir` that counts. A
-/// missing or unreadable root has none.
-pub fn orphan_candidates(root: &Path) -> Vec<(PathBuf, Vec<PathBuf>)> {
-    let Ok(entries) = std::fs::read_dir(root) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
-        .map(|path| (path.clone(), vec![path]))
+/// The [`reap_orphans`] input for the start-up `scan` of `state_dir`: the
+/// `profile/` of every browser directory that has one (trash aside), with
+/// that path and, for a migrated browser, `browsers/<migrated_from>` — the
+/// path a Chromium started before the migration still names — as the
+/// `--user-data-dir`s that count. Pure.
+pub fn orphan_candidates(state_dir: &Path, scan: &Scan) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    scan.browsers
+        .iter()
+        .filter(|entry| !entry.name.starts_with(TRASH_PREFIX))
+        .filter(|entry| entry.children.iter().any(|c| c == PROFILE_CHILD))
+        .map(|entry| {
+            let profile = profile_path(&browser_dir(state_dir, &entry.name));
+            let mut paths = vec![profile.clone()];
+            match &entry.meta {
+                MetaRead::Ok(meta) => {
+                    if let Some(old) = &meta.migrated_from {
+                        paths.push(state_dir.join(OLD_ROOT).join(old));
+                    }
+                }
+                MetaRead::Missing | MetaRead::Unreadable(_) => {}
+            }
+            (profile, paths)
+        })
         .collect()
 }
+
+/// The name of a browser directory's profile child, as [`profile_path`]
+/// spells it.
+const PROFILE_CHILD: &str = "profile";
 
 /// This machine's hostname, as Chromium writes it into `SingletonLock`.
 #[cfg(unix)]
@@ -979,10 +999,9 @@ fn proc_alive(proc_root: &Path, pid: u32) -> bool {
 /// If the profile cannot be moved aside, nothing is deleted here. Deleting it
 /// under its original name would race a browser that re-occupies exactly that
 /// path (the caller has already released the group's browser slot, so an
-/// immediate re-spawn is legal). Leaving it costs one stale directory until
-/// the next [`sweep_profiles`], which removes it because no live group uuid
-/// claims it — strictly better than deleting a live profile underneath a
-/// running Chromium.
+/// immediate re-spawn is legal). Leaving it costs a directory that stays on
+/// disk — strictly better than deleting a live profile underneath a running
+/// Chromium.
 pub fn remove_profile_in_background(profile: &Path) {
     let Some(target) = move_profile_aside(profile) else {
         return;
@@ -998,14 +1017,14 @@ pub fn remove_profile_in_background(profile: &Path) {
             }
         });
     if spawned.is_err() {
-        // Out of threads: the startup sweep will get it next time.
+        // Out of threads: the trash is the start-up sweep's next time.
         eprintln!("kabelsalat: could not start the browser profile removal thread");
     }
 }
 
 /// Rename `profile` to a sibling trash name so it can be deleted safely in the
 /// background. `None` means the profile is still sitting at its original path
-/// and MUST NOT be deleted by anyone but the startup sweep.
+/// and MUST NOT be deleted.
 ///
 /// A profile that does not exist at all is nothing to move and nothing to
 /// delete, so that is `None` too.
@@ -1017,7 +1036,7 @@ pub fn move_profile_aside(profile: &Path) -> Option<PathBuf> {
             if err.kind() != std::io::ErrorKind::NotFound {
                 eprintln!(
                     "kabelsalat: could not move browser profile {} aside ({err}); \
-                     leaving it for the next startup sweep",
+                     leaving it in place",
                     profile.display()
                 );
             }
@@ -1048,16 +1067,218 @@ pub fn remove_profile(profile: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `<state_dir>/browsers/<group_uuid>` — pure path derivation.
-///
-/// Keyed by the group's uuid, never by its id: ids are reused.
-pub fn profile_dir(state_dir: &Path, group_uuid: &str) -> PathBuf {
-    state_dir.join(PROFILES_SUBDIR).join(group_uuid)
+/// `create_dir_all` with mode 0700 for every directory it creates: a
+/// browser's profile holds its cookies.
+fn create_profile_dir(profile: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(profile)
 }
 
-/// `<state_dir>/browsers` — pure path derivation.
-pub fn profiles_root(state_dir: &Path) -> PathBuf {
-    state_dir.join(PROFILES_SUBDIR)
+/// Start a group's browser: on its linked browser directory `link`, or on a
+/// new one.
+///
+/// Without a link, the directory for `new_meta()` is made with its
+/// `meta.json` first, `link` set to its uuid, and `spawn` called with its
+/// `profile/`; if the spawn fails, the directory and the link go again.
+///
+/// With a link, `spawn` gets the linked `profile/`. If the migration still
+/// owes that browser its old profile ([`start_step`]), the rename runs first
+/// and a failure returns [`BrowserError::Migration`] without spawning, so the
+/// old profile is not cut off by a fresh one. A failed spawn keeps the
+/// directory and the link.
+pub fn spawn_linked<T>(
+    state_dir: &Path,
+    link: &mut Option<String>,
+    new_meta: impl FnOnce() -> BrowserMeta,
+    spawn: impl FnOnce(&Path) -> Result<T, BrowserError>,
+) -> Result<T, BrowserError> {
+    if let Some(uuid) = link.as_deref() {
+        let dir = browser_dir(state_dir, uuid);
+        match read_meta(&dir) {
+            MetaRead::Ok(meta) => {
+                let old_exists = meta
+                    .migrated_from
+                    .as_ref()
+                    .is_some_and(|old| state_dir.join(OLD_ROOT).join(old).exists());
+                match start_step(&meta, profile_path(&dir).exists(), old_exists) {
+                    StartStep::Spawn => {}
+                    StartStep::RenameFirst { old } => {
+                        migrate_profile(state_dir, &old, uuid).map_err(BrowserError::Migration)?;
+                    }
+                }
+            }
+            MetaRead::Missing | MetaRead::Unreadable(_) => {}
+        }
+        return spawn(&profile_path(&dir));
+    }
+    let meta = new_meta();
+    let dir = browser_dir(state_dir, &meta.uuid);
+    if let Err(err) = write_meta(&dir, &meta) {
+        // A fresh uuid: whatever is there, this call made it.
+        let _ = remove_profile(&dir);
+        return Err(BrowserError::Profile(err));
+    }
+    *link = Some(meta.uuid.clone());
+    let result = spawn(&profile_path(&dir));
+    if result.is_err() {
+        if let Err(err) = remove_profile(&dir) {
+            eprintln!(
+                "kabelsalat: could not remove browser directory {}: {err}",
+                dir.display()
+            );
+        }
+        *link = None;
+    }
+    result
+}
+
+/// Move the old profile `browsers/<old>` into browser `browser_uuid` as its
+/// `profile/`: the one rename of the migration, at start-up
+/// ([`run_migration`]) and when a start finds it still owed
+/// ([`spawn_linked`]).
+pub fn migrate_profile(state_dir: &Path, old: &str, browser_uuid: &str) -> std::io::Result<()> {
+    std::fs::rename(
+        state_dir.join(OLD_ROOT).join(old),
+        profile_path(&browser_dir(state_dir, browser_uuid)),
+    )
+}
+
+/// Execute the migration `steps` (as `browsers::plan_migration` orders them)
+/// below `state_dir`: every `CreateMeta`, then `write_links` exactly once with
+/// the `(group uuid, browser uuid)` links, then — only if it returns `true` —
+/// every `Rename`. Returns the problems to report, one line each.
+///
+/// `write_links` persists the links in one `state.json` write and returns
+/// whether it landed; if it did not, the caller keeps the links out of its
+/// model, nothing is renamed, and the next start re-plans (the metas are
+/// reused). A failure to save is the caller's to report, not listed here.
+/// A meta that cannot be written drops its link and rename; a rename that
+/// fails leaves the old directory for the next start. Nothing is deleted.
+pub fn run_migration(
+    state_dir: &Path,
+    steps: &[MigrationStep],
+    write_links: impl FnOnce(&[(String, String)]) -> bool,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
+    for step in steps {
+        match step {
+            MigrationStep::CreateMeta(meta) => {
+                if let Err(err) = write_meta(&browser_dir(state_dir, &meta.uuid), meta) {
+                    problems.push(format!("browser {}: {err}", meta.uuid));
+                    failed.push(&meta.uuid);
+                }
+            }
+            MigrationStep::Link { .. } | MigrationStep::Rename { .. } => {}
+        }
+    }
+    let links: Vec<(String, String)> = steps
+        .iter()
+        .filter_map(|step| match step {
+            MigrationStep::Link {
+                group_uuid,
+                browser_uuid,
+            } => (!failed.contains(&browser_uuid.as_str()))
+                .then(|| (group_uuid.clone(), browser_uuid.clone())),
+            MigrationStep::CreateMeta(_) | MigrationStep::Rename { .. } => None,
+        })
+        .collect();
+    if !write_links(&links) {
+        return problems;
+    }
+    for step in steps {
+        match step {
+            MigrationStep::Rename { old, browser_uuid } => {
+                if failed.contains(&browser_uuid.as_str()) {
+                    continue;
+                }
+                if let Err(err) = migrate_profile(state_dir, old, browser_uuid) {
+                    problems.push(format!("{OLD_ROOT}/{old}: {err}"));
+                }
+            }
+            MigrationStep::CreateMeta(_) | MigrationStep::Link { .. } => {}
+        }
+    }
+    problems
+}
+
+/// Execute the start-up sweep `steps` below `state_dir`. Problems go to
+/// stderr; nothing is returned, because nothing waits on the sweep but the
+/// spawns, and they may go ahead either way.
+///
+/// Defence in depth, since this deletes trees: a step whose path is not a
+/// plain relative path below `state_dir` (absolute, `..`, `.`) is refused,
+/// and so is a `RemoveTree` whose last component is not a `.trash-*` name.
+/// A `RemoveTree` never follows a symlink: a link or a file is removed
+/// itself. A `RemoveEmptyDir` is `rmdir`, silent when the directory is not
+/// empty or gone.
+pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
+    for step in steps {
+        match step {
+            SweepStep::RemoveTree(rel) => {
+                let is_trash = rel
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(TRASH_PREFIX));
+                if !below_state_dir(rel) || !is_trash {
+                    eprintln!("kabelsalat: sweep refused to remove {}", rel.display());
+                    continue;
+                }
+                if let Err(err) = remove_entry(&state_dir.join(rel))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "kabelsalat: sweep could not remove {}: {err}",
+                        rel.display()
+                    );
+                }
+            }
+            SweepStep::RemoveEmptyDir(rel) => {
+                if !below_state_dir(rel) {
+                    eprintln!("kabelsalat: sweep refused to remove {}", rel.display());
+                    continue;
+                }
+                match std::fs::remove_dir(state_dir.join(rel)) {
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "kabelsalat: sweep could not remove {}: {err}",
+                            rel.display()
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether `rel` is a non-empty relative path of plain names only.
+fn below_state_dir(rel: &Path) -> bool {
+    rel.components().next().is_some()
+        && rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Remove `path`: a real directory with its tree, anything else (a file, a
+/// symlink) itself, never what a symlink points to.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
 }
 
 /// The browser's CDP endpoint, read from `DevToolsActivePort` in its profile.
@@ -1158,61 +1379,10 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Should a directory named `name` under `browsers/` be deleted, given the
-/// live group uuids? Pure; anything that is not a live uuid is garbage —
-/// including [`TRASH_PREFIX`] leftovers and old id-keyed profile directories.
-pub fn is_stale_profile(name: &str, live: &HashSet<String>) -> bool {
-    !live.contains(name)
-}
-
-/// Delete every profile directory under `<state_dir>/browsers` that does not
-/// belong to a live group. Pure filesystem IO — safe to call from a worker
-/// thread, touches no GTK.
-///
-/// A missing `browsers/` directory is success. Individual removal failures are
-/// collected and reported, but never abort the sweep.
-///
-/// One exception: failing to remove a [`TRASH_PREFIX`] directory is *benign*
-/// and never reported. A background remover may be walking exactly that tree
-/// right now, which makes a mid-walk `ENOENT`/`ENOTEMPTY` expected rather than
-/// a problem — and the loser of that race would otherwise raise a spurious
-/// "could not remove browser profile" error for work that is being done anyway.
-/// The directory is still attempted, so trash left by a crashed run is cleaned.
-pub fn sweep_profiles(state_dir: &Path, live: &HashSet<String>) -> std::io::Result<()> {
-    let root = profiles_root(state_dir);
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let mut failures = 0usize;
-    for entry in entries {
-        let Ok(entry) = entry else {
-            failures += 1;
-            continue;
-        };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue; // not a name we ever wrote; leave it alone
-        };
-        if !is_stale_profile(name, live) {
-            continue;
-        }
-        if remove_profile(&entry.path()).is_err() && !name.starts_with(TRASH_PREFIX) {
-            failures += 1;
-        }
-    }
-    if failures > 0 {
-        return Err(std::io::Error::other(format!(
-            "{failures} stale browser profile(s) could not be removed"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browsers::ROOT;
     use std::ffi::OsString;
 
     /// A grace for tests: never the 3 s production constant.
@@ -1237,34 +1407,6 @@ mod tests {
 
     const UUID_A: &str = "11111111-1111-4111-8111-111111111111";
     const UUID_B: &str = "22222222-2222-4222-8222-222222222222";
-
-    fn live_set(uuids: &[&str]) -> HashSet<String> {
-        uuids.iter().map(|u| (*u).to_string()).collect()
-    }
-
-    #[test]
-    fn profile_path_is_state_dir_browsers_group_uuid() {
-        let path = profile_dir(Path::new("/var/state/kabelsalat"), UUID_A);
-        assert_eq!(
-            path,
-            PathBuf::from(format!("/var/state/kabelsalat/browsers/{UUID_A}"))
-        );
-    }
-
-    #[test]
-    fn profile_paths_differ_per_group() {
-        let base = Path::new("/s");
-        assert_ne!(profile_dir(base, UUID_A), profile_dir(base, UUID_B));
-        assert_eq!(profiles_root(base), PathBuf::from("/s/browsers"));
-    }
-
-    #[test]
-    fn profile_paths_are_not_keyed_by_a_reusable_group_id() {
-        // Two groups that reuse id 3 must never share a profile directory.
-        let base = Path::new("/s");
-        assert_ne!(profile_dir(base, UUID_A), profile_dir(base, UUID_B));
-        assert!(!profile_dir(base, UUID_A).ends_with("3"));
-    }
 
     #[test]
     fn devtools_port_file_parses_without_trailing_newline() {
@@ -1421,85 +1563,17 @@ mod tests {
     }
 
     #[test]
-    fn stale_profile_detection() {
-        let live = live_set(&[UUID_A, UUID_B]);
-        assert!(!is_stale_profile(UUID_A, &live));
-        assert!(!is_stale_profile(UUID_B, &live));
-        assert!(is_stale_profile(
-            "33333333-3333-4333-8333-333333333333",
-            &live
-        ));
-        assert!(is_stale_profile("not-a-uuid", &live));
-        assert!(is_stale_profile("", &live));
-        // Legacy id-keyed profile directories are garbage now.
-        assert!(is_stale_profile("1", &live));
-    }
-
-    #[test]
-    fn sweep_removes_only_dead_groups() {
-        let dir = tmp_dir("sweep");
-        let dead = "33333333-3333-4333-8333-333333333333";
-        for name in [UUID_A, UUID_B, dead, "junk", "2"] {
-            std::fs::create_dir_all(profiles_root(&dir).join(name)).unwrap();
-            std::fs::write(profiles_root(&dir).join(name).join("f"), b"x").unwrap();
-        }
-        let live = live_set(&[UUID_A, UUID_B]);
-        sweep_profiles(&dir, &live).unwrap();
-        assert!(profile_dir(&dir, UUID_A).exists());
-        assert!(profile_dir(&dir, UUID_B).exists());
-        assert!(!profile_dir(&dir, dead).exists());
-        assert!(!profiles_root(&dir).join("junk").exists());
-        assert!(!profiles_root(&dir).join("2").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sweep_without_browsers_dir_is_ok() {
-        let dir = tmp_dir("sweep-missing");
-        assert!(sweep_profiles(&dir, &HashSet::new()).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn orphan_candidates_are_every_profile_directory_with_its_own_path() {
-        let dir = tmp_dir("orphan-candidates");
-        let root = profiles_root(&dir);
-        std::fs::create_dir_all(root.join("uuid-a")).unwrap();
-        std::fs::create_dir_all(root.join(".trash-uuid-b-1-0")).unwrap();
-        std::fs::write(root.join("stray-file"), b"").unwrap();
-        let mut got = orphan_candidates(&root);
-        got.sort();
-        let a = root.join("uuid-a");
-        let b = root.join(".trash-uuid-b-1-0");
-        let mut want = vec![(a.clone(), vec![a]), (b.clone(), vec![b])];
-        want.sort();
-        assert_eq!(got, want);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn orphan_candidates_without_a_profile_root_are_empty() {
-        let dir = tmp_dir("orphan-candidates-missing");
-        assert!(orphan_candidates(&profiles_root(&dir)).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn trash_path_is_a_sibling_that_never_looks_like_a_group() {
-        let profile = profile_dir(Path::new("/s"), UUID_A);
-        let trash = trash_path(&profile).unwrap();
-        assert_eq!(
-            trash.parent(),
-            Some(profiles_root(Path::new("/s")).as_path())
-        );
+    fn trash_path_is_a_sibling_that_the_sweep_takes_for_trash() {
+        let dir = browser_dir(Path::new("/s"), UUID_A);
+        let trash = trash_path(&dir).unwrap();
+        assert_eq!(trash.parent(), dir.parent());
         let name = trash.file_name().unwrap().to_str().unwrap().to_string();
         assert!(name.starts_with(TRASH_PREFIX), "{name}");
-        assert!(is_stale_profile(&name, &live_set(&[UUID_A])));
     }
 
     #[test]
     fn trash_paths_are_unique() {
-        let profile = profile_dir(Path::new("/s"), UUID_A);
+        let profile = browser_dir(Path::new("/s"), UUID_A);
         assert_ne!(trash_path(&profile), trash_path(&profile));
         assert_eq!(trash_path(Path::new("/")), None);
     }
@@ -1507,7 +1581,7 @@ mod tests {
     #[test]
     fn background_removal_frees_the_path_immediately() {
         let dir = tmp_dir("bg-remove");
-        let profile = profile_dir(&dir, UUID_A);
+        let profile = browser_dir(&dir, UUID_A);
         std::fs::create_dir_all(profile.join("Default")).unwrap();
         std::fs::write(profile.join("Default").join("Cookies"), b"x").unwrap();
         remove_profile_in_background(&profile);
@@ -1515,7 +1589,7 @@ mod tests {
         assert!(!profile.exists());
         // And the trash is emptied shortly after, by the worker.
         for _ in 0..200 {
-            let empty = std::fs::read_dir(profiles_root(&dir))
+            let empty = std::fs::read_dir(dir.join(ROOT))
                 .map(|mut e| e.next().is_none())
                 .unwrap_or(false);
             if empty {
@@ -1524,10 +1598,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            std::fs::read_dir(profiles_root(&dir))
-                .unwrap()
-                .next()
-                .is_none(),
+            std::fs::read_dir(dir.join(ROOT)).unwrap().next().is_none(),
             "background worker did not empty the trash"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1605,15 +1676,12 @@ mod tests {
     #[test]
     fn background_removal_of_a_missing_profile_does_nothing() {
         let dir = tmp_dir("bg-missing");
-        std::fs::create_dir_all(profiles_root(&dir)).unwrap();
-        let profile = profile_dir(&dir, UUID_A);
+        std::fs::create_dir_all(dir.join(ROOT)).unwrap();
+        let profile = browser_dir(&dir, UUID_A);
         assert_eq!(move_profile_aside(&profile), None);
         remove_profile_in_background(&profile);
         assert!(
-            std::fs::read_dir(profiles_root(&dir))
-                .unwrap()
-                .next()
-                .is_none(),
+            std::fs::read_dir(dir.join(ROOT)).unwrap().next().is_none(),
             "a missing profile must not create trash"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1628,8 +1696,8 @@ mod tests {
             return; // root ignores the directory permissions this relies on
         }
         let dir = tmp_dir("bg-rename-fails");
-        let root = profiles_root(&dir);
-        let profile = profile_dir(&dir, UUID_A);
+        let root = dir.join(ROOT);
+        let profile = browser_dir(&dir, UUID_A);
         std::fs::create_dir_all(profile.join("Default")).unwrap();
         std::fs::write(profile.join("Default").join("Cookies"), b"x").unwrap();
         // Read-only parent: the rename out of the way cannot succeed.
@@ -1645,8 +1713,6 @@ mod tests {
             profile.join("Default").join("Cookies").exists(),
             "a profile that could not be moved aside was deleted under its live name"
         );
-        // It is still garbage, so the startup sweep must claim it.
-        assert!(is_stale_profile(UUID_A, &live_set(&[UUID_B])));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1894,43 +1960,10 @@ mod tests {
         assert!(matches!(good.try_wait(), Ok(Some(_))), "sibling not reaped");
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn sweep_does_not_report_trash_it_lost_a_race_for() {
-        use std::os::unix::fs::PermissionsExt as _;
-        // SAFETY: `geteuid` is a pure read of the calling process's identity.
-        if unsafe { libc::geteuid() } == 0 {
-            return; // root ignores the directory permissions this relies on
-        }
-        let dir = tmp_dir("sweep-trash");
-        let root = profiles_root(&dir);
-        let trash = root.join(format!("{TRASH_PREFIX}{UUID_A}-1-0"));
-        std::fs::create_dir_all(trash.join("Default")).unwrap();
-        std::fs::write(trash.join("Default").join("Cookies"), b"x").unwrap();
-        // Undeletable, like a tree the background remover is halfway through.
-        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o500)).unwrap();
-
-        assert!(
-            sweep_profiles(&dir, &live_set(&[UUID_B])).is_ok(),
-            "a trash directory the sweep could not remove was reported as an error"
-        );
-
-        // A *real* stale profile that cannot be removed is still an error.
-        let stale = root.join(UUID_A);
-        std::fs::create_dir_all(stale.join("Default")).unwrap();
-        std::fs::write(stale.join("Default").join("Cookies"), b"x").unwrap();
-        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(sweep_profiles(&dir, &live_set(&[UUID_B])).is_err());
-
-        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn remove_profile_is_idempotent() {
         let dir = tmp_dir("remove");
-        let profile = profile_dir(&dir, UUID_B);
+        let profile = browser_dir(&dir, UUID_B);
         std::fs::create_dir_all(&profile).unwrap();
         remove_profile(&profile).unwrap();
         remove_profile(&profile).unwrap(); // missing dir is success
@@ -2449,6 +2482,386 @@ mod tests {
         assert!(!proc_alive(&dir, 42), "a zombie is not alive");
         std::fs::write(dir.join("42").join("stat"), "42 (a b) c) R 1 42").unwrap();
         assert!(proc_alive(&dir, 42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- phase 2: browser directories ------------------------------------
+
+    fn bmeta(uuid: &str, from: Option<&str>) -> BrowserMeta {
+        BrowserMeta {
+            uuid: uuid.to_string(),
+            name: "n".to_string(),
+            origin_group: None,
+            migrated_from: from.map(str::to_string),
+        }
+    }
+
+    /// `dir/rel` with a file `f` inside, so it is not empty.
+    fn full_dir(dir: &Path, rel: &str) -> PathBuf {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("f"), b"x").unwrap();
+        path
+    }
+
+    #[test]
+    fn run_sweep_removes_trash_and_empty_dirs_and_leaves_a_full_old_root() {
+        let dir = tmp_dir("run-sweep");
+        let trash = full_dir(&dir, &format!("{ROOT}/.trash-a-1-0/baseline"));
+        let old_trash = full_dir(&dir, &format!("{OLD_ROOT}/.trash-b-1-0"));
+        let kept = full_dir(&dir, &format!("{OLD_ROOT}/g"));
+        let empty = dir.join(ROOT).join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(PathBuf::from(ROOT).join(".trash-a-1-0")),
+                SweepStep::RemoveTree(PathBuf::from(OLD_ROOT).join(".trash-b-1-0")),
+                SweepStep::RemoveEmptyDir(PathBuf::from(ROOT).join("empty")),
+                SweepStep::RemoveEmptyDir(PathBuf::from(OLD_ROOT)),
+            ],
+        );
+        assert!(!trash.parent().unwrap().exists(), "trash kept");
+        assert!(!old_trash.exists(), "old-root trash kept");
+        assert!(!empty.exists(), "empty browser directory kept");
+        assert!(kept.join("f").exists(), "a non-empty old root lost content");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_a_tree_outside_the_state_dir() {
+        let dir = tmp_dir("run-sweep-outside");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let outside = full_dir(&dir, ".trash-outside");
+        run_sweep(
+            &state,
+            &[
+                SweepStep::RemoveTree(outside.clone()),
+                SweepStep::RemoveTree(PathBuf::from("..").join(".trash-outside")),
+                SweepStep::RemoveEmptyDir(PathBuf::from("..")),
+            ],
+        );
+        assert!(
+            outside.join("f").exists(),
+            "a tree outside the state dir was removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_a_tree_that_is_not_trash() {
+        let dir = tmp_dir("run-sweep-not-trash");
+        let browser = full_dir(&dir, &format!("{ROOT}/u/profile"));
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(PathBuf::from(ROOT).join("u")),
+                SweepStep::RemoveTree(PathBuf::from(ROOT)),
+            ],
+        );
+        assert!(browser.join("f").exists(), "a non-trash tree was removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_sweep_removes_a_trash_symlink_without_following_it() {
+        let dir = tmp_dir("run-sweep-symlink");
+        let target = full_dir(&dir, "elsewhere");
+        std::fs::create_dir_all(dir.join(ROOT)).unwrap();
+        let link = dir.join(ROOT).join(".trash-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveTree(
+                PathBuf::from(ROOT).join(".trash-link"),
+            )],
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err(), "symlink kept");
+        assert!(target.join("f").exists(), "the symlink was followed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_removes_a_trash_file() {
+        let dir = tmp_dir("run-sweep-file");
+        std::fs::create_dir_all(dir.join(OLD_ROOT)).unwrap();
+        let file = dir.join(OLD_ROOT).join(".trash-file");
+        std::fs::write(&file, b"x").unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveTree(
+                PathBuf::from(OLD_ROOT).join(".trash-file"),
+            )],
+        );
+        assert!(!file.exists(), "trash file kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_are_every_browser_profile_with_its_pre_migration_path() {
+        let state = Path::new("/s");
+        let scan = crate::browsers::Scan {
+            browsers: vec![
+                crate::browsers::ScanEntry {
+                    name: "a".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("a", Some("g"))),
+                    children: vec!["meta.json".into(), "profile".into()],
+                },
+                crate::browsers::ScanEntry {
+                    name: "b".to_string(),
+                    meta: crate::browsers::MetaRead::Missing,
+                    children: vec!["profile".into()],
+                },
+                crate::browsers::ScanEntry {
+                    name: ".trash-c-1-0".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("c", None)),
+                    children: vec!["profile".into()],
+                },
+            ],
+            old: vec!["x".to_string()],
+        };
+        let a = profile_path(&browser_dir(state, "a"));
+        let b = profile_path(&browser_dir(state, "b"));
+        assert_eq!(
+            orphan_candidates(state, &scan),
+            vec![
+                (a.clone(), vec![a, state.join(OLD_ROOT).join("g")]),
+                (b.clone(), vec![b]),
+            ]
+        );
+    }
+
+    fn migration_steps() -> Vec<MigrationStep> {
+        vec![
+            MigrationStep::CreateMeta(bmeta("u1", Some("g1"))),
+            MigrationStep::CreateMeta(bmeta("u2", Some("g2"))),
+            MigrationStep::Link {
+                group_uuid: "g1".into(),
+                browser_uuid: "u1".into(),
+            },
+            MigrationStep::Rename {
+                old: "g1".into(),
+                browser_uuid: "u1".into(),
+            },
+            MigrationStep::Rename {
+                old: "g2".into(),
+                browser_uuid: "u2".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn run_migration_writes_metas_then_links_once_then_renames() {
+        let dir = tmp_dir("migrate");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        full_dir(&dir, &format!("{OLD_ROOT}/g2"));
+        let mut calls = Vec::new();
+        let problems = run_migration(&dir, &migration_steps(), |links| {
+            // Metas first, renames only after the write.
+            assert!(matches!(
+                read_meta(&browser_dir(&dir, "u2")),
+                crate::browsers::MetaRead::Ok(_)
+            ));
+            assert!(
+                dir.join(OLD_ROOT).join("g1").exists(),
+                "renamed before the write"
+            );
+            calls.push(links.to_vec());
+            true
+        });
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(calls, vec![vec![("g1".to_string(), "u1".to_string())]]);
+        for (old, uuid) in [("g1", "u1"), ("g2", "u2")] {
+            assert!(profile_path(&browser_dir(&dir, uuid)).join("f").exists());
+            assert!(!dir.join(OLD_ROOT).join(old).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_migration_renames_nothing_when_the_state_write_fails() {
+        let dir = tmp_dir("migrate-write-fails");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        full_dir(&dir, &format!("{OLD_ROOT}/g2"));
+        let problems = run_migration(&dir, &migration_steps(), |_| false);
+        assert!(
+            problems.is_empty(),
+            "the write reports itself: {problems:?}"
+        );
+        assert!(dir.join(OLD_ROOT).join("g1").join("f").exists());
+        assert!(dir.join(OLD_ROOT).join("g2").join("f").exists());
+        // The metas stay: the next start reuses them (replay).
+        assert!(matches!(
+            read_meta(&browser_dir(&dir, "u1")),
+            crate::browsers::MetaRead::Ok(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_migration_reports_a_failed_rename_and_does_the_others() {
+        let dir = tmp_dir("migrate-rename-fails");
+        // g1 is gone, so its rename fails; g2 still moves.
+        full_dir(&dir, &format!("{OLD_ROOT}/g2"));
+        let problems = run_migration(&dir, &migration_steps(), |_| true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("g1"), "{problems:?}");
+        assert!(profile_path(&browser_dir(&dir, "u2")).join("f").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_migration_skips_link_and_rename_of_a_meta_it_could_not_write() {
+        let dir = tmp_dir("migrate-meta-fails");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        // The root is a file: no browser directory can be made.
+        std::fs::write(dir.join(ROOT), b"").unwrap();
+        let mut links_seen = None;
+        let problems = run_migration(&dir, &migration_steps(), |links| {
+            links_seen = Some(links.to_vec());
+            true
+        });
+        assert_eq!(links_seen, Some(Vec::new()));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(dir.join(OLD_ROOT).join("g1").join("f").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_linked_without_a_link_makes_meta_links_and_spawns_in_profile() {
+        let dir = tmp_dir("spawn-new");
+        let mut link = None;
+        let got = spawn_linked(
+            &dir,
+            &mut link,
+            || bmeta("n1", None),
+            |profile| {
+                assert!(matches!(
+                    read_meta(&browser_dir(&dir, "n1")),
+                    crate::browsers::MetaRead::Ok(_)
+                ));
+                Ok(profile.to_path_buf())
+            },
+        );
+        assert_eq!(got.unwrap(), profile_path(&browser_dir(&dir, "n1")));
+        assert_eq!(link.as_deref(), Some("n1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_linked_failing_for_a_new_browser_removes_directory_and_link() {
+        let dir = tmp_dir("spawn-new-fails");
+        let mut link = None;
+        let got = spawn_linked(
+            &dir,
+            &mut link,
+            || bmeta("n1", None),
+            |_| Err::<(), _>(BrowserError::NoBinary),
+        );
+        assert!(matches!(got, Err(BrowserError::NoBinary)));
+        assert_eq!(link, None);
+        assert!(!browser_dir(&dir, "n1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_linked_failing_for_a_linked_browser_keeps_directory_and_link() {
+        let dir = tmp_dir("spawn-linked-fails");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", None)).unwrap();
+        let mut link = Some("u1".to_string());
+        let got = spawn_linked(
+            &dir,
+            &mut link,
+            || panic!("a linked browser needs no new meta"),
+            |_| Err::<(), _>(BrowserError::NoBinary),
+        );
+        assert!(got.is_err());
+        assert_eq!(link.as_deref(), Some("u1"));
+        assert!(browser_dir(&dir, "u1").join("meta.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_linked_finishes_an_owed_migration_rename_first() {
+        let dir = tmp_dir("spawn-owed-rename");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        let mut link = Some("u1".to_string());
+        let got = spawn_linked(
+            &dir,
+            &mut link,
+            || panic!("a linked browser needs no new meta"),
+            |profile| Ok(profile.join("f").exists()),
+        );
+        assert!(got.unwrap(), "spawned before the old profile was moved in");
+        assert!(!dir.join(OLD_ROOT).join("g1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_linked_with_the_old_profile_gone_spawns_fresh() {
+        let dir = tmp_dir("spawn-old-gone");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
+        let mut link = Some("u1".to_string());
+        let got = spawn_linked(
+            &dir,
+            &mut link,
+            || panic!("a linked browser needs no new meta"),
+            |profile| Ok(profile.to_path_buf()),
+        );
+        assert_eq!(got.unwrap(), profile_path(&browser_dir(&dir, "u1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_linked_does_not_spawn_when_the_owed_rename_fails() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // SAFETY: `geteuid` is a pure read of the calling process's identity.
+        if unsafe { libc::geteuid() } == 0 {
+            return; // root ignores the directory permissions this relies on
+        }
+        let dir = tmp_dir("spawn-owed-rename-fails");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        let old_root = dir.join(OLD_ROOT);
+        std::fs::set_permissions(&old_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut link = Some("u1".to_string());
+        let mut spawned = false;
+        let got = spawn_linked(
+            &dir,
+            &mut link,
+            || panic!("a linked browser needs no new meta"),
+            |_| {
+                spawned = true;
+                Ok(())
+            },
+        );
+        std::fs::set_permissions(&old_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(got, Err(BrowserError::Migration(_))));
+        assert!(
+            !spawned,
+            "spawned on a fresh profile while the old one waits"
+        );
+        assert_eq!(link.as_deref(), Some("u1"));
+        assert!(old_root.join("g1").join("f").exists());
+        assert!(!profile_path(&browser_dir(&dir, "u1")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_profile_directories_are_created_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tmp_dir("profile-mode");
+        let profile = profile_path(&browser_dir(&dir, "u1"));
+        create_profile_dir(&profile).unwrap();
+        for path in [profile.parent().unwrap(), profile.as_path()] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", path.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
