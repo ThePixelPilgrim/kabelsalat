@@ -66,6 +66,11 @@ pub struct SavedGroup {
     /// mode.
     #[serde(default)]
     pub overview_mode: bool,
+    /// Whether the Android pane, not the browser, was in front of this
+    /// group's pane area. `serde(default)` so older state files load with
+    /// the browser in front.
+    #[serde(default)]
+    pub android_front: bool,
 }
 
 fn default_browser_split() -> f64 {
@@ -86,6 +91,7 @@ impl SavedGroup {
             host: None,
             overview_root: None,
             overview_mode: false,
+            android_front: false,
         }
     }
 }
@@ -264,6 +270,10 @@ pub struct SavedState {
     /// `serde(default)` so older state files load with none.
     #[serde(default)]
     pub android_owner: Option<String>,
+    /// Width of the sidebar in pixels. `serde(default)` so older state files
+    /// load with none, which is the built-in width.
+    #[serde(default)]
+    pub sidebar_width: Option<i32>,
 }
 
 /// Sidebar ordering of a group's tabs.
@@ -290,6 +300,7 @@ impl Default for SavedState {
             sidebar_order: SidebarOrder::default(),
             pending_kills: Vec::new(),
             android_owner: None,
+            sidebar_width: None,
         }
     }
 }
@@ -759,15 +770,37 @@ pub fn browser_key_step(has_browser: bool, panes_visible: bool) -> BrowserKeySte
 
 /// The front pane after `opened` joined the area. An interactive open puts it
 /// in front; a quiet one (CLI, restore) leaves the front alone unless there
-/// is no other pane to be in front. The caller guarantees `opened` was not
-/// already open. Pure.
+/// is no other pane to be in front, or `opened` is the pane that was in
+/// front at the last save (`wanted`) and is only now coming back. The caller
+/// guarantees `opened` was not already open. Pure.
 pub fn front_after_open(
     front: PaneKind,
     opened: PaneKind,
     other_open: bool,
     quiet: bool,
+    wanted: Option<PaneKind>,
 ) -> PaneKind {
-    if quiet && other_open { front } else { opened }
+    if quiet && other_open && wanted != Some(opened) {
+        front
+    } else {
+        opened
+    }
+}
+
+/// What `SavedGroup::android_front` is written as: the pane still owed its
+/// front place by a pending restore (`wanted`), else the one in front. Pure.
+pub fn android_front_to_save(front: PaneKind, wanted: Option<PaneKind>) -> bool {
+    wanted.unwrap_or(front) == PaneKind::Android
+}
+
+/// What `SavedState::sidebar_width` is written as: the divider's position
+/// while the sidebar is shown and laid out, else the width it had. Pure.
+pub fn sidebar_width_to_save(visible: bool, position: i32, previous: Option<i32>) -> Option<i32> {
+    if visible && position > 0 {
+        Some(position)
+    } else {
+        previous
+    }
 }
 
 /// The front pane after `closed` left the area: the remaining pane when the
@@ -878,6 +911,7 @@ mod tests {
                     host: None,
                     overview_root: None,
                     overview_mode: false,
+                    android_front: false,
                 },
                 SavedGroup {
                     uuid: "g-bbb".into(),
@@ -890,6 +924,7 @@ mod tests {
                     host: None,
                     overview_root: None,
                     overview_mode: false,
+                    android_front: true,
                 },
             ],
             tabs: vec![
@@ -924,6 +959,7 @@ mod tests {
             sidebar_order: SidebarOrder::default(),
             pending_kills: Vec::new(),
             android_owner: Some("g-bbb".into()),
+            sidebar_width: Some(310),
         }
     }
 
@@ -1826,6 +1862,7 @@ mod tests {
             host: Some("me@box".into()),
             overview_root: None,
             overview_mode: false,
+            android_front: false,
         });
         // aaa/bbb/ccc are plain shells. Add a resumable claude, a claude that
         // is still live, and a claude on a remote host.
@@ -1955,17 +1992,17 @@ mod tests {
     fn an_opened_pane_goes_in_front_unless_it_opened_quietly_next_to_another() {
         // Interactive open: always in front.
         assert_eq!(
-            front_after_open(PaneKind::Browser, PaneKind::Android, true, false),
+            front_after_open(PaneKind::Browser, PaneKind::Android, true, false, None),
             PaneKind::Android
         );
         // Quiet (CLI, restore) next to another pane: front untouched.
         assert_eq!(
-            front_after_open(PaneKind::Browser, PaneKind::Android, true, true),
+            front_after_open(PaneKind::Browser, PaneKind::Android, true, true, None),
             PaneKind::Browser
         );
         // Quiet but alone: nothing else can be in front.
         assert_eq!(
-            front_after_open(PaneKind::Browser, PaneKind::Android, false, true),
+            front_after_open(PaneKind::Browser, PaneKind::Android, false, true, None),
             PaneKind::Android
         );
     }
@@ -1976,10 +2013,87 @@ mod tests {
         let front = front_after_close(PaneKind::Android, PaneKind::Android, false);
         for quiet in [false, true] {
             assert_eq!(
-                front_after_open(front, PaneKind::Browser, false, quiet),
+                front_after_open(front, PaneKind::Browser, false, quiet, None),
                 PaneKind::Browser
             );
         }
+    }
+
+    #[test]
+    fn a_restored_pane_that_was_in_front_takes_the_front_back() {
+        // Restore opens the browser first and Android later, both quietly.
+        // Android was in front at the last save: it gets the front back.
+        assert_eq!(
+            front_after_open(
+                PaneKind::Browser,
+                PaneKind::Android,
+                true,
+                true,
+                Some(PaneKind::Android)
+            ),
+            PaneKind::Android
+        );
+        // The other pane opening later does not take it away again.
+        assert_eq!(
+            front_after_open(
+                PaneKind::Android,
+                PaneKind::Browser,
+                true,
+                true,
+                Some(PaneKind::Android)
+            ),
+            PaneKind::Android
+        );
+    }
+
+    #[test]
+    fn the_saved_front_is_the_wanted_one_while_a_restore_is_pending() {
+        // Android still booting: the browser is in front for now, but the
+        // state file must keep saying Android.
+        assert!(android_front_to_save(
+            PaneKind::Browser,
+            Some(PaneKind::Android)
+        ));
+        assert!(!android_front_to_save(
+            PaneKind::Android,
+            Some(PaneKind::Browser)
+        ));
+        assert!(android_front_to_save(PaneKind::Android, None));
+        assert!(!android_front_to_save(PaneKind::Browser, None));
+    }
+
+    #[test]
+    fn older_state_files_load_with_the_browser_in_front_and_no_sidebar_width() {
+        let json = r#"{
+            "groups": [{"id": 1, "name": "", "palette": 0}],
+            "tabs": [], "active": null, "sidebar_visible": true
+        }"#;
+        let state: SavedState = serde_json::from_str(json).unwrap();
+        assert!(!state.groups[0].android_front);
+        assert_eq!(state.sidebar_width, None);
+    }
+
+    #[test]
+    fn the_front_pane_and_the_sidebar_width_round_trip() {
+        let mut state = SavedState::default();
+        let mut group = SavedGroup::new(1, String::new(), 0);
+        group.android_front = true;
+        state.groups.push(group);
+        state.sidebar_width = Some(310);
+        let back: SavedState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(back.groups[0].android_front);
+        assert_eq!(back.sidebar_width, Some(310));
+    }
+
+    #[test]
+    fn a_hidden_sidebar_keeps_the_width_it_had() {
+        // A hidden sidebar's divider reports a meaningless position.
+        assert_eq!(sidebar_width_to_save(true, 310, Some(220)), Some(310));
+        assert_eq!(sidebar_width_to_save(false, 0, Some(310)), Some(310));
+        assert_eq!(sidebar_width_to_save(false, 0, None), None);
+        // Not laid out yet.
+        assert_eq!(sidebar_width_to_save(true, 0, Some(310)), Some(310));
     }
 
     #[test]

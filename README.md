@@ -317,6 +317,25 @@ cargo build --release
 
 ## Behaviour notes
 
+### Restart after an update
+
+When the `kabelsalat` binary on disk is replaced while the app runs — a
+`cargo install`, a rebuild — a **Restart** button appears in the header bar
+once the new file has stopped changing; "Restart kabelsalat" in the primary
+menu does the same at any time. The restart replaces the process in place:
+tabs, groups and everything running in them stay (they live on the tmux
+server), browser and Android panes restart as on any start, and an ephemeral
+browser loses its profile as it does when it stops. The window comes back
+with its size and its maximised or fullscreen state. Under
+[niri](https://github.com/YaLTeR/niri) it also returns to its workspace and
+output, its width, its floating position, and — as the focused window, which
+it is when the button is clicked — its column and its row in a shared
+column. niri reports widths in pixels only, so a preset proportion comes back
+as a fixed width, and whether a column was tabbed is not restored. The window
+first appears where the compositor opens it and is then moved. The sidebar
+width and which pane was in front (browser or Android) are kept across every
+start, not only this one.
+
 Each tab runs the shell from `$SHELL`, falling back to `/bin/bash`. When a
 shell exits with a non-zero status the tab is marked with the exit code
 instead of closed, so the output stays readable; a restart button reruns the

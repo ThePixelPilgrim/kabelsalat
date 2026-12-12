@@ -29,6 +29,7 @@ use crate::overview::model::{
 use crate::overview::tagger::{self, ENV_LINKS, ENV_TAG_MARK, NodeSummary, Tags, Watermark};
 use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
+use crate::restart;
 use crate::state::{
     self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, SavedGroup, SavedState, SavedTab,
     SidebarOrder,
@@ -143,6 +144,10 @@ const MODE_OVERVIEW: &str = "overview";
 /// How often the tab age prefixes are recomputed. The display has minute
 /// granularity, so a 30 s tick shows a stale "now" for at most 89 s.
 const AGE_TICK_SECS: u32 = 30;
+
+/// How often the binary on disk is compared with the one that is running.
+/// A replacement is offered once it looked the same at two ticks in a row.
+const BINARY_TICK_SECS: u32 = 5;
 
 /// How often the tabs are matched against the claude processes running in
 /// them. Cheap (a few small files, one `list-panes`), so often enough that a
@@ -432,9 +437,13 @@ pub struct Group {
     /// Whether the pane area is shown rather than hidden. Only meaningful
     /// while a pane is open; hidden panes keep running.
     panes_visible: bool,
-    /// Which pane the area shows on top when it holds more than one. Runtime
-    /// only: a restart brings the browser back in front.
+    /// Which pane the area shows on top when it holds more than one.
+    /// Persisted as `SavedGroup::android_front`.
     front_pane: PaneKind,
+    /// The pane that was in front at the last save and has not come back
+    /// yet: restore opens the panes quietly and one at a time, and this one
+    /// takes the front when its turn comes (`state::front_after_open`).
+    front_wanted: Option<PaneKind>,
     /// The tab bar and tab view holding this group's panes; parented into
     /// `browser_paned` only while this is the active group and shows a pane.
     panes: PaneHost,
@@ -502,7 +511,11 @@ impl Group {
     fn add_pane(&mut self, kind: PaneKind, widget: &gtk::Widget, quiet: bool) -> bool {
         let other_open = self.has_panes();
         self.panes.add(kind, widget);
-        self.front_pane = state::front_after_open(self.front_pane, kind, other_open, quiet);
+        self.front_pane =
+            state::front_after_open(self.front_pane, kind, other_open, quiet, self.front_wanted);
+        if self.front_wanted == Some(kind) {
+            self.front_wanted = None;
+        }
         other_open
     }
 }
@@ -673,6 +686,17 @@ pub struct App {
     /// area (end). The end child is attached and detached imperatively — only
     /// the active group's pane host is ever parented.
     browser_paned: gtk::Paned,
+    /// The split between the sidebar and everything else; its position is
+    /// the sidebar's width, persisted as `SavedState::sidebar_width`.
+    sidebar_paned: gtk::Paned,
+    /// The sidebar width the state file held, kept for saves made while the
+    /// sidebar is hidden and its divider says nothing.
+    sidebar_width: Option<i32>,
+    /// Watches the binary on disk; see `restart::BinaryWatch`.
+    binary_watch: restart::BinaryWatch,
+    /// Whether the binary was replaced since start-up: shows the header-bar
+    /// restart button.
+    restart_offered: bool,
     /// Wraps the window content; carries the transient failure notices that do
     /// not deserve a dialog.
     toast_overlay: adw::ToastOverlay,
@@ -818,6 +842,10 @@ pub enum Msg {
     TitleChanged(usize, String),
     /// Periodic recomputation of the tab age prefixes.
     AgeTick,
+    /// Periodic look at the binary on disk.
+    BinaryTick,
+    /// Restart into the binary on disk, keeping the window where it is.
+    Restart,
     /// Periodic check for disconnected hosts due for a background retry.
     RetryTick,
     /// Periodic discovery of the claude session running in each tab.
@@ -1248,8 +1276,32 @@ impl SimpleComponent for App {
                                     set_halign: gtk::Align::Start,
                                 },
                             },
+
+                            gtk::Button {
+                                add_css_class: "flat",
+                                connect_clicked[sender, primary_menu] => move |_| {
+                                    primary_menu.popdown();
+                                    sender.input(Msg::Restart);
+                                },
+
+                                #[wrap(Some)]
+                                set_child = &gtk::Label {
+                                    #[watch]
+                                    set_label: restart::menu_label(model.restart_offered),
+                                    set_halign: gtk::Align::Start,
+                                },
+                            },
                         },
                     },
+                },
+
+                pack_end = &gtk::Button {
+                    set_label: "Restart",
+                    add_css_class: "suggested-action",
+                    set_tooltip_text: Some(restart::BUTTON_TOOLTIP),
+                    #[watch]
+                    set_visible: model.restart_offered,
+                    connect_clicked => Msg::Restart,
                 },
 
                 pack_end = &gtk::Button {
@@ -1343,8 +1395,7 @@ impl SimpleComponent for App {
             #[local_ref]
             toast_overlay -> adw::ToastOverlay {
                 #[wrap(Some)]
-                set_child = &gtk::Paned {
-                    set_orientation: gtk::Orientation::Horizontal,
+                set_child = &sidebar_paned.clone() {
                     set_position: 220,
                     set_resize_start_child: false,
                     set_shrink_start_child: false,
@@ -1618,6 +1669,10 @@ impl SimpleComponent for App {
             tab_scroller: gtk::ScrolledWindow::new(),
             stack: gtk::Stack::new(),
             browser_paned: gtk::Paned::new(gtk::Orientation::Horizontal),
+            sidebar_paned: gtk::Paned::new(gtk::Orientation::Horizontal),
+            sidebar_width: None,
+            binary_watch: restart::watch(),
+            restart_offered: false,
             toast_overlay: adw::ToastOverlay::new(),
             browser_menu: gtk::Popover::new(),
             primary_menu: gtk::Popover::new(),
@@ -1677,6 +1732,7 @@ impl SimpleComponent for App {
         let tab_scroller = model.tab_scroller.clone();
         let stack = model.stack.clone();
         let browser_paned = model.browser_paned.clone();
+        let sidebar_paned = model.sidebar_paned.clone();
         let toast_overlay = model.toast_overlay.clone();
         let browser_menu = model.browser_menu.clone();
         let primary_menu = model.primary_menu.clone();
@@ -1756,6 +1812,37 @@ impl SimpleComponent for App {
         // `pending_browser_restore` not yet filled), and a crash inside that
         // window would lose every browser flag.
         model.restore_or_fresh(&sender);
+        // A restart handed its window over: same size and state, and under
+        // niri the same workspace, column and width. niri only knows the
+        // window once it is mapped, so that part waits on a worker thread.
+        if let Some(handoff) = restart::handoff_file()
+            .and_then(|path| restart::take_handoff(&path, std::process::id()))
+        {
+            if handoff.width > 0 && handoff.height > 0 {
+                root.set_default_size(handoff.width, handoff.height);
+            }
+            if handoff.maximized {
+                root.maximize();
+            }
+            if handoff.fullscreen {
+                root.fullscreen();
+            }
+            if let (Some(place), Some(socket)) = (handoff.niri, restart::niri_socket()) {
+                std::thread::spawn(move || {
+                    let pid = std::process::id();
+                    if let Err(error) = restart::niri_restore(&socket, &place, pid, crate::APP_ID) {
+                        eprintln!("kabelsalat: window not put back: {error}");
+                    }
+                });
+            }
+        }
+        let input = sender.input_sender().clone();
+        gtk::glib::timeout_add_seconds_local(BINARY_TICK_SECS, move || {
+            match input.send(Msg::BinaryTick) {
+                Ok(()) => gtk::glib::ControlFlow::Continue,
+                Err(_) => gtk::glib::ControlFlow::Break,
+            }
+        });
         // Always on, unlike the browser poll: every tab has an age.
         let input = sender.input_sender().clone();
         gtk::glib::timeout_add_seconds_local(AGE_TICK_SECS, move || {
@@ -2000,8 +2087,8 @@ impl SimpleComponent for App {
                 }
                 return;
             }
-            // Runtime only, like the CDP messages: the front pane is not
-            // persisted, so this skips the save at the bottom.
+            // Like the CDP messages this skips the save at the bottom: the
+            // front pane rides the next regular save.
             Msg::PaneSelected(group_id, kind) => {
                 if self.attached_host != Some(group_id) {
                     return;
@@ -2099,6 +2186,15 @@ impl SimpleComponent for App {
                 self.resort_if_stale();
                 // The chips on the map carry the same ages.
                 self.refresh_overview_tabs();
+                return;
+            }
+            // One stat; writes nothing.
+            Msg::BinaryTick => {
+                self.restart_offered = self.binary_watch.observe(restart::current_fingerprint());
+                return;
+            }
+            Msg::Restart => {
+                self.restart();
                 return;
             }
             // Like the age tick: starting a retry writes nothing; its result
@@ -2524,6 +2620,7 @@ impl App {
             android: None,
             panes_visible: false,
             front_pane: PaneKind::Browser,
+            front_wanted: None,
             panes: PaneHost::new(&self.input, id),
             browser_split: state::DEFAULT_BROWSER_SPLIT,
             default_url: None,
@@ -2556,6 +2653,10 @@ impl App {
             self.persist(&saved);
         }
         self.sidebar_visible = saved.sidebar_visible;
+        self.sidebar_width = saved.sidebar_width;
+        if let Some(width) = saved.sidebar_width {
+            self.sidebar_paned.set_position(width);
+        }
         self.sidebar_order = saved.sidebar_order;
         // Kept whether or not any tab comes back: a queued kill belongs to a
         // host, not to a tab, and must survive until that host confirms it.
@@ -2613,6 +2714,7 @@ impl App {
                 // group at a time, in start_browser_maintenance().
                 panes_visible: group.browser_open,
                 front_pane: PaneKind::Browser,
+                front_wanted: group.android_front.then_some(PaneKind::Android),
                 panes: PaneHost::new(&self.input, group.id),
                 browser_split: group.browser_split,
                 default_url: group.default_url.clone(),
@@ -2798,6 +2900,7 @@ impl App {
                 host: g.host.clone(),
                 overview_root: g.overview_root.clone(),
                 overview_mode: g.overview_mode,
+                android_front: state::android_front_to_save(g.front_pane, g.front_wanted),
             })
             .collect();
         let tabs = self
@@ -2847,6 +2950,11 @@ impl App {
             sidebar_order: self.sidebar_order,
             pending_kills: self.pending_kills.clone(),
             android_owner: state::android_owner_desired(live_owner, pending_owner),
+            sidebar_width: state::sidebar_width_to_save(
+                self.sidebar_visible,
+                self.sidebar_paned.position(),
+                self.sidebar_width,
+            ),
         };
         self.persist(&state);
         // Same choke point as the save, so the CLI always sees what was last
@@ -6279,6 +6387,41 @@ impl App {
             let _ = input.send(msg);
         });
         dialog.present(Some(&self.window));
+    }
+
+    /// Restart into the binary on disk. Writes the handoff for the window,
+    /// then quits the ordinary way — `shutdown` saves the state and stops
+    /// the panes — and `run()` execs once the main loop has returned.
+    fn restart(&mut self) {
+        if restart::current_fingerprint().is_none() {
+            self.show_notice(
+                "Cannot restart: the kabelsalat binary is no longer where it was started from.",
+            );
+            return;
+        }
+        let pid = std::process::id();
+        // One short exchange on niri's socket, bounded by its timeout; the
+        // window is about to go away, so there is nothing to keep responsive.
+        let niri = restart::niri_socket().and_then(|socket| {
+            restart::niri_snapshot(&socket, pid, crate::APP_ID)
+                .map_err(|error| eprintln!("kabelsalat: niri placement not read: {error}"))
+                .ok()
+        });
+        let handoff = restart::Handoff {
+            pid,
+            width: self.window.width(),
+            height: self.window.height(),
+            maximized: self.window.is_maximized(),
+            fullscreen: self.window.is_fullscreen(),
+            niri,
+        };
+        if let Some(path) = restart::handoff_file()
+            && let Err(error) = restart::write_handoff(&path, &handoff)
+        {
+            eprintln!("kabelsalat: window handoff not written: {error}");
+        }
+        restart::request();
+        relm4::main_application().quit();
     }
 
     fn set_sidebar(&mut self, visible: bool) {

@@ -25,7 +25,7 @@ This file provides guidance to Claude Code when working with code in this reposi
 
 - `cargo build` needs system dev headers, not just Rust: GTK 4.18+, libadwaita 1.5+, VTE 0.82+ (Fedora: `gtk4-devel libadwaita-devel vte291-gtk4-devel`). A build failure in the `gtk4`/`vte4` sys crates usually means a missing header, not a code bug.
 - CI (`.github/workflows/ci.yml`, Fedora container) runs `cargo fmt --check`, `cargo clippy -D warnings` and `cargo test` on every push. Run them yourself before claiming work is done; where the GTK/VTE headers are missing locally, push and check the CI run instead.
-- Tests are unit tests in a `mod tests` at the end of each module: the pure modules (`src/state.rs`, `src/cli.rs`, `src/claude.rs`, `src/tmuxctl.rs`, `src/remote.rs`, `src/remote_worker.rs`, `src/autostart.rs`, `src/android.rs`, `src/browser.rs`, `src/control.rs`, `src/overview/{model,layout,tagger,issues}.rs`) and the pure helpers of `src/app.rs`; `src/overview/canvas.rs` has none. Single test: `cargo test <name>`.
+- Tests are unit tests in a `mod tests` at the end of each module: the pure modules (`src/state.rs`, `src/cli.rs`, `src/claude.rs`, `src/tmuxctl.rs`, `src/remote.rs`, `src/remote_worker.rs`, `src/autostart.rs`, `src/restart.rs`, `src/android.rs`, `src/browser.rs`, `src/control.rs`, `src/overview/{model,layout,tagger,issues}.rs`) and the pure helpers of `src/app.rs`; `src/overview/canvas.rs` has none. Single test: `cargo test <name>`.
 
 ## Architecture invariants
 
@@ -60,6 +60,13 @@ This file provides guidance to Claude Code when working with code in this reposi
   `src/app.rs`, which only installs their results (`Msg::OverviewLoaded`,
   `Msg::TaggerDone`) and creates the file monitors. A stale load result (the
   group's root or load token changed meanwhile) is dropped.
+- `src/restart.rs` is pure over the facts it is handed (the binary's
+  fingerprint, the text of niri's replies, a handoff file below a directory a
+  test passes in) plus thin runners for `stat`, niri's socket and `exec`. No
+  GTK. `src/app.rs` owns the timer, the button and the window calls;
+  `src/lib.rs` execs after the main loop has returned, so a restart always
+  goes through the ordinary `shutdown`. Nothing waits on niri on the GTK
+  thread after start-up: `niri_restore` runs on a worker thread.
 - `src/autostart.rs` is pure over the facts it is handed (unit text, status
   classification, dialog responses) plus thin `systemctl --user` runners;
   `src/resume.rs` is the `kabelsalat resume` glue and never writes
@@ -70,6 +77,7 @@ This file provides guidance to Claude Code when working with code in this reposi
 - State: `$XDG_STATE_HOME/kabelsalat/state.json` (fallback `~/.local/state`), written atomically.
 - Private tmux server socket: `$XDG_RUNTIME_DIR/kabelsalat/tmux.sock`, launched under `systemd-run --user --scope --collect`. Full logout survival additionally needs `loginctl enable-linger`.
 - Boot resume (opt-in, from the primary menu): `$XDG_CONFIG_HOME/systemd/user/kabelsalat-resume.service`, a oneshot running `kabelsalat resume`, which recreates the claude sessions of saved tabs on the tmux server without a GUI. Its state is read from the system (file, `is-enabled`, lingering), never persisted.
+- Restart offer: the binary's path and fingerprint are taken at start-up and compared every few seconds; a replacement that looked the same twice in a row shows the header-bar "Restart" button. The restart is an `exec` in place (same pid). The window's size, state and niri placement cross in `$XDG_RUNTIME_DIR/kabelsalat/restart.json`, written before the exec and read and removed once by the new process, which ignores a file written for another pid. The sidebar width and the front pane are in `state.json` (`sidebar_width`, `android_front`) and apply to every start.
 - Overview: a group's root and mode are in `state.json` (`overview_root`, `overview_mode`); the node files are the repository's own, documented in `skills/kabelsalat/overview-format.md`. Tagger config: `$XDG_CONFIG_HOME/kabelsalat/overview.json` (`tagger_command` argv, `roles`), missing file = defaults. Per-tab tags live on the tab's tmux session as `KABELSALAT_LINKS` (JSON: links, activity, topic) and `KABELSALAT_TAG_MARK` (`<uuid>:<offset>` or `title:<title>`); without tmux they are in memory only.
 
 ## Licensing
