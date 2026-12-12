@@ -162,6 +162,12 @@ const REMOTE_CLAUDE_SECS: u64 = 15;
 /// `ActivityArm`.
 const ACTIVITY_SETTLE_MS: u64 = 750;
 
+/// How many rows at the bottom of a terminal never count as output
+/// activity. Agents keep a status line there (model, context, clock) that
+/// repaints on a timer whether or not anything happened, which would keep
+/// every such tab at "now". See `watched_rows`.
+const ACTIVITY_STATUS_ROWS: i64 = 4;
+
 /// How long after an activity stamp the sidebar re-sorts. The stamps are
 /// written by VTE callbacks outside the message loop (per output chunk), so
 /// they are coalesced into one `Msg::Resort` per window rather than a
@@ -4940,10 +4946,13 @@ impl App {
         let last_activity = Rc::new(Cell::new(SystemTime::now()));
         // Capture phase and non-consuming: VTE still sees every key exactly
         // as before, byte-identical. Only Esc and Enter stamp — see
-        // `is_activity_key`.
+        // `is_activity_key`. A scroll key reopens the settle window of the
+        // output source instead, like the wheel below — see `is_scroll_key`.
+        let armed = Rc::new(ActivityArm::new());
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed({
+            let armed = armed.clone();
             let last = last_activity.clone();
             let pending = self.resort_pending.clone();
             let input = sender.input_sender().clone();
@@ -4951,6 +4960,8 @@ impl App {
                 if is_activity_key(key) {
                     last.set(SystemTime::now());
                     request_resort(&pending, &input);
+                } else if is_scroll_key(key) {
+                    arm_later(&armed, armed.scrolled());
                 }
                 gtk::glib::Propagation::Proceed
             }
@@ -4964,13 +4975,18 @@ impl App {
         // after a wall-clock window started here would have closed (every
         // restored tab would then be stamped "now" and its persisted age
         // lost). Known cost: a TUI that repaints while idle (spinner, clock)
-        // keeps its tab fresh.
+        // above its status rows keeps its tab fresh.
         // A change of the grid size is not activity either: tmux repaints
         // every pane on a resize (the window settling after launch, a tab
         // first shown, the sidebar toggled), which would stamp every tab at
         // once. It reopens the settle window instead.
-        let armed = Rc::new(ActivityArm::new());
+        // The bottom `ACTIVITY_STATUS_ROWS` rows do not count at all: a
+        // status line there repaints on a timer in every tab. The signal
+        // carries no region, so the text of the rows above is compared with
+        // its previous reading — on every emission, armed or not, so the
+        // baseline is always the screen as it last was.
         let grid = Cell::new((0, 0));
+        let watch = ScreenWatch::default();
         terminal.connect_contents_changed({
             let armed = armed.clone();
             let last = last_activity.clone();
@@ -4979,16 +4995,32 @@ impl App {
             move |terminal| {
                 let resized = grid.replace((terminal.row_count(), terminal.column_count()))
                     != (terminal.row_count(), terminal.column_count());
+                let changed = watch.changed(watched_text(terminal));
                 if let Some(generation) = armed.output() {
                     arm_later(&armed, generation);
                 } else if resized {
                     arm_later(&armed, armed.disarm());
-                } else if armed.is_armed() {
+                } else if changed && armed.is_armed() {
                     last.set(SystemTime::now());
                     request_resort(&pending, &input);
                 }
             }
         });
+
+        // The wheel is not activity: reading scrollback must not make a tab
+        // "now". There is no scroll event to ignore — the stamp would come
+        // from the repaint tmux sends in answer — so each notch reopens the
+        // settle window. Capture phase and non-consuming, like the keys.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        wheel.connect_scroll({
+            let armed = armed.clone();
+            move |_, _, _| {
+                arm_later(&armed, armed.scrolled());
+                gtk::glib::Propagation::Proceed
+            }
+        });
+        terminal.add_controller(wheel);
 
         #[allow(deprecated)] // successor termprop API needs VTE >= 0.78 feature gates
         terminal.connect_window_title_notify({
@@ -6539,6 +6571,16 @@ impl ActivityArm {
         self.disarm();
     }
 
+    /// The user scrolled: the wheel turned over the terminal, or a scroll
+    /// key was pressed (`is_scroll_key`). The answer is a repaint (tmux's
+    /// copy-mode scrollback, or the pane's program scrolling itself); that
+    /// repaint is the echo of the scroll, not activity, so the settle
+    /// window reopens and the caller `arm`s the returned
+    /// generation later.
+    fn scrolled(&self) -> u32 {
+        self.disarm()
+    }
+
     /// Output arrived. For the first output after spawn this opens the
     /// settle window and returns its generation for the caller to `arm`
     /// later; otherwise `None`, and `is_armed` says whether it counts.
@@ -6557,6 +6599,50 @@ impl ActivityArm {
             self.armed.set(true);
         }
     }
+}
+
+/// The rows whose text decides whether output is activity: the visible
+/// rows from `top` (the first one shown; non-zero only with scrollback above,
+/// i.e. without tmux) minus the bottom `ACTIVITY_STATUS_ROWS`. First and
+/// last row, both inclusive; `None` when the terminal is no taller than the
+/// status rows. Pure.
+fn watched_rows(top: i64, rows: i64) -> Option<(i64, i64)> {
+    let watched = rows - ACTIVITY_STATUS_ROWS;
+    (watched > 0).then(|| (top, top + watched - 1))
+}
+
+/// The last reading of a terminal's watched rows (`watched_rows`), which is
+/// what tells real output from a repaint of the status rows below them:
+/// `contents-changed` says only that something on the screen changed. Text
+/// only — a change of colour alone is not activity. Pure state; the reading
+/// itself is `watched_text`.
+#[derive(Debug, Default)]
+struct ScreenWatch {
+    seen: RefCell<Option<String>>,
+}
+
+impl ScreenWatch {
+    /// Record `text` as the current reading and say whether it differs from
+    /// the previous one. `None` is a terminal with nothing watched.
+    fn changed(&self, text: Option<String>) -> bool {
+        let before = self.seen.replace(text);
+        before != *self.seen.borrow()
+    }
+}
+
+/// The text of the terminal's watched rows, `None` when there are none. GTK
+/// glue for `ScreenWatch`.
+fn watched_text(terminal: &Terminal) -> Option<String> {
+    let top = terminal.vadjustment().map_or(0.0, |a| a.value()).floor() as i64;
+    let (first, last) = watched_rows(top, terminal.row_count())?;
+    let (text, _) = terminal.text_range_format(
+        vte4::Format::Text,
+        first as _,
+        0,
+        last as _,
+        terminal.column_count(),
+    );
+    Some(text.map(String::from).unwrap_or_default())
 }
 
 /// Arm `armed` for `generation` once `ACTIVITY_SETTLE_MS` have passed.
@@ -6580,6 +6666,25 @@ fn is_activity_key(key: gtk::gdk::Key) -> bool {
             | gtk::gdk::Key::Return
             | gtk::gdk::Key::KP_Enter
             | gtk::gdk::Key::ISO_Enter
+    )
+}
+
+/// Whether a key press scrolls what the pane shows: paging and line keys,
+/// which a pager, an agent's transcript view or the shell's history answer
+/// with a repaint. That repaint is the echo of reading, not activity, so the
+/// caller reopens the settle window (`ActivityArm::scrolled`) exactly as for
+/// the wheel. Typing keys are deliberately absent: their echo stays output.
+fn is_scroll_key(key: gtk::gdk::Key) -> bool {
+    matches!(
+        key,
+        gtk::gdk::Key::Page_Up
+            | gtk::gdk::Key::Page_Down
+            | gtk::gdk::Key::KP_Page_Up
+            | gtk::gdk::Key::KP_Page_Down
+            | gtk::gdk::Key::Up
+            | gtk::gdk::Key::Down
+            | gtk::gdk::Key::KP_Up
+            | gtk::gdk::Key::KP_Down
     )
 }
 
@@ -8545,6 +8650,34 @@ mod tests {
     }
 
     #[test]
+    fn activity_arm_wheel_scroll_reopens_the_settle_window() {
+        // The wheel goes to tmux, which repaints the pane (copy-mode
+        // scrollback, or the program's own scrolling): output that is the
+        // echo of the scroll, not activity.
+        let arm = ActivityArm::new();
+        arm.arm(arm.output().unwrap());
+        assert!(arm.is_armed());
+        let first = arm.scrolled();
+        assert!(!arm.is_armed(), "the scroll repaint must not count");
+        assert_eq!(arm.output(), None);
+        assert!(!arm.is_armed());
+        // Still scrolling: only the last notch's window arms.
+        let last = arm.scrolled();
+        arm.arm(first);
+        assert!(!arm.is_armed());
+        arm.arm(last);
+        assert!(arm.is_armed());
+    }
+
+    #[test]
+    fn activity_arm_wheel_scroll_before_attach_does_not_arm_ahead_of_it() {
+        let arm = ActivityArm::new();
+        let scroll = arm.scrolled();
+        arm.arm(scroll);
+        assert!(!arm.is_armed());
+    }
+
+    #[test]
     fn only_esc_and_enter_count_as_input_activity() {
         use gtk::gdk::Key;
         assert!(is_activity_key(Key::Escape));
@@ -8566,6 +8699,72 @@ mod tests {
         assert!(!is_activity_key(Key::Left));
         assert!(!is_activity_key(Key::Control_L));
         assert!(!is_activity_key(Key::Tab));
+    }
+
+    #[test]
+    fn the_bottom_status_rows_are_not_watched_for_activity() {
+        // 24 rows shown from the top: rows 0..=19 count, 20..=23 do not.
+        assert_eq!(watched_rows(0, 24), Some((0, 19)));
+        // With scrollback above (no tmux) the visible rows start lower.
+        assert_eq!(watched_rows(100, 24), Some((100, 119)));
+        assert_eq!(watched_rows(0, 5), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_terminal_of_only_status_rows_watches_nothing() {
+        assert_eq!(watched_rows(0, 4), None);
+        assert_eq!(watched_rows(0, 1), None);
+        assert_eq!(watched_rows(0, 0), None);
+    }
+
+    #[test]
+    fn screen_watch_reports_only_a_change_of_the_watched_text() {
+        let watch = ScreenWatch::default();
+        // The attach repaint is the baseline (the gate is deaf then anyway).
+        assert!(watch.changed(Some("$ make\n".into())));
+        // A status-line repaint leaves the watched rows as they were.
+        assert!(!watch.changed(Some("$ make\n".into())));
+        assert!(!watch.changed(Some("$ make\n".into())));
+        // Real output above the status rows.
+        assert!(watch.changed(Some("$ make\ncc main.c\n".into())));
+        assert!(!watch.changed(Some("$ make\ncc main.c\n".into())));
+    }
+
+    #[test]
+    fn screen_watch_with_nothing_watched_never_reports_a_change() {
+        let watch = ScreenWatch::default();
+        assert!(!watch.changed(None));
+        assert!(!watch.changed(None));
+    }
+
+    #[test]
+    fn paging_and_line_keys_are_scroll_keys() {
+        use gtk::gdk::Key;
+        for key in [
+            Key::Page_Up,
+            Key::Page_Down,
+            Key::KP_Page_Up,
+            Key::KP_Page_Down,
+            Key::Up,
+            Key::Down,
+            Key::KP_Up,
+            Key::KP_Down,
+        ] {
+            assert!(is_scroll_key(key), "{key:?}");
+            assert!(!is_activity_key(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn typing_and_submitting_keys_are_not_scroll_keys() {
+        use gtk::gdk::Key;
+        // Their echo and their result stay activity.
+        assert!(!is_scroll_key(Key::a));
+        assert!(!is_scroll_key(Key::space));
+        assert!(!is_scroll_key(Key::Return));
+        assert!(!is_scroll_key(Key::Escape));
+        assert!(!is_scroll_key(Key::Left));
+        assert!(!is_scroll_key(Key::Tab));
     }
 
     #[test]
