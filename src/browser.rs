@@ -1,8 +1,12 @@
 //! Per-group browser pane: a klamottenkiste `WaylandPane` plus the Chromium
-//! process hosted inside it, owned as one unit.
+//! process hosted inside it, owned as one unit, and the process and file work
+//! around it: stopping, orphan reaping, the start-up sweep and migration of
+//! the browser directories `crate::browsers` plans.
 //!
-//! Nothing else in the codebase touches `WaylandPane` or spawns a browser.
-//! Every fallible path returns `Result`; teardown never panics.
+//! Nothing else spawns a browser. The one `WaylandPane` that leaves this
+//! module is a stopping browser's pane (`BrowserParts::pane`), which `app.rs`
+//! keeps alive until its Chromium is gone and then closes.
+//! Every fallible path returns `Result`; stopping a browser never panics.
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -10,10 +14,16 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use klamottenkiste::WaylandPane;
 use relm4::gtk::prelude::WidgetExt;
+
+use crate::browsers::{
+    MetaRead, MigrationStep, OLD_ROOT, Scan, StartFacts, StartStep, SweepStep, TRASH_PREFIX,
+    browser_dir, profile_old_path, profile_path, read_meta, start_step, valid_old_name, write_meta,
+};
 
 /// A captured pane frame and why a capture failed. Re-exported so the rest of
 /// the app can name them without reaching into klamottenkiste itself.
@@ -21,14 +31,6 @@ pub use klamottenkiste::{CaptureError, CapturedFrame};
 
 /// Chromium binaries tried at spawn time, in order.
 pub const BROWSER_CANDIDATES: &[&str] = &["chromium", "chromium-browser", "google-chrome"];
-
-/// Directory under the state dir holding one profile per group *uuid*.
-///
-/// Group ids are reused (`max(id) + 1`), so a profile must never be keyed by
-/// id: a freshly created group could inherit a directory that is still queued
-/// for deletion. The per-group uuid from `state::SavedGroup` is stable and
-/// never reused, which makes that collision impossible.
-pub const PROFILES_SUBDIR: &str = "browsers";
 
 /// Sentinel Chromium looks for in a user-data-dir to decide whether this is a
 /// first run. Its presence — not its contents — is what matters.
@@ -61,30 +63,15 @@ const DEFAULT_PREFERENCES: &str = r#"{
 }
 "#;
 
-/// How long Chromium gets to exit after `SIGTERM` before it is `SIGKILL`ed.
+/// How long Chromium gets to exit after `SIGTERM` before its process group is
+/// `SIGKILL`ed: long enough to flush cookies and the session file.
 ///
-/// This is spent blocking on the GTK main thread, so it is deliberately short:
-/// long enough for Chromium to flush its session file and drop the profile's
-/// `SingletonLock`, short enough to be invisible in the UI.
-pub const TERM_GRACE: Duration = Duration::from_millis(300);
+/// Only ever waited out off the GTK thread ([`stop_in_background`]) or at app
+/// exit ([`stop_all_at_exit`]), where the window is closing anyway.
+pub const BROWSER_STOP_GRACE: Duration = Duration::from_secs(3);
 
-/// Poll interval while waiting out [`TERM_GRACE`].
+/// Poll interval while waiting out a grace period.
 const TERM_POLL: Duration = Duration::from_millis(5);
-
-/// Prefix of the temporary name a profile is renamed to before it is deleted
-/// in the background. Never equals a group uuid, so the startup sweep treats
-/// leftovers as stale and finishes the job.
-pub const TRASH_PREFIX: &str = ".trash-";
-
-/// What happens to the profile directory when a [`Browser`] is torn down.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ProfileDisposition {
-    /// Deliberate close: the profile is garbage, delete it.
-    Remove,
-    /// Unexpected death or app exit: keep it so the next launch restores the
-    /// session, cookies and logins.
-    Keep,
-}
 
 /// Everything that can go wrong bringing a browser up.
 #[derive(Debug)]
@@ -95,6 +82,18 @@ pub enum BrowserError {
     NoBinary,
     /// The profile directory could not be created.
     Profile(std::io::Error),
+    /// A migration rename still owed for this browser, `old` to `target`,
+    /// failed; it was not started, so its old profile is not cut off by a
+    /// fresh one.
+    Migration {
+        old: PathBuf,
+        target: PathBuf,
+        error: std::io::Error,
+    },
+    /// The browser directory (the path) holds `profile.old` without
+    /// `profile/`, and renaming it back failed; the browser was not started,
+    /// so no fresh profile is made next to the set-aside one.
+    Restore(PathBuf, std::io::Error),
     /// `Command::spawn` failed.
     Spawn(std::io::Error),
 }
@@ -116,6 +115,16 @@ impl fmt::Display for BrowserError {
                     "The browser profile directory could not be created: {err}"
                 )
             }
+            Self::Migration { old, target, error } => f.write_str(
+                &crate::browsers::migration_failure_text(old, target, &error.to_string()),
+            ),
+            Self::Restore(dir, err) => write!(
+                f,
+                "The browser's profile in {} was set aside as profile.old and \
+                 could not be put back: {err}. Nothing was deleted, and the browser \
+                 was not started.",
+                dir.display()
+            ),
             Self::Spawn(err) => write!(f, "Chromium could not be started: {err}"),
         }
     }
@@ -230,39 +239,57 @@ pub fn normalize_default_url(input: &str) -> Result<Option<String>, DefaultUrlEr
 }
 
 /// A live browser: the pane widget, the Chromium process, and its profile dir.
+///
+/// The only way to stop one is [`Browser::into_parts`], whose parts go to
+/// [`stop_in_background`], [`reap_dead`] or [`stop_all_at_exit`]. Dropping a
+/// `Browser` whole is a bug path: `Drop` kills it at once ([`kill_now`]) and
+/// deletes nothing.
+///
+/// Every field added here must also be read out in [`Browser::into_parts`]:
+/// that function bypasses `Drop`, so a field it skips is leaked.
 pub struct Browser {
     pane: WaylandPane,
     child: Child,
     profile: PathBuf,
-    /// CDP endpoint, once discovery has read `DevToolsActivePort`. Runtime
-    /// state only; `None` until discovery completes, and forever if it fails.
-    cdp: Option<CdpEndpoint>,
-    /// Set once the child has been killed and reaped, so `Drop` does not retry.
-    torn_down: bool,
-    /// Decided by the first [`Browser::teardown`] call; `Drop` obeys it.
-    /// Defaults to `Remove` for a browser that is dropped without one.
-    disposition: ProfileDisposition,
-    /// Set once the profile has been handed to the removal worker, so `Drop`
-    /// does not queue it a second time.
-    profile_handled: bool,
+    /// The registry `spawn` put the child's pid in; `Drop` takes it out.
+    pids: LivePids,
+    /// The candidate name of the binary this incarnation runs.
+    binary: String,
+}
+
+/// A [`Browser`] taken apart to be stopped: the pane must outlive the process
+/// (closing it first would crash Chromium instead of letting it exit cleanly),
+/// so the caller closes it only once `child` is gone.
+pub struct BrowserParts {
+    pub pane: WaylandPane,
+    pub child: Child,
 }
 
 impl Browser {
     /// Create a pane, then launch Chromium into its Wayland socket.
     ///
-    /// `state_dir` is the kabelsalat state directory; the profile lives at
-    /// `<state_dir>/browsers/<group_uuid>`. On any failure the pane is torn
-    /// down before returning, so no blank pane is ever left behind, and a
-    /// profile directory this call created is rolled back.
+    /// `profile` is Chromium's `--user-data-dir`, a browser directory's
+    /// `profile/` (see [`spawn_existing`]); it is created with mode 0700 if
+    /// missing. On any failure the pane is torn down before returning, so no
+    /// blank pane is ever left behind, and a profile directory this call
+    /// created is rolled back.
     ///
     /// `default_url` is the group's configured start page. It is used only for a
     /// launch into a profile this call creates, and an unusable value is dropped
     /// rather than turned into an error: a bad default URL costs a start page,
     /// never a browser.
+    ///
+    /// The child's pid goes into `pids` until it is reaped.
+    ///
+    /// `port` is the remote-debugging port to ask for; `None` lets Chromium
+    /// pick one. `binary` is the candidate name the browser is pinned to
+    /// ([`resolve_pinned_in`]); [`Browser::binary`] reports the one used.
     pub fn spawn(
-        group_uuid: &str,
-        state_dir: &Path,
+        profile: &Path,
         default_url: Option<&str>,
+        pids: &LivePids,
+        port: Option<u16>,
+        binary: Option<&str>,
     ) -> Result<Self, BrowserError> {
         let pane = WaylandPane::new();
         // `wayland_socket() == None` is the startup-failure signal; the message
@@ -278,19 +305,19 @@ impl Browser {
             }
         };
 
-        let binary = match resolve_binary() {
-            Some(binary) => binary,
+        let (binary_name, binary) = match resolve_pinned(binary) {
+            Some(found) => found,
             None => {
                 pane.close();
                 return Err(BrowserError::NoBinary);
             }
         };
 
-        let profile = profile_dir(state_dir, group_uuid);
+        let profile = profile.to_path_buf();
         // Remember whether the directory was already there, so a later failure
         // only rolls back a directory *this* call created.
         let profile_existed = profile.is_dir();
-        if let Err(err) = std::fs::create_dir_all(&profile) {
+        if let Err(err) = create_profile_dir(&profile) {
             pane.close();
             return Err(BrowserError::Profile(err));
         }
@@ -312,14 +339,15 @@ impl Browser {
             // the user wanted, not on a welcome flow.
             .arg("--no-first-run")
             .arg("--no-default-browser-check")
-            // Teardown gives Chromium `TERM_GRACE` and then kills it, so it usually
-            // records an unclean exit and offers to restore pages on the next start.
-            // That prompt is an artefact of how this app stops it, not something the
-            // user did — and `--restore-last-session` already brings the tabs back.
+            // A stop gives Chromium `BROWSER_STOP_GRACE` and then kills it, and a death
+            // or a crash of this app ends it uncleanly, so it can record an unclean exit
+            // and offer to restore pages on the next start. That prompt is an artefact
+            // of how this app stops it, not something the user did — and
+            // `--restore-last-session` already brings the tabs back.
             .arg("--hide-crash-restore-bubble")
             // Port 0: Chromium binds a free port and writes it (plus the
             // browser websocket path) to <profile>/DevToolsActivePort.
-            .arg("--remote-debugging-port=0")
+            .arg(debugging_port_arg(port))
             .env("WAYLAND_DISPLAY", &socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -337,7 +365,7 @@ impl Browser {
         // Chromium is a process *tree* (zygote, GPU process, one renderer per
         // tab). Signalling the direct pid alone leaves those behind, so the
         // whole tree gets its own process group and is signalled with
-        // `killpg` at teardown.
+        // `killpg` when it is stopped.
         isolate_process_group(&mut command);
 
         // The file outlives the process that wrote it, so a stale copy cannot
@@ -358,6 +386,7 @@ impl Browser {
             }
         };
 
+        pids.insert(child.id());
         pane.set_hexpand(true);
         pane.set_vexpand(true);
 
@@ -365,11 +394,34 @@ impl Browser {
             pane,
             child,
             profile,
-            cdp: None,
-            torn_down: false,
-            disposition: ProfileDisposition::Remove,
-            profile_handled: false,
+            pids: pids.clone(),
+            binary: binary_name,
         })
+    }
+
+    /// The candidate name of the Chromium binary actually used.
+    pub fn binary(&self) -> &str {
+        &self.binary
+    }
+
+    /// Take the browser apart without stopping anything: the caller now owns
+    /// the process and the pane and must stop the one before closing the other.
+    pub fn into_parts(self) -> BrowserParts {
+        let this = std::mem::ManuallyDrop::new(self);
+        // SAFETY: `this` is never used again and its `Drop` never runs, so
+        // every field is read out exactly once; the fields not handed on are
+        // dropped here, so nothing leaks.
+        let (pane, child, profile, pids, binary) = unsafe {
+            (
+                std::ptr::read(&this.pane),
+                std::ptr::read(&this.child),
+                std::ptr::read(&this.profile),
+                std::ptr::read(&this.pids),
+                std::ptr::read(&this.binary),
+            )
+        };
+        drop((profile, pids, binary));
+        BrowserParts { pane, child }
     }
 
     /// The widget to parent into the layout.
@@ -402,98 +454,12 @@ impl Browser {
     /// klamottenkiste cannot report this (`is_running()` describes the
     /// compositor only), so the caller polls this on a timer.
     pub fn has_exited(&mut self) -> Result<bool, std::io::Error> {
-        if self.torn_down {
-            return Ok(true);
-        }
         Ok(self.child.try_wait()?.is_some())
     }
 
     /// The profile directory backing this browser.
     pub fn profile(&self) -> &Path {
         &self.profile
-    }
-
-    /// Record the discovered CDP endpoint.
-    pub fn set_cdp(&mut self, endpoint: CdpEndpoint) {
-        self.cdp = Some(endpoint);
-    }
-
-    /// The endpoint's HTTP URL, if discovery has completed.
-    pub fn cdp_url(&self) -> Option<String> {
-        self.cdp.as_ref().map(CdpEndpoint::url)
-    }
-
-    /// Terminate Chromium, close the pane, and dispose of the profile as asked.
-    /// Idempotent, and the first call decides the disposition `Drop` obeys.
-    ///
-    /// Order matters and is guaranteed: the child is asked to exit (`SIGTERM`,
-    /// then `SIGKILL` after [`TERM_GRACE`]) and reaped *before* the pane — i.e.
-    /// the compositor it renders into — is closed.
-    ///
-    /// With [`ProfileDisposition::Remove`] the profile directory is renamed out
-    /// of the way immediately and deleted on a worker thread, so no multi-
-    /// hundred-megabyte `remove_dir_all` runs on the GTK main thread.
-    pub fn teardown(&mut self, disposition: ProfileDisposition) {
-        if !self.torn_down {
-            self.torn_down = true;
-            self.disposition = disposition;
-            terminate_child(&mut self.child, TERM_GRACE);
-        }
-        // `close()` is idempotent and infallible upstream.
-        self.pane.close();
-        if self.disposition == ProfileDisposition::Remove && !self.profile_handled {
-            self.profile_handled = true;
-            remove_profile_in_background(&self.profile);
-        }
-    }
-
-    /// Terminate Chromium and close the pane, but keep the profile directory so
-    /// the next start can restore the session. For app exit, where the group
-    /// still exists and its browser is meant to come back, and for an
-    /// unexpected Chromium death, where wiping the profile would lose the
-    /// user's cookies, logins and tabs.
-    pub fn detach(&mut self) {
-        self.teardown(ProfileDisposition::Keep);
-    }
-}
-
-/// Tear down MANY browsers against ONE shared grace period.
-///
-/// Serial teardown costs `n * grace` of frozen UI at app exit. This signals
-/// every child with `SIGTERM` first, then polls all of them against a single
-/// overall deadline, and only `SIGKILL`s whatever is still alive when it
-/// expires — so the whole shutdown costs at most `grace`, no matter how many
-/// browsers there are. Every child is always reaped.
-///
-/// The teardown order is preserved: all children are dead and reaped before
-/// any pane is closed. Browsers already torn down are skipped (and their pane
-/// close / profile disposal re-run idempotently).
-pub fn shutdown_all<'a, I>(browsers: I, grace: Duration, disposition: ProfileDisposition)
-where
-    I: IntoIterator<Item = &'a mut Browser>,
-{
-    let mut all: Vec<&mut Browser> = browsers.into_iter().collect();
-
-    // Phase 1: mark, then kill every still-running child against one deadline.
-    let mut children: Vec<&mut Child> = Vec::new();
-    for browser in &mut all {
-        if browser.torn_down {
-            continue;
-        }
-        browser.torn_down = true;
-        browser.disposition = disposition;
-        children.push(&mut browser.child);
-    }
-    terminate_children(&mut children, grace);
-    drop(children);
-
-    // Phase 2: only now the compositors go away, and the profiles are disposed.
-    for browser in &mut all {
-        browser.pane.close();
-        if browser.disposition == ProfileDisposition::Remove && !browser.profile_handled {
-            browser.profile_handled = true;
-            remove_profile_in_background(&browser.profile);
-        }
     }
 }
 
@@ -516,8 +482,12 @@ pub fn isolate_process_group(command: &mut Command) -> &mut Command {
 /// Send `signal` to `pid`'s whole process group, falling back to the single
 /// process if there is no such group.
 ///
-/// `pid` must still be an unreaped child of ours: it is a group leader (see
-/// [`isolate_process_group`]), so its pgid equals its pid. A child that was
+/// The caller must know that `pid` still names the process it means, since
+/// the fallback `kill` reaches a bare pid. Two kinds of caller do: for an
+/// unreaped child of ours, which cannot have been recycled, and which is a
+/// group leader (see [`isolate_process_group`]) so its pgid equals its pid;
+/// and `reap_orphans_in`, for an orphan that is *not* our child, whose argv
+/// `lock_owner` checked against the profile just before. A process that was
 /// *not* spawned into its own group has no group of that id, `killpg` fails
 /// with `ESRCH`, and the fallback `kill` reaches it directly. Every error —
 /// `ESRCH` above all — is deliberately ignored: nothing to signal is success.
@@ -526,9 +496,11 @@ fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
     if pid <= 0 {
         return;
     }
-    // SAFETY: `killpg`/`kill` on the group of our own not-yet-reaped child.
-    // The pid cannot have been recycled because we have not waited on it.
-    // Both return `-1`/`ESRCH` rather than doing anything when the target is
+    // SAFETY: `killpg`/`kill` take plain integers and touch no memory of
+    // ours. That `pid` is still the intended process is the caller's
+    // guarantee (see above): an unreaped child of ours cannot be recycled,
+    // and an orphan's argv was checked by `lock_owner` just before. Both
+    // return `-1`/`ESRCH` rather than doing anything when the target is
     // already gone, which is why the return value is discarded.
     let sent = unsafe { libc::killpg(pid, signal) };
     if sent != 0 {
@@ -546,7 +518,9 @@ fn signal_group(pid: libc::pid_t, signal: libc::c_int) {
 /// which does. Only `killpg` is used: the leader's pid is already reaped, so
 /// signalling it directly could in principle reach a recycled pid, whereas a
 /// process *group* with that id only exists while a member of the original
-/// group is still alive.
+/// group is still alive. For the same reason it is the escalation used on
+/// pids that may already have been reaped by someone else
+/// ([`stop_all_at_exit`], [`reap_orphans`]).
 #[cfg(unix)]
 fn kill_group_remnants(pid: libc::pid_t) {
     if pid <= 0 {
@@ -637,11 +611,14 @@ pub fn terminate_children(children: &mut [&mut Child], grace: Duration) {
 }
 
 impl Drop for Browser {
+    /// Only reached when a `Browser` is dropped without [`Browser::into_parts`]
+    /// — a bug or a panic path. Never blocks and deletes nothing.
     fn drop(&mut self) {
-        // A browser dropped without an explicit teardown belongs to a group
-        // that is gone for good, so its profile is garbage.
-        let disposition = self.disposition;
-        self.teardown(disposition);
+        eprintln!(
+            "kabelsalat: browser for {} dropped without a stop; killing it",
+            self.profile.display()
+        );
+        kill_now(&mut self.child, &self.pids);
     }
 }
 
@@ -695,60 +672,398 @@ pub fn terminate_child(child: &mut Child, grace: Duration) {
     kill_group_remnants(pid);
 }
 
-/// Get `profile` out of the way now and delete it on a worker thread.
+/// The pids of the browser children still to be stopped. `spawn` inserts the
+/// pid (= the process group id). It is removed once the child is reaped or —
+/// in [`kill_now`] — once it is `SIGKILL`ed and either reaped or left an
+/// unreaped zombie, which pins the pid. Removal can lag the reap, so a pid in
+/// here may already be reaped and recycled: signal it only via `killpg`, whose
+/// group id stays allocated while any member of the original group lives.
+#[derive(Clone, Default, Debug)]
+pub struct LivePids(Arc<Mutex<HashSet<u32>>>);
+
+impl LivePids {
+    /// The set, recovering a poisoned lock instead of panicking: the set of
+    /// pids stays meaningful whatever a panicking holder was doing.
+    fn set(&self) -> std::sync::MutexGuard<'_, HashSet<u32>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn insert(&self, pid: u32) {
+        self.set().insert(pid);
+    }
+
+    pub fn remove(&self, pid: u32) {
+        self.set().remove(&pid);
+    }
+
+    pub fn snapshot(&self) -> Vec<u32> {
+        self.set().iter().copied().collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.set().is_empty()
+    }
+}
+
+/// Stop a browser's Chromium off the calling thread: a worker
+/// (`kabelsalat-browser-stop`) runs [`terminate_child`] with
+/// [`BROWSER_STOP_GRACE`], removes the pid from `pids` and then calls
+/// `done`. Nothing is deleted here: a browser directory goes by its model's
+/// `RemoveDir`.
+///
+/// If the thread cannot be spawned, the stop happens here without any grace
+/// (`stop_without_thread`); the caller is never blocked by a wait.
+pub fn stop_in_background(child: Child, pids: LivePids, done: impl FnOnce() + Send + 'static) {
+    stop_in_background_with(child, pids, BROWSER_STOP_GRACE, done);
+}
+
+/// Everything a stop worker owns.
+struct StopJob<F> {
+    child: Child,
+    pids: LivePids,
+    done: F,
+}
+
+/// [`stop_in_background`] with the grace as a parameter, so tests need not
+/// sit out [`BROWSER_STOP_GRACE`].
+fn stop_in_background_with<F>(child: Child, pids: LivePids, grace: Duration, done: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    // `Builder::spawn` drops its closure on failure, and the child with it.
+    // The job therefore sits in a shared slot, so the fallback below can take
+    // it back.
+    let slot = Arc::new(Mutex::new(Some(StopJob { child, pids, done })));
+    let worker_slot = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("kabelsalat-browser-stop".to_string())
+        .spawn(move || {
+            let job = worker_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(mut job) = job {
+                stop_and_forget(&mut job.child, &job.pids, grace);
+                (job.done)();
+            }
+        });
+    if let Err(err) = spawned {
+        eprintln!("kabelsalat: could not start the browser stop thread ({err}); killing it now");
+        let job = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(job) = job {
+            stop_without_thread(job.child, &job.pids, job.done);
+        }
+    }
+}
+
+/// The fallback when no stop worker can be spawned: [`terminate_child`] with a
+/// zero grace — `SIGTERM` the group, then at once `SIGKILL` it and reap the
+/// child (a blocking `wait`, but only on a child already killed) — then drop
+/// the pid and call `done`. Waits out no grace, so it is fit for the GTK
+/// thread.
+fn stop_without_thread<F: FnOnce()>(mut child: Child, pids: &LivePids, done: F) {
+    stop_and_forget(&mut child, pids, Duration::ZERO);
+    done();
+}
+
+/// Terminate and reap `child` within `grace`, then drop its pid from `pids`:
+/// in that order, so the pid leaves the registry only once reaped.
+fn stop_and_forget(child: &mut Child, pids: &LivePids, grace: Duration) {
+    let pid = child.id();
+    terminate_child(child, grace);
+    pids.remove(pid);
+}
+
+/// A browser whose leader has already exited: reap it and `SIGKILL` what is
+/// left of its process group (`terminate_child` with a zero grace, which does
+/// not block), then drop the pid from `pids`.
+pub fn reap_dead(mut child: Child, pids: &LivePids) {
+    let pid = child.id();
+    terminate_child(&mut child, Duration::ZERO);
+    pids.remove(pid);
+}
+
+/// The never-blocking stop for `Drop`: `SIGKILL` the group, `try_wait` once,
+/// drop the pid from `pids`. Deletes nothing.
+///
+/// The pid is removed even when `try_wait` returns `Ok(None)` (the kill has
+/// not landed yet): the child is then left an unreaped zombie of ours, which
+/// keeps the pid from being reused, so the registry has nothing to guard.
+///
+/// The group gets `killpg` only (`kill_group_remnants`), never a bare
+/// `kill(pid)`: a poll may have reaped the child already, and its pid may
+/// since belong to someone else. The child itself gets `Child::kill`, which
+/// does nothing once std has reaped it.
+pub fn kill_now(child: &mut Child, pids: &LivePids) {
+    let pid = child.id();
+    #[cfg(unix)]
+    kill_group_remnants(pid as libc::pid_t);
+    let _ = child.kill();
+    let _ = child.try_wait();
+    pids.remove(pid);
+}
+
+/// App exit, the one place that blocks: `SIGTERM` `children` and wait for them
+/// against one shared deadline ([`terminate_children`]), then wait until
+/// `pids` is empty or that same deadline has passed — which covers children a
+/// stop worker still holds — and `SIGKILL` the groups left in it.
+pub fn stop_all_at_exit(mut children: Vec<Child>, pids: &LivePids, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    let ids: Vec<u32> = children.iter().map(Child::id).collect();
+    {
+        let mut refs: Vec<&mut Child> = children.iter_mut().collect();
+        terminate_children(&mut refs, grace);
+    }
+    for id in ids {
+        pids.remove(id);
+    }
+    while !pids.is_empty() && Instant::now() < deadline {
+        std::thread::sleep(TERM_POLL);
+    }
+    // A registered pid may already be reaped — a worker reaps inside
+    // `terminate_child` and only then removes it, and this is a snapshot — so
+    // the bare pid may have been recycled. Its process *group* cannot: every
+    // registered pid led its own group, and a group id stays allocated while
+    // any member lives. Hence `killpg` only, never a bare `kill`.
+    #[cfg(unix)]
+    for pid in pids.snapshot() {
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            kill_group_remnants(pid);
+        }
+    }
+}
+
+/// End the Chromiums a previous app instance left running on `profiles`.
+///
+/// Each entry is a profile directory and the paths that count as its
+/// `--user-data-dir`. The owner named by `<profile>/SingletonLock` is ended if
+/// [`crate::browsers::lock_owner`] says it is ours: `SIGTERM` to every owner's
+/// process group, one shared `grace` for them to go, then `SIGKILL` to every
+/// owner's process group, alive or not, since an owner that exited on
+/// `SIGTERM` can leave helpers behind. Blocks up to `grace`; call it off the
+/// GTK thread.
+pub fn reap_orphans(profiles: &[(PathBuf, Vec<PathBuf>)], grace: Duration) {
+    #[cfg(unix)]
+    {
+        let Some(hostname) = hostname() else {
+            eprintln!("kabelsalat: no hostname; not looking for orphaned browsers");
+            return;
+        };
+        reap_orphans_in(profiles, &hostname, Path::new("/proc"), grace);
+    }
+    #[cfg(not(unix))]
+    let _ = (profiles, grace);
+}
+
+/// The [`reap_orphans`] input for the start-up `scan` of `state_dir`, trash
+/// aside. Per browser directory with a `profile/`: that profile, with itself
+/// and, for a migrated browser, `browsers/<migrated_from>` (the path a
+/// Chromium started before the migration still names) as the
+/// `--user-data-dir`s that count. Per migrated browser without `profile/`
+/// whose `browsers/<migrated_from>` is still in the scan (its migration
+/// rename is owed): that old directory, with itself as the only path. Pure.
+pub fn orphan_candidates(state_dir: &Path, scan: &Scan) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let live = scan
+        .browsers
+        .iter()
+        .filter(|entry| !entry.name.starts_with(TRASH_PREFIX));
+    let mut out = Vec::new();
+    for entry in live {
+        let old = match &entry.meta {
+            MetaRead::Ok(meta) => valid_old_name(meta.migrated_from.as_deref()),
+            MetaRead::Missing | MetaRead::Unreadable(_) => None,
+        };
+        let old_path = old.map(|old| state_dir.join(OLD_ROOT).join(old));
+        if entry.children.iter().any(|c| c == PROFILE_CHILD) {
+            let profile = profile_path(&browser_dir(state_dir, &entry.name));
+            let mut paths = vec![profile.clone()];
+            paths.extend(old_path);
+            out.push((profile, paths));
+        } else if let (Some(old), Some(path)) = (old, old_path)
+            && scan.old.iter().any(|name| name == old)
+        {
+            // Migration still owes this browser its profile: a Chromium
+            // started before it holds `browsers/<old>`, and the rename must
+            // not move the profile out from under it.
+            out.push((path.clone(), vec![path]));
+        }
+    }
+    out
+}
+
+/// The name of a browser directory's profile child, as [`profile_path`]
+/// spells it.
+const PROFILE_CHILD: &str = "profile";
+
+/// This machine's hostname, as Chromium writes it into `SingletonLock`.
+#[cfg(unix)]
+fn hostname() -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: `gethostname` writes at most `buf.len()` bytes into `buf`.
+    let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    String::from_utf8(buf[..end].to_vec()).ok()
+}
+
+/// [`reap_orphans`] over a given `hostname` and `/proc`, for tests.
+#[cfg(unix)]
+fn reap_orphans_in(
+    profiles: &[(PathBuf, Vec<PathBuf>)],
+    hostname: &str,
+    proc_root: &Path,
+    grace: Duration,
+) {
+    let mut owners: Vec<u32> = Vec::new();
+    for (dir, paths) in profiles {
+        let Ok(target) = std::fs::read_link(dir.join("SingletonLock")) else {
+            continue;
+        };
+        let Some(target) = target.to_str() else {
+            continue;
+        };
+        let paths: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+        if let Some(pid) = crate::browsers::lock_owner(target, hostname, proc_root, &paths)
+            && !owners.contains(&pid)
+        {
+            owners.push(pid);
+        }
+    }
+    // Never ourselves, nor anything a pid_t cannot name.
+    let own = std::process::id();
+    let owners: Vec<libc::pid_t> = owners
+        .into_iter()
+        .filter(|pid| *pid != own)
+        .filter_map(|pid| libc::pid_t::try_from(pid).ok())
+        .filter(|pid| *pid > 1)
+        .collect();
+    if owners.is_empty() {
+        return;
+    }
+    // `lock_owner` checked each pid's argv just now. These are not our
+    // children (their parent died), so a zombie is reaped by whoever adopted
+    // them and counts as gone.
+    for pid in &owners {
+        signal_group(*pid, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + grace;
+    let alive = |pid: &libc::pid_t| proc_alive(proc_root, *pid as u32);
+    while owners.iter().any(alive) && Instant::now() < deadline {
+        std::thread::sleep(TERM_POLL);
+    }
+    // Every owner's group, alive or not: an owner that exited on SIGTERM can
+    // leave helpers behind. `killpg` only — an exited owner's pid may have
+    // been recycled, its group id not while a member lives.
+    for pid in &owners {
+        kill_group_remnants(*pid);
+    }
+}
+
+/// Whether `<proc_root>/<pid>` is a running process: missing, unreadable, a
+/// zombie (`Z`) or dead (`X`) all count as not alive.
+#[cfg(unix)]
+fn proc_alive(proc_root: &Path, pid: u32) -> bool {
+    let Ok(stat) = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")) else {
+        return false;
+    };
+    // `pid (comm) state ...`: comm may hold spaces and parentheses, so the
+    // state follows the *last* `)`.
+    match stat
+        .rsplit_once(')')
+        .and_then(|(_, rest)| rest.trim_start().chars().next())
+    {
+        Some('Z' | 'X') | None => false,
+        Some(_) => true,
+    }
+}
+
+/// What [`remove_dir_in_background`] did with a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Removal {
+    /// Moved aside; a worker deletes it (or, without a thread, the next
+    /// start's sweep).
+    Started,
+    /// There was nothing at that path.
+    Missing,
+    /// It could not be moved aside and stays where it is, undeleted.
+    Failed(String),
+}
+
+/// Get the browser directory `dir` out of the way now and delete it on a
+/// worker thread; says whether it was moved aside.
 ///
 /// The rename is a cheap directory operation, so the main thread never walks
 /// the profile's thousands of files. It is also the *only* thing that makes
 /// background deletion safe: once renamed, the worker owns a path nobody else
 /// can ever ask for again.
 ///
-/// If the profile cannot be moved aside, nothing is deleted here. Deleting it
-/// under its original name would race a browser that re-occupies exactly that
-/// path (the caller has already released the group's browser slot, so an
-/// immediate re-spawn is legal). Leaving it costs one stale directory until
-/// the next [`sweep_profiles`], which removes it because no live group uuid
-/// claims it — strictly better than deleting a live profile underneath a
-/// running Chromium.
-pub fn remove_profile_in_background(profile: &Path) {
-    let Some(target) = move_profile_aside(profile) else {
-        return;
+/// If the directory cannot be moved aside, nothing is deleted here
+/// ([`Removal::Failed`]). Deleting it under its original name would race a
+/// browser that re-occupies exactly that path (the caller has already
+/// released the group's browser slot, so an immediate re-spawn is legal).
+/// Leaving it costs a directory that stays on disk — strictly better than
+/// deleting a live profile underneath a running Chromium; the caller tells
+/// the user where that matters.
+pub fn remove_dir_in_background(dir: &Path) -> Removal {
+    let target = match move_aside(dir) {
+        Ok(Some(target)) => target,
+        Ok(None) => return Removal::Missing,
+        Err(err) => {
+            eprintln!(
+                "kabelsalat: could not move browser directory {} aside ({err}); \
+                 leaving it in place",
+                dir.display()
+            );
+            return Removal::Failed(err.to_string());
+        }
     };
     let spawned = std::thread::Builder::new()
         .name("kabelsalat-profile-rm".to_string())
         .spawn(move || {
             if let Err(err) = remove_profile(&target) {
                 eprintln!(
-                    "kabelsalat: could not remove browser profile {}: {err}",
+                    "kabelsalat: could not remove browser directory {}: {err}",
                     target.display()
                 );
             }
         });
     if spawned.is_err() {
-        // Out of threads: the startup sweep will get it next time.
-        eprintln!("kabelsalat: could not start the browser profile removal thread");
+        // Out of threads: the trash is the start-up sweep's next time.
+        eprintln!("kabelsalat: could not start the browser directory removal thread");
     }
+    Removal::Started
 }
 
 /// Rename `profile` to a sibling trash name so it can be deleted safely in the
 /// background. `None` means the profile is still sitting at its original path
-/// and MUST NOT be deleted by anyone but the startup sweep.
+/// and MUST NOT be deleted.
 ///
 /// A profile that does not exist at all is nothing to move and nothing to
 /// delete, so that is `None` too.
 pub fn move_profile_aside(profile: &Path) -> Option<PathBuf> {
-    let trash = trash_path(profile)?;
-    match std::fs::rename(profile, &trash) {
-        Ok(()) => Some(trash),
+    match move_aside(profile) {
+        Ok(moved) => moved,
         Err(err) => {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                eprintln!(
-                    "kabelsalat: could not move browser profile {} aside ({err}); \
-                     leaving it for the next startup sweep",
-                    profile.display()
-                );
-            }
+            eprintln!(
+                "kabelsalat: could not move browser profile {} aside ({err}); \
+                 leaving it in place",
+                profile.display()
+            );
             None
         }
+    }
+}
+
+/// Rename `path` to its [`trash_path`]: `Ok(Some(trash))`, `Ok(None)` when
+/// there is nothing at `path`, an error when it stays where it is.
+fn move_aside(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    let trash = trash_path(path).ok_or_else(|| std::io::Error::other("no file name"))?;
+    match std::fs::rename(path, &trash) {
+        Ok(()) => Ok(Some(trash)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -774,35 +1089,367 @@ pub fn remove_profile(profile: &Path) -> std::io::Result<()> {
     }
 }
 
-/// `<state_dir>/browsers/<group_uuid>` — pure path derivation.
+/// `create_dir_all` with mode 0700 for every directory it creates: a
+/// browser's profile holds its cookies.
+fn create_profile_dir(profile: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder.create(profile)
+}
+
+/// Start the existing browser `uuid`: `spawn` gets its `profile/`, after
+/// what [`start_step`] decides: a `profile.old` without `profile/` is
+/// renamed back first, else a migration rename still owed runs first. If
+/// that rename fails, [`BrowserError::Restore`] or
+/// [`BrowserError::Migration`] is returned without spawning, and nothing is
+/// deleted, so neither the set-aside profile nor the old one is cut off by a
+/// fresh one. A failed spawn keeps the directory.
+pub fn spawn_existing<T>(
+    state_dir: &Path,
+    uuid: &str,
+    spawn: impl FnOnce(&Path) -> Result<T, BrowserError>,
+) -> Result<T, BrowserError> {
+    spawn_existing_by(state_dir, uuid, spawn, |from, to| std::fs::rename(from, to))
+}
+
+/// [`spawn_existing`] with the rename of the first step injected, so a test
+/// can make it fail whoever runs it.
+fn spawn_existing_by<T>(
+    state_dir: &Path,
+    uuid: &str,
+    spawn: impl FnOnce(&Path) -> Result<T, BrowserError>,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<T, BrowserError> {
+    let dir = browser_dir(state_dir, uuid);
+    let profile = profile_path(&dir);
+    let meta = read_meta(&dir);
+    let migrated_from = match &meta {
+        MetaRead::Ok(meta) => valid_old_name(meta.migrated_from.as_deref()),
+        MetaRead::Missing | MetaRead::Unreadable(_) => None,
+    };
+    let present = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    let facts = StartFacts {
+        profile: present(&profile),
+        profile_old: present(&profile_old_path(&dir)),
+        old_dir: migrated_from.is_some_and(|old| present(&state_dir.join(OLD_ROOT).join(old))),
+    };
+    match start_step(migrated_from, facts) {
+        StartStep::Spawn => {}
+        StartStep::RestoreOld => {
+            rename(&profile_old_path(&dir), &profile)
+                .map_err(|err| BrowserError::Restore(dir.clone(), err))?;
+        }
+        StartStep::RenameFirst { old } => {
+            let old = state_dir.join(OLD_ROOT).join(&old);
+            rename(&old, &profile).map_err(|error| BrowserError::Migration {
+                old,
+                target: profile.clone(),
+                error,
+            })?;
+        }
+    }
+    spawn(&profile)
+}
+
+/// Move the old profile `browsers/<old>` into browser `browser_uuid` as its
+/// `profile/`: the one rename of the migration, at start-up
+/// ([`run_migration`]). [`spawn_existing`] makes the same rename when a start
+/// finds it still owed.
+pub fn migrate_profile(state_dir: &Path, old: &str, browser_uuid: &str) -> std::io::Result<()> {
+    std::fs::rename(
+        state_dir.join(OLD_ROOT).join(old),
+        profile_path(&browser_dir(state_dir, browser_uuid)),
+    )
+}
+
+/// Execute the migration `steps` (as `browsers::plan_migration` orders them)
+/// below `state_dir`: every `CreateMeta`, then `write_links` exactly once with
+/// the `(group uuid, browser uuid)` links, then — only if it returns `true` —
+/// every `Rename`. Returns the problems to report, one line each.
 ///
-/// Keyed by the group's uuid, never by its id: ids are reused.
-pub fn profile_dir(state_dir: &Path, group_uuid: &str) -> PathBuf {
-    state_dir.join(PROFILES_SUBDIR).join(group_uuid)
+/// `write_links` persists the links in one `state.json` write and returns
+/// whether it landed; if it did not, the caller keeps the links out of its
+/// model, nothing is renamed, and the next start re-plans (the metas are
+/// reused). A failure to save is the caller's to report, not listed here.
+/// A meta that cannot be written drops its link and rename; a rename that
+/// fails leaves the old directory for the next start. Nothing is deleted.
+pub fn run_migration(
+    state_dir: &Path,
+    steps: &[MigrationStep],
+    write_links: impl FnOnce(&[(String, String)]) -> bool,
+) -> Vec<String> {
+    let mut problems = Vec::new();
+    let mut failed: Vec<&str> = Vec::new();
+    for step in steps {
+        match step {
+            MigrationStep::CreateMeta(meta) => {
+                if let Err(err) = write_meta(&browser_dir(state_dir, &meta.uuid), meta) {
+                    problems.push(format!("browser {}: {err}", meta.uuid));
+                    failed.push(&meta.uuid);
+                }
+            }
+            MigrationStep::Link { .. } | MigrationStep::Rename { .. } => {}
+        }
+    }
+    let links: Vec<(String, String)> = steps
+        .iter()
+        .filter_map(|step| match step {
+            MigrationStep::Link {
+                group_uuid,
+                browser_uuid,
+            } => (!failed.contains(&browser_uuid.as_str()))
+                .then(|| (group_uuid.clone(), browser_uuid.clone())),
+            MigrationStep::CreateMeta(_) | MigrationStep::Rename { .. } => None,
+        })
+        .collect();
+    if !write_links(&links) {
+        return problems;
+    }
+    for step in steps {
+        match step {
+            MigrationStep::Rename { old, browser_uuid } => {
+                if failed.contains(&browser_uuid.as_str()) {
+                    continue;
+                }
+                if let Err(err) = migrate_profile(state_dir, old, browser_uuid) {
+                    problems.push(crate::browsers::migration_failure_text(
+                        &state_dir.join(OLD_ROOT).join(old),
+                        &profile_path(&browser_dir(state_dir, browser_uuid)),
+                        &err.to_string(),
+                    ));
+                }
+            }
+            MigrationStep::CreateMeta(_) | MigrationStep::Link { .. } => {}
+        }
+    }
+    problems
 }
 
-/// `<state_dir>/browsers` — pure path derivation.
-pub fn profiles_root(state_dir: &Path) -> PathBuf {
-    state_dir.join(PROFILES_SUBDIR)
-}
-
-/// The browser's CDP endpoint, read from `DevToolsActivePort` in its profile.
+/// Execute the start-up sweep `steps` below `state_dir`. Problems go to
+/// stderr; nothing is returned, because nothing waits on the sweep but the
+/// spawns, and they may go ahead either way.
 ///
-/// Runtime state only — a port is meaningless across a browser restart, so
-/// this is never persisted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CdpEndpoint {
-    pub port: u16,
-    pub browser_ws_path: String,
-}
-
-impl CdpEndpoint {
-    /// The HTTP form consumers need: Playwright resolves the websocket URL by
-    /// fetching `/json/version` from here.
-    pub fn url(&self) -> String {
-        format!("http://127.0.0.1:{}", self.port)
+/// Defence in depth, since this deletes trees: a step whose path is not a
+/// plain relative path below `state_dir` (absolute, `..`, `.`) is refused,
+/// and so is a `RemoveTree` whose last component is neither a `.trash-*`
+/// name nor a [`crate::browsers::Leftover`] directly inside a browser
+/// directory. A `<target>.old` is removed only while an entry named
+/// `<target>` exists next to it when the step runs; whether that entry is a
+/// complete copy is not checked here. It is not a fresh profile Chromium made
+/// beside a set-aside one, because a start renames a lone `profile.old` back
+/// first and does not start if that fails ([`crate::browsers::start_step`]),
+/// and a save or reset does the same for its target before copying. A
+/// `Rename` must be `<target>.old` -> `<target>` within one browser
+/// directory, onto a missing target. A copy's `.tmp` or `.old`, removed or
+/// renamed, is touched only while the browser directory's `meta.json`,
+/// re-read here, loads, is not `Unknown` and names that directory's uuid. A `.meta.json.tmp` (the
+/// `write_meta` temp file) is removed without a meta check, also in a
+/// directory with no `meta.json`: `write_meta` renames it onto `meta.json`
+/// once it is complete, so one found by the start-up scan is a write that
+/// never finished, nothing reads it, and the `meta.json` beside it (if any)
+/// is intact; removing it loses no state. A `RemoveEphemeral` must name a
+/// browser directory whose `meta.json`, re-read here, says `Ephemeral` and
+/// names that directory's uuid. Removals never follow a
+/// symlink: a link or a file is removed itself. A `RemoveEmptyDir` is
+/// `rmdir`, silent when the directory is not empty or gone.
+pub fn run_sweep(state_dir: &Path, steps: &[SweepStep]) {
+    for step in steps {
+        match step {
+            SweepStep::RemoveTree(rel) => {
+                let is_trash = rel
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|name| name.starts_with(TRASH_PREFIX));
+                if !below_state_dir(rel) || !(is_trash || removable_leftover(state_dir, rel)) {
+                    eprintln!("kabelsalat: sweep refused to remove {}", rel.display());
+                    continue;
+                }
+                if let Err(err) = remove_entry(&state_dir.join(rel))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "kabelsalat: sweep could not remove {}: {err}",
+                        rel.display()
+                    );
+                }
+            }
+            SweepStep::RemoveEmptyDir(rel) => {
+                if !below_state_dir(rel) {
+                    eprintln!("kabelsalat: sweep refused to remove {}", rel.display());
+                    continue;
+                }
+                match std::fs::remove_dir(state_dir.join(rel)) {
+                    Ok(()) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::DirectoryNotEmpty
+                        ) => {}
+                    Err(err) => {
+                        eprintln!(
+                            "kabelsalat: sweep could not remove {}: {err}",
+                            rel.display()
+                        )
+                    }
+                }
+            }
+            SweepStep::Rename { from, to } => {
+                let allowed = below_state_dir(from)
+                    && below_state_dir(to)
+                    && old_back_to_target(from, to)
+                    && to
+                        .parent()
+                        .is_some_and(|dir| copy_leftovers_allowed(&state_dir.join(dir)));
+                if !allowed {
+                    eprintln!(
+                        "kabelsalat: sweep refused to rename {} to {}",
+                        from.display(),
+                        to.display()
+                    );
+                    continue;
+                }
+                // rename(2) would silently replace an empty target directory.
+                if std::fs::symlink_metadata(state_dir.join(to)).is_ok() {
+                    eprintln!(
+                        "kabelsalat: sweep refused to rename onto existing {}",
+                        to.display()
+                    );
+                    continue;
+                }
+                if let Err(err) = std::fs::rename(state_dir.join(from), state_dir.join(to)) {
+                    eprintln!(
+                        "kabelsalat: sweep could not rename {} to {}: {err}",
+                        from.display(),
+                        to.display()
+                    );
+                }
+            }
+            SweepStep::RemoveEphemeral(rel) => {
+                let name = browser_dir_name(rel);
+                let ephemeral = name.is_some()
+                    && below_state_dir(rel)
+                    && match read_meta(&state_dir.join(rel)) {
+                        MetaRead::Ok(meta) => {
+                            name == Some(meta.uuid.as_str())
+                                && meta.persistence
+                                    == Some(crate::browsers::PersistenceMeta::Ephemeral)
+                        }
+                        MetaRead::Missing | MetaRead::Unreadable(_) => false,
+                    };
+                if !ephemeral {
+                    eprintln!("kabelsalat: sweep refused to remove {}", rel.display());
+                    continue;
+                }
+                if let Err(err) = remove_entry(&state_dir.join(rel))
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "kabelsalat: sweep could not remove {}: {err}",
+                        rel.display()
+                    );
+                }
+            }
+        }
     }
 }
+
+/// `Some(name)` if `rel` is `<ROOT>/<name>`, a non-trash browser directory.
+fn browser_dir_name(rel: &Path) -> Option<&str> {
+    let mut parts = rel.components().map(|c| c.as_os_str().to_str());
+    let (Some(Some(root)), Some(Some(name)), None) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    (root == crate::browsers::ROOT && !name.starts_with(TRASH_PREFIX)).then_some(name)
+}
+
+/// `(browser dir, name)` if `rel` is `<ROOT>/<browser>/<name>`.
+fn in_browser_dir(rel: &Path) -> Option<(&Path, &str)> {
+    let name = rel.file_name()?.to_str()?;
+    let dir = rel.parent()?;
+    browser_dir_name(dir)?;
+    Some((dir, name))
+}
+
+/// Whether `rel` is a copy or meta leftover directly inside a browser
+/// directory that may go: the `write_meta` temp file always; a copy's `.tmp`,
+/// and its `<target>.old` while `<target>` exists next to it, only if the
+/// browser's meta is known ([`copy_leftovers_allowed`]).
+fn removable_leftover(state_dir: &Path, rel: &Path) -> bool {
+    let Some((dir, name)) = in_browser_dir(rel) else {
+        return false;
+    };
+    match crate::browsers::leftover(name) {
+        Some(crate::browsers::Leftover::MetaTemp) => true,
+        Some(crate::browsers::Leftover::CopyTemp) => copy_leftovers_allowed(&state_dir.join(dir)),
+        Some(crate::browsers::Leftover::Old { target }) => {
+            std::fs::symlink_metadata(state_dir.join(dir).join(target)).is_ok()
+                && copy_leftovers_allowed(&state_dir.join(dir))
+        }
+        None => false,
+    }
+}
+
+/// Whether the sweep may touch the copy leftovers of the browser directory
+/// `dir`: its `meta.json`, re-read here, names `dir`'s own uuid and is of a
+/// kind this binary knows. A missing, unreadable or `Unknown` meta (a newer
+/// binary's browser), or one naming another uuid, gets no step at all.
+fn copy_leftovers_allowed(dir: &Path) -> bool {
+    use crate::browsers::PersistenceMeta;
+    match read_meta(dir) {
+        MetaRead::Ok(meta) if dir.file_name() != Some(std::ffi::OsStr::new(&meta.uuid)) => false,
+        MetaRead::Ok(meta) => match meta.persistence {
+            None | Some(PersistenceMeta::Persistent { .. }) | Some(PersistenceMeta::Ephemeral) => {
+                true
+            }
+            Some(PersistenceMeta::Unknown) => false,
+        },
+        MetaRead::Missing | MetaRead::Unreadable(_) => false,
+    }
+}
+
+/// Whether `from` -> `to` is `<target>.old` -> `<target>` inside one browser
+/// directory.
+fn old_back_to_target(from: &Path, to: &Path) -> bool {
+    let (Some((from_dir, from_name)), Some((to_dir, to_name))) =
+        (in_browser_dir(from), in_browser_dir(to))
+    else {
+        return false;
+    };
+    from_dir == to_dir
+        && match crate::browsers::leftover(from_name) {
+            Some(crate::browsers::Leftover::Old { target }) => target == to_name,
+            Some(crate::browsers::Leftover::MetaTemp)
+            | Some(crate::browsers::Leftover::CopyTemp)
+            | None => false,
+        }
+}
+
+/// Whether `rel` is a non-empty relative path of plain names only.
+fn below_state_dir(rel: &Path) -> bool {
+    rel.components().next().is_some()
+        && rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
+}
+
+/// Remove `path`: a real directory with its tree, anything else (a file, a
+/// symlink) itself, never what a symlink points to.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// Defined in the pure module, where the lifecycle model holds it.
+pub use crate::browsers::CdpEndpoint;
 
 /// Parse the two-line `DevToolsActivePort` file Chromium writes with
 /// `--remote-debugging-port=0`: the chosen port, then the browser websocket
@@ -846,14 +1493,16 @@ fn seed_profile(profile: &Path) -> std::io::Result<()> {
     std::fs::write(default.join(PREFERENCES_FILE), DEFAULT_PREFERENCES)
 }
 
-/// Resolve the Chromium binary from [`BROWSER_CANDIDATES`] against `PATH`.
-pub fn resolve_binary() -> Option<PathBuf> {
+/// Resolve the Chromium binary against `PATH`, preferring the candidate
+/// `pinned` ([`resolve_pinned_in`]).
+fn resolve_pinned(pinned: Option<&str>) -> Option<(String, PathBuf)> {
     let path = std::env::var_os("PATH")?;
-    resolve_binary_in(BROWSER_CANDIDATES, &path)
+    resolve_pinned_in(pinned, &path)
 }
 
-/// Pure form of [`resolve_binary`]: first candidate present as an executable
-/// file in one of the `path_var` entries wins. Candidate order beats PATH order.
+/// The lookup behind [`resolve_pinned_in`]: the first of `candidates`
+/// present as an executable file in one of the `path_var` entries wins.
+/// Candidate order beats PATH order. Pure but for reading file metadata.
 pub fn resolve_binary_in(candidates: &[&str], path_var: &OsStr) -> Option<PathBuf> {
     for candidate in candidates {
         for dir in std::env::split_paths(path_var) {
@@ -867,6 +1516,94 @@ pub fn resolve_binary_in(candidates: &[&str], path_var: &OsStr) -> Option<PathBu
         }
     }
     None
+}
+
+/// The Chromium to run for a browser pinned to candidate `pinned`: that
+/// candidate if it is on `path`, otherwise the first of [`BROWSER_CANDIDATES`]
+/// that is. Returns the candidate *name* used with its full path, so the
+/// caller can pin it. A pinned name that is no candidate counts as absent.
+///
+/// A browser's cookies are encrypted with a key that belongs to one binary's
+/// keyring entry, so a copied profile only logs in again under the same one.
+pub fn resolve_pinned_in(pinned: Option<&str>, path: &OsStr) -> Option<(String, PathBuf)> {
+    let found = |name: &str| resolve_binary_in(&[name], path).map(|p| (name.to_string(), p));
+    pinned
+        .and_then(|name| BROWSER_CANDIDATES.iter().find(|c| **c == name))
+        .and_then(|name| found(name))
+        .or_else(|| BROWSER_CANDIDATES.iter().find_map(|name| found(name)))
+}
+
+/// The remote-debugging flag: `None` lets Chromium pick a free port.
+fn debugging_port_arg(port: Option<u16>) -> String {
+    format!("--remote-debugging-port={}", port.unwrap_or(0))
+}
+
+/// Total time the app may spend on exit: stopping the browsers and removing
+/// the directories owed removal. What is left is the next start's sweep.
+pub const EXIT_BUDGET: Duration = Duration::from_secs(5);
+
+/// Rename every directory in `dirs` to a `.trash-*` sibling and return the
+/// trash paths. A directory that cannot be moved is left alone and not
+/// returned: it is never deleted under its own name.
+fn rename_all_to_trash(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    dirs.iter()
+        .filter_map(|dir| move_profile_aside(dir))
+        .collect()
+}
+
+/// Remove `dirs` within `deadline`: first rename them all to trash (cheap),
+/// then delete the trash on worker threads, waiting for them until `deadline`.
+/// What the deadline cuts off stays as `.trash-*` for the next start's sweep.
+pub fn remove_all_at_exit(dirs: Vec<PathBuf>, deadline: Instant) {
+    remove_all_by(&dirs, deadline, |trash| {
+        if let Err(err) = remove_profile(trash) {
+            eprintln!("kabelsalat: could not remove {}: {err}", trash.display());
+        }
+    });
+}
+
+/// [`remove_all_at_exit`] with the deletion of one trash path injected, so a
+/// test can watch what is on disk when deleting starts, or make it slow.
+fn remove_all_by<F>(dirs: &[PathBuf], deadline: Instant, remove: F)
+where
+    F: Fn(&Path) + Send + Sync + 'static,
+{
+    remove_trash_by(rename_all_to_trash(dirs), deadline, remove);
+}
+
+/// The delete-and-wait half of [`remove_all_at_exit`], with the deletion
+/// injected so a test can make it slow.
+fn remove_trash_by<F>(trash: Vec<PathBuf>, deadline: Instant, remove: F)
+where
+    F: Fn(&Path) + Send + Sync + 'static,
+{
+    let remove = Arc::new(remove);
+    let (done, finished) = std::sync::mpsc::channel::<()>();
+    let mut pending = 0usize;
+    for path in trash {
+        let remove = Arc::clone(&remove);
+        let done = done.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kabelsalat-exit-rm".to_string())
+            .spawn(move || {
+                remove(&path);
+                let _ = done.send(());
+            });
+        match spawned {
+            Ok(_) => pending += 1,
+            // Out of threads: do not delete here and block the exit; the
+            // trash is the next start's sweep.
+            Err(err) => eprintln!("kabelsalat: no thread to remove browser trash: {err}"),
+        }
+    }
+    drop(done);
+    while pending > 0 {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if finished.recv_timeout(left).is_err() {
+            return;
+        }
+        pending -= 1;
+    }
 }
 
 fn is_executable_file(path: &Path) -> bool {
@@ -884,62 +1621,18 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
-/// Should a directory named `name` under `browsers/` be deleted, given the
-/// live group uuids? Pure; anything that is not a live uuid is garbage —
-/// including [`TRASH_PREFIX`] leftovers and old id-keyed profile directories.
-pub fn is_stale_profile(name: &str, live: &HashSet<String>) -> bool {
-    !live.contains(name)
-}
-
-/// Delete every profile directory under `<state_dir>/browsers` that does not
-/// belong to a live group. Pure filesystem IO — safe to call from a worker
-/// thread, touches no GTK.
-///
-/// A missing `browsers/` directory is success. Individual removal failures are
-/// collected and reported, but never abort the sweep.
-///
-/// One exception: failing to remove a [`TRASH_PREFIX`] directory is *benign*
-/// and never reported. A background remover may be walking exactly that tree
-/// right now, which makes a mid-walk `ENOENT`/`ENOTEMPTY` expected rather than
-/// a problem — and the loser of that race would otherwise raise a spurious
-/// "could not remove browser profile" error for work that is being done anyway.
-/// The directory is still attempted, so trash left by a crashed run is cleaned.
-pub fn sweep_profiles(state_dir: &Path, live: &HashSet<String>) -> std::io::Result<()> {
-    let root = profiles_root(state_dir);
-    let entries = match std::fs::read_dir(&root) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    let mut failures = 0usize;
-    for entry in entries {
-        let Ok(entry) = entry else {
-            failures += 1;
-            continue;
-        };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            continue; // not a name we ever wrote; leave it alone
-        };
-        if !is_stale_profile(name, live) {
-            continue;
-        }
-        if remove_profile(&entry.path()).is_err() && !name.starts_with(TRASH_PREFIX) {
-            failures += 1;
-        }
-    }
-    if failures > 0 {
-        return Err(std::io::Error::other(format!(
-            "{failures} stale browser profile(s) could not be removed"
-        )));
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::browsers::{BrowserMeta, ROOT};
     use std::ffi::OsString;
+
+    /// A grace for tests: never the 3 s production constant.
+    const TEST_GRACE: Duration = Duration::from_millis(300);
+    /// A grace a well-behaved child never sits out, for tests that assert
+    /// it was not: [`FAR_BELOW_LONG_GRACE`] leaves a loaded machine seconds.
+    const LONG_GRACE: Duration = Duration::from_secs(5);
+    const FAR_BELOW_LONG_GRACE: Duration = Duration::from_secs(2);
 
     fn tmp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -960,34 +1653,6 @@ mod tests {
 
     const UUID_A: &str = "11111111-1111-4111-8111-111111111111";
     const UUID_B: &str = "22222222-2222-4222-8222-222222222222";
-
-    fn live_set(uuids: &[&str]) -> HashSet<String> {
-        uuids.iter().map(|u| (*u).to_string()).collect()
-    }
-
-    #[test]
-    fn profile_path_is_state_dir_browsers_group_uuid() {
-        let path = profile_dir(Path::new("/var/state/kabelsalat"), UUID_A);
-        assert_eq!(
-            path,
-            PathBuf::from(format!("/var/state/kabelsalat/browsers/{UUID_A}"))
-        );
-    }
-
-    #[test]
-    fn profile_paths_differ_per_group() {
-        let base = Path::new("/s");
-        assert_ne!(profile_dir(base, UUID_A), profile_dir(base, UUID_B));
-        assert_eq!(profiles_root(base), PathBuf::from("/s/browsers"));
-    }
-
-    #[test]
-    fn profile_paths_are_not_keyed_by_a_reusable_group_id() {
-        // Two groups that reuse id 3 must never share a profile directory.
-        let base = Path::new("/s");
-        assert_ne!(profile_dir(base, UUID_A), profile_dir(base, UUID_B));
-        assert!(!profile_dir(base, UUID_A).ends_with("3"));
-    }
 
     #[test]
     fn devtools_port_file_parses_without_trailing_newline() {
@@ -1144,61 +1809,17 @@ mod tests {
     }
 
     #[test]
-    fn stale_profile_detection() {
-        let live = live_set(&[UUID_A, UUID_B]);
-        assert!(!is_stale_profile(UUID_A, &live));
-        assert!(!is_stale_profile(UUID_B, &live));
-        assert!(is_stale_profile(
-            "33333333-3333-4333-8333-333333333333",
-            &live
-        ));
-        assert!(is_stale_profile("not-a-uuid", &live));
-        assert!(is_stale_profile("", &live));
-        // Legacy id-keyed profile directories are garbage now.
-        assert!(is_stale_profile("1", &live));
-    }
-
-    #[test]
-    fn sweep_removes_only_dead_groups() {
-        let dir = tmp_dir("sweep");
-        let dead = "33333333-3333-4333-8333-333333333333";
-        for name in [UUID_A, UUID_B, dead, "junk", "2"] {
-            std::fs::create_dir_all(profiles_root(&dir).join(name)).unwrap();
-            std::fs::write(profiles_root(&dir).join(name).join("f"), b"x").unwrap();
-        }
-        let live = live_set(&[UUID_A, UUID_B]);
-        sweep_profiles(&dir, &live).unwrap();
-        assert!(profile_dir(&dir, UUID_A).exists());
-        assert!(profile_dir(&dir, UUID_B).exists());
-        assert!(!profile_dir(&dir, dead).exists());
-        assert!(!profiles_root(&dir).join("junk").exists());
-        assert!(!profiles_root(&dir).join("2").exists());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sweep_without_browsers_dir_is_ok() {
-        let dir = tmp_dir("sweep-missing");
-        assert!(sweep_profiles(&dir, &HashSet::new()).is_ok());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn trash_path_is_a_sibling_that_never_looks_like_a_group() {
-        let profile = profile_dir(Path::new("/s"), UUID_A);
-        let trash = trash_path(&profile).unwrap();
-        assert_eq!(
-            trash.parent(),
-            Some(profiles_root(Path::new("/s")).as_path())
-        );
+    fn trash_path_is_a_sibling_that_the_sweep_takes_for_trash() {
+        let dir = browser_dir(Path::new("/s"), UUID_A);
+        let trash = trash_path(&dir).unwrap();
+        assert_eq!(trash.parent(), dir.parent());
         let name = trash.file_name().unwrap().to_str().unwrap().to_string();
         assert!(name.starts_with(TRASH_PREFIX), "{name}");
-        assert!(is_stale_profile(&name, &live_set(&[UUID_A])));
     }
 
     #[test]
     fn trash_paths_are_unique() {
-        let profile = profile_dir(Path::new("/s"), UUID_A);
+        let profile = browser_dir(Path::new("/s"), UUID_A);
         assert_ne!(trash_path(&profile), trash_path(&profile));
         assert_eq!(trash_path(Path::new("/")), None);
     }
@@ -1206,15 +1827,15 @@ mod tests {
     #[test]
     fn background_removal_frees_the_path_immediately() {
         let dir = tmp_dir("bg-remove");
-        let profile = profile_dir(&dir, UUID_A);
+        let profile = browser_dir(&dir, UUID_A);
         std::fs::create_dir_all(profile.join("Default")).unwrap();
         std::fs::write(profile.join("Default").join("Cookies"), b"x").unwrap();
-        remove_profile_in_background(&profile);
+        assert_eq!(remove_dir_in_background(&profile), Removal::Started);
         // The rename happens synchronously, so the group's path is free at once.
         assert!(!profile.exists());
         // And the trash is emptied shortly after, by the worker.
         for _ in 0..200 {
-            let empty = std::fs::read_dir(profiles_root(&dir))
+            let empty = std::fs::read_dir(dir.join(ROOT))
                 .map(|mut e| e.next().is_none())
                 .unwrap_or(false);
             if empty {
@@ -1223,10 +1844,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(
-            std::fs::read_dir(profiles_root(&dir))
-                .unwrap()
-                .next()
-                .is_none(),
+            std::fs::read_dir(dir.join(ROOT)).unwrap().next().is_none(),
             "background worker did not empty the trash"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1244,9 +1862,13 @@ mod tests {
             .spawn()
             .unwrap();
         let start = Instant::now();
-        terminate_child(&mut child, TERM_GRACE);
+        terminate_child(&mut child, LONG_GRACE);
         // SIGTERM was enough, so we did not sit out the whole grace period.
-        assert!(start.elapsed() < TERM_GRACE, "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "{:?}",
+            start.elapsed()
+        );
         // Reaped: a second wait cannot block on a live process.
         assert!(child.try_wait().is_ok());
     }
@@ -1296,23 +1918,20 @@ mod tests {
             .unwrap();
         let _ = child.wait();
         let start = Instant::now();
-        terminate_child(&mut child, TERM_GRACE);
-        terminate_child(&mut child, TERM_GRACE); // idempotent
-        assert!(start.elapsed() < TERM_GRACE);
+        terminate_child(&mut child, TEST_GRACE);
+        terminate_child(&mut child, TEST_GRACE); // idempotent
+        assert!(start.elapsed() < TEST_GRACE);
     }
 
     #[test]
     fn background_removal_of_a_missing_profile_does_nothing() {
         let dir = tmp_dir("bg-missing");
-        std::fs::create_dir_all(profiles_root(&dir)).unwrap();
-        let profile = profile_dir(&dir, UUID_A);
+        std::fs::create_dir_all(dir.join(ROOT)).unwrap();
+        let profile = browser_dir(&dir, UUID_A);
         assert_eq!(move_profile_aside(&profile), None);
-        remove_profile_in_background(&profile);
+        assert_eq!(remove_dir_in_background(&profile), Removal::Missing);
         assert!(
-            std::fs::read_dir(profiles_root(&dir))
-                .unwrap()
-                .next()
-                .is_none(),
+            std::fs::read_dir(dir.join(ROOT)).unwrap().next().is_none(),
             "a missing profile must not create trash"
         );
         let _ = std::fs::remove_dir_all(&dir);
@@ -1327,15 +1946,18 @@ mod tests {
             return; // root ignores the directory permissions this relies on
         }
         let dir = tmp_dir("bg-rename-fails");
-        let root = profiles_root(&dir);
-        let profile = profile_dir(&dir, UUID_A);
+        let root = dir.join(ROOT);
+        let profile = browser_dir(&dir, UUID_A);
         std::fs::create_dir_all(profile.join("Default")).unwrap();
         std::fs::write(profile.join("Default").join("Cookies"), b"x").unwrap();
         // Read-only parent: the rename out of the way cannot succeed.
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
 
         assert_eq!(move_profile_aside(&profile), None);
-        remove_profile_in_background(&profile);
+        assert!(
+            matches!(remove_dir_in_background(&profile), Removal::Failed(_)),
+            "a directory left in place must be reported"
+        );
         // Give any (wrongly) spawned worker a chance to do damage.
         std::thread::sleep(Duration::from_millis(50));
 
@@ -1344,8 +1966,6 @@ mod tests {
             profile.join("Default").join("Cookies").exists(),
             "a profile that could not be moved aside was deleted under its live name"
         );
-        // It is still garbage, so the startup sweep must claim it.
-        assert!(is_stale_profile(UUID_A, &live_set(&[UUID_B])));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1373,7 +1993,7 @@ mod tests {
             })
             .collect();
 
-        let grace = Duration::from_millis(150);
+        let grace = Duration::from_millis(300);
         let start = Instant::now();
         {
             let mut refs: Vec<&mut Child> = children.iter_mut().collect();
@@ -1381,9 +2001,11 @@ mod tests {
         }
         let elapsed = start.elapsed();
         assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
-        // The whole point: one grace, not one per child.
+        // The whole point: one grace, not one per child. A grace per child
+        // takes 4 × 300 ms; the bound leaves 600 ms for a loaded machine and
+        // stays 300 ms below that.
         assert!(
-            elapsed < grace * 2,
+            elapsed < grace * 3,
             "grace was paid per child: {elapsed:?} for 4 children"
         );
         for child in &mut children {
@@ -1413,10 +2035,14 @@ mod tests {
         let start = Instant::now();
         {
             let mut refs: Vec<&mut Child> = vec![&mut dead, &mut live];
-            terminate_children(&mut refs, TERM_GRACE);
+            terminate_children(&mut refs, LONG_GRACE);
         }
         // Both were well behaved, so the shared grace was not sat out.
-        assert!(start.elapsed() < TERM_GRACE, "{:?}", start.elapsed());
+        assert!(
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "{:?}",
+            start.elapsed()
+        );
         assert!(matches!(dead.try_wait(), Ok(Some(_))));
         assert!(matches!(live.try_wait(), Ok(Some(_))));
     }
@@ -1425,8 +2051,8 @@ mod tests {
     #[test]
     fn terminate_children_on_an_empty_slice_is_a_no_op() {
         let start = Instant::now();
-        terminate_children(&mut [], TERM_GRACE);
-        assert!(start.elapsed() < TERM_GRACE);
+        terminate_children(&mut [], TEST_GRACE);
+        assert!(start.elapsed() < TEST_GRACE);
     }
 
     /// Spawn `sh -c script` into its own process group, exactly the way
@@ -1487,7 +2113,7 @@ mod tests {
         // SAFETY: same read for ourselves.
         let ours = unsafe { libc::getpgid(0) };
         assert_ne!(pgid, ours, "child shares our process group");
-        terminate_child(&mut child, TERM_GRACE);
+        terminate_child(&mut child, TEST_GRACE);
     }
 
     #[cfg(unix)]
@@ -1500,7 +2126,7 @@ mod tests {
             spawn_group_leader_printing_pid("sleep 300 & echo $!; trap 'exit 0' TERM; wait");
         assert!(alive(grandchild), "the sleeper never started");
 
-        terminate_child(&mut child, TERM_GRACE);
+        terminate_child(&mut child, TEST_GRACE);
 
         assert!(matches!(child.try_wait(), Err(_) | Ok(Some(_))));
         assert!(
@@ -1523,7 +2149,7 @@ mod tests {
         }
         {
             let mut refs: Vec<&mut Child> = spawned.iter_mut().map(|(c, _)| c).collect();
-            terminate_children(&mut refs, TERM_GRACE);
+            terminate_children(&mut refs, TEST_GRACE);
         }
         for pid in &grandchildren {
             assert!(wait_until_gone(*pid), "grandchild {pid} survived shutdown");
@@ -1593,47 +2219,1533 @@ mod tests {
         assert!(matches!(good.try_wait(), Ok(Some(_))), "sibling not reaped");
     }
 
+    #[test]
+    fn remove_profile_is_idempotent() {
+        let dir = tmp_dir("remove");
+        let profile = browser_dir(&dir, UUID_B);
+        std::fs::create_dir_all(&profile).unwrap();
+        remove_profile(&profile).unwrap();
+        remove_profile(&profile).unwrap(); // missing dir is success
+        assert!(!profile.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A child in its own process group (as Chromium is spawned) running
+    /// `script`; returns once it printed "ready", so traps are installed.
+    #[cfg(unix)]
+    fn spawn_ready(script: &str, args: &[&str]) -> Child {
+        spawn_ready_with(script, args, true)
+    }
+
+    /// [`spawn_ready`], but left in our own process group when `isolate` is
+    /// false: its pid then names no process group, so only a bare `kill`
+    /// reaches it.
+    #[cfg(unix)]
+    fn spawn_ready_with(script: &str, args: &[&str], isolate: bool) -> Child {
+        use std::io::Read as _;
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg(script)
+            .arg("sh")
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        if isolate {
+            isolate_process_group(&mut command);
+        }
+        let mut child = command.spawn().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut buf = [0u8; 6];
+        out.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ready\n");
+        child
+    }
+
+    /// Ignores SIGTERM; only SIGKILL ends it.
+    const STUBBORN: &str = "trap '' TERM; echo ready; while :; do :; done";
+    /// Exits on SIGTERM.
+    const POLITE: &str = "trap 'exit 0' TERM; echo ready; while :; do :; done";
+
+    /// Gone, or a zombie: independent of the code under test.
+    #[cfg(unix)]
+    fn dead_in_proc(pid: u32) -> bool {
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Err(_) => true,
+            Ok(stat) => matches!(
+                stat.rsplit_once(')')
+                    .and_then(|(_, rest)| rest.trim_start().chars().next()),
+                Some('Z' | 'X')
+            ),
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_dead(pid: u32) -> bool {
+        for _ in 0..400 {
+            if dead_in_proc(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        dead_in_proc(pid)
+    }
+
+    /// A `done` callback that reports on a channel.
+    fn done_channel() -> (
+        impl FnOnce() + Send + 'static,
+        std::sync::mpsc::Receiver<()>,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        (
+            move || {
+                let _ = tx.send(());
+            },
+            rx,
+        )
+    }
+
+    #[test]
+    fn live_pids_insert_remove_snapshot() {
+        let pids = LivePids::default();
+        assert!(pids.is_empty());
+        pids.insert(7);
+        pids.clone().insert(9); // clones share the set
+        let mut snap = pids.snapshot();
+        snap.sort_unstable();
+        assert_eq!(snap, vec![7, 9]);
+        assert!(!pids.is_empty());
+        pids.remove(7);
+        pids.remove(9);
+        assert!(pids.is_empty());
+    }
+
+    #[test]
+    fn live_pids_survive_a_poisoned_lock() {
+        let pids = LivePids::default();
+        let inner = pids.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = inner.0.lock().unwrap();
+            panic!("poison the lock");
+        })
+        .join();
+        assert!(pids.0.is_poisoned());
+        pids.insert(3);
+        assert_eq!(pids.snapshot(), vec![3]);
+    }
+
     #[cfg(unix)]
     #[test]
-    fn sweep_does_not_report_trash_it_lost_a_race_for() {
+    fn stop_in_background_reaps_a_well_behaved_child_and_calls_done() {
+        let child = spawn_ready(POLITE, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let (done, rx) = done_channel();
+        let start = Instant::now();
+        stop_in_background_with(child, pids.clone(), LONG_GRACE, done);
+        // The caller is not blocked by the stop (a stubborn child shows it
+        // with a long grace: `stop_all_at_exit_ends_a_stubborn_child_held_by_a_stop_worker`).
+        assert!(
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "{:?}",
+            start.elapsed()
+        );
+        rx.recv_timeout(LONG_GRACE).expect("done not called");
+        assert!(
+            start.elapsed() < FAR_BELOW_LONG_GRACE,
+            "grace was sat out: {:?}",
+            start.elapsed()
+        );
+        assert!(dead_in_proc(pid), "child still alive");
+        assert!(pids.is_empty(), "pid left in the registry");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_in_background_escalates_when_sigterm_is_ignored() {
+        let child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let (done, rx) = done_channel();
+        let grace = Duration::from_millis(150);
+        let start = Instant::now();
+        stop_in_background_with(child, pids.clone(), grace, done);
+        rx.recv_timeout(Duration::from_secs(5))
+            .expect("done not called");
+        assert!(start.elapsed() >= grace, "escalated too early");
+        assert!(dead_in_proc(pid), "child survived the escalation");
+        assert!(pids.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_without_thread_kills_reaps_and_calls_done_at_once() {
+        let child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let mut called = false;
+        let start = Instant::now();
+        stop_without_thread(child, &pids, || called = true);
+        // No grace is waited out: the stubborn child would have held it.
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(called, "done not called");
+        assert!(pids.is_empty(), "pid left in the registry");
+        // Reaped, not merely killed: no zombie is left.
+        assert!(!Path::new(&format!("/proc/{pid}")).exists(), "not reaped");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kill_now_does_not_wait_on_a_stubborn_child_and_empties_the_registry() {
+        let mut child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let start = Instant::now();
+        kill_now(&mut child, &pids);
+        assert!(start.elapsed() < Duration::from_millis(500));
+        assert!(pids.is_empty());
+        assert!(wait_dead(pid), "child survived kill_now");
+        let _ = child.wait();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_dead_takes_the_grandchildren_of_an_exited_child() {
+        let (child, grandchild) = spawn_group_leader_printing_pid("sleep 300 & echo $!; exit 0");
+        let pid = child.id();
+        assert!(wait_dead(pid), "leader did not exit");
+        assert!(
+            !dead_in_proc(grandchild as u32),
+            "the sleeper never started"
+        );
+        let pids = LivePids::default();
+        pids.insert(pid);
+        reap_dead(child, &pids);
+        assert!(pids.is_empty());
+        assert!(
+            wait_dead(grandchild as u32),
+            "grandchild {grandchild} survived"
+        );
+        // Reaped: the leader's /proc entry is gone, not a zombie.
+        assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_shares_one_deadline_across_own_children() {
+        let children: Vec<Child> = (0..3).map(|_| spawn_ready(STUBBORN, &[])).collect();
+        let ids: Vec<u32> = children.iter().map(Child::id).collect();
+        let pids = LivePids::default();
+        for id in &ids {
+            pids.insert(*id);
+        }
+        let grace = Duration::from_millis(400);
+        let start = Instant::now();
+        stop_all_at_exit(children, &pids, grace);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
+        // A grace per child takes 3 × 400 ms; the bound leaves 500 ms of
+        // headroom and stays 300 ms below that.
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "grace paid more than once: {elapsed:?}"
+        );
+        assert!(pids.is_empty(), "own children left in the registry");
+        for id in ids {
+            assert!(
+                !Path::new(&format!("/proc/{id}")).exists(),
+                "{id} not reaped"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_ends_a_stubborn_child_held_by_a_stop_worker() {
+        let child = spawn_ready(STUBBORN, &[]);
+        let pid = child.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        let (done, rx) = done_channel();
+        // A worker that would otherwise wait for a long time.
+        let handed = Instant::now();
+        stop_in_background_with(child, pids.clone(), Duration::from_secs(30), done);
+        // Handing a stubborn child to a stop worker does not block.
+        assert!(
+            handed.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            handed.elapsed()
+        );
+        let grace = Duration::from_millis(300);
+        let start = Instant::now();
+        stop_all_at_exit(Vec::new(), &pids, grace);
+        let elapsed = start.elapsed();
+        // The wait for the worker ran: the child was not killed at once.
+        assert!(elapsed >= grace, "did not wait for the worker: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(2), "{elapsed:?}");
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("worker never saw its child die");
+        assert!(dead_in_proc(pid));
+        assert!(pids.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_shares_one_deadline_between_own_and_worker_held_children() {
+        let own = spawn_ready(STUBBORN, &[]);
+        let own_pid = own.id();
+        let held = spawn_ready(STUBBORN, &[]);
+        let held_pid = held.id();
+        let pids = LivePids::default();
+        pids.insert(own_pid);
+        pids.insert(held_pid);
+        let (done, rx) = done_channel();
+        stop_in_background_with(held, pids.clone(), Duration::from_secs(30), done);
+        let grace = Duration::from_millis(500);
+        let start = Instant::now();
+        stop_all_at_exit(vec![own], &pids, grace);
+        let elapsed = start.elapsed();
+        assert!(elapsed >= grace, "escalated too early: {elapsed:?}");
+        // A grace of its own for the worker-held phase takes 2 × 500 ms; the
+        // bound leaves 250 ms of headroom and stays 250 ms below that.
+        assert!(
+            elapsed < Duration::from_millis(750),
+            "the worker-held phase got a grace of its own: {elapsed:?}"
+        );
+        rx.recv_timeout(Duration::from_secs(3))
+            .expect("worker never saw its child die");
+        assert!(dead_in_proc(own_pid) && dead_in_proc(held_pid));
+        assert!(pids.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_at_exit_never_signals_a_bare_registered_pid() {
+        // A registered pid that names no process group stands for a pid a
+        // worker reaped (and the kernel may have recycled) but has not yet
+        // removed: only `killpg` may be used on registry entries.
+        let mut bare = spawn_ready_with(STUBBORN, &[], false);
+        let pid = bare.id();
+        let pids = LivePids::default();
+        pids.insert(pid);
+        stop_all_at_exit(Vec::new(), &pids, Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = matches!(bare.try_wait(), Ok(None));
+        let _ = bare.kill();
+        let _ = bare.wait();
+        assert!(survived, "a bare pid from the registry was SIGKILLed");
+    }
+
+    #[test]
+    fn stop_all_at_exit_with_an_empty_registry_returns_at_once() {
+        let start = Instant::now();
+        stop_all_at_exit(Vec::new(), &LivePids::default(), Duration::from_secs(5));
+        assert!(start.elapsed() < Duration::from_millis(100));
+    }
+
+    /// A profile directory whose `SingletonLock` names `host-pid`.
+    #[cfg(unix)]
+    fn locked_profile(dir: &Path, name: &str, host: &str, pid: u32) -> PathBuf {
+        let profile = dir.join(name);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::os::unix::fs::symlink(format!("{host}-{pid}"), profile.join("SingletonLock")).unwrap();
+        profile
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_ends_the_owner_of_a_profile() {
+        let dir = tmp_dir("orphan-ends");
+        let profile = dir.join("a");
+        let arg = format!("--user-data-dir={}", profile.display());
+        let mut orphan = spawn_ready(POLITE, &[&arg]);
+        let pid = orphan.id();
+        locked_profile(&dir, "a", "testhost", pid);
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_secs(5),
+        );
+        assert!(dead_in_proc(pid), "orphan survived");
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_escalates_on_a_stubborn_owner() {
+        let dir = tmp_dir("orphan-stubborn");
+        let profile = dir.join("a");
+        let arg = format!("--user-data-dir={}", profile.display());
+        let mut orphan = spawn_ready(STUBBORN, &[&arg]);
+        let pid = orphan.id();
+        locked_profile(&dir, "a", "testhost", pid);
+        let grace = Duration::from_millis(150);
+        let start = Instant::now();
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            grace,
+        );
+        assert!(start.elapsed() >= grace, "escalated too early");
+        assert!(wait_dead(pid), "stubborn orphan survived");
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_leaves_a_process_with_another_profile_alone() {
+        let dir = tmp_dir("orphan-other");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        let other_arg = format!("--user-data-dir={}", dir.join("elsewhere").display());
+        let mut bystander = spawn_ready(POLITE, &[&other_arg]);
+        let a_arg = format!("--user-data-dir={}", a.display());
+        let mut orphan = spawn_ready(POLITE, &[&a_arg]);
+        // `b`'s lock names the bystander, whose argv names another profile.
+        locked_profile(&dir, "a", "testhost", orphan.id());
+        locked_profile(&dir, "b", "testhost", bystander.id());
+        reap_orphans_in(
+            &[(a.clone(), vec![a.clone()]), (b.clone(), vec![b.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_secs(5),
+        );
+        assert!(dead_in_proc(orphan.id()), "the real owner survived");
+        // The bystander dies on SIGTERM; give a wrongly sent one time to land.
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            matches!(bystander.try_wait(), Ok(None)),
+            "a process with another profile was signalled"
+        );
+        terminate_child(&mut bystander, TEST_GRACE);
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_kills_helpers_left_in_the_group_of_an_owner_that_exited() {
+        let dir = tmp_dir("orphan-helpers");
+        let profile = dir.join("a");
+        let pidfile = dir.join("helper.pid");
+        std::fs::create_dir_all(&dir).unwrap();
+        let arg = format!("--user-data-dir={}", profile.display());
+        // The helper inherits the ignored SIGTERM; the leader then exits on it.
+        let mut orphan = spawn_ready(
+            "trap '' TERM; sleep 300 & echo $! > \"$2\"; trap 'exit 0' TERM; echo ready; while :; do :; done",
+            &[&arg, pidfile.to_str().unwrap()],
+        );
+        let helper: u32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(!dead_in_proc(helper), "the helper never started");
+        locked_profile(&dir, "a", "testhost", orphan.id());
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_secs(5),
+        );
+        let gone = wait_dead(helper);
+        if !gone {
+            // SAFETY: test cleanup of the helper we just confirmed alive.
+            unsafe { libc::kill(helper as libc::pid_t, libc::SIGKILL) };
+        }
+        let _ = orphan.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(gone, "helper {helper} survived its exited owner");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reap_orphans_never_sigkills_a_bare_pid() {
+        // An owner outside a process group of its own: the escalation is
+        // `killpg` only, so it cannot reach a recycled pid either.
+        let dir = tmp_dir("orphan-bare");
+        let profile = dir.join("a");
+        let arg = format!("--user-data-dir={}", profile.display());
+        let mut owner = spawn_ready_with(STUBBORN, &[&arg], false);
+        locked_profile(&dir, "a", "testhost", owner.id());
+        reap_orphans_in(
+            &[(profile.clone(), vec![profile.clone()])],
+            "testhost",
+            Path::new("/proc"),
+            Duration::from_millis(50),
+        );
+        std::thread::sleep(Duration::from_millis(100));
+        let survived = matches!(owner.try_wait(), Ok(None));
+        let _ = owner.kill();
+        let _ = owner.wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(survived, "a bare pid was SIGKILLed");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proc_alive_reads_the_process_state() {
+        let mut child = spawn_ready(POLITE, &[]);
+        let pid = child.id();
+        assert!(proc_alive(Path::new("/proc"), pid));
+        terminate_child(&mut child, TEST_GRACE);
+        assert!(!proc_alive(Path::new("/proc"), pid));
+        let dir = tmp_dir("proc-zombie");
+        std::fs::create_dir_all(dir.join("42")).unwrap();
+        std::fs::write(dir.join("42").join("stat"), "42 (a b) c) Z 1 42").unwrap();
+        assert!(!proc_alive(&dir, 42), "a zombie is not alive");
+        std::fs::write(dir.join("42").join("stat"), "42 (a b) c) R 1 42").unwrap();
+        assert!(proc_alive(&dir, 42));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- phase 2: browser directories ------------------------------------
+
+    fn bmeta(uuid: &str, from: Option<&str>) -> BrowserMeta {
+        BrowserMeta {
+            uuid: uuid.to_string(),
+            name: "n".to_string(),
+            origin_group: None,
+            migrated_from: from.map(str::to_string),
+            binary: None,
+            persistence: None,
+        }
+    }
+
+    /// `dir/rel` with a file `f` inside, so it is not empty.
+    fn full_dir(dir: &Path, rel: &str) -> PathBuf {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join("f"), b"x").unwrap();
+        path
+    }
+
+    #[test]
+    fn run_sweep_removes_trash_and_empty_dirs_and_leaves_a_full_old_root() {
+        let dir = tmp_dir("run-sweep");
+        let trash = full_dir(&dir, &format!("{ROOT}/.trash-a-1-0/baseline"));
+        let old_trash = full_dir(&dir, &format!("{OLD_ROOT}/.trash-b-1-0"));
+        let kept = full_dir(&dir, &format!("{OLD_ROOT}/g"));
+        let empty = dir.join(ROOT).join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(PathBuf::from(ROOT).join(".trash-a-1-0")),
+                SweepStep::RemoveTree(PathBuf::from(OLD_ROOT).join(".trash-b-1-0")),
+                SweepStep::RemoveEmptyDir(PathBuf::from(ROOT).join("empty")),
+                SweepStep::RemoveEmptyDir(PathBuf::from(OLD_ROOT)),
+            ],
+        );
+        assert!(!trash.parent().unwrap().exists(), "trash kept");
+        assert!(!old_trash.exists(), "old-root trash kept");
+        assert!(!empty.exists(), "empty browser directory kept");
+        assert!(kept.join("f").exists(), "a non-empty old root lost content");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_a_tree_outside_the_state_dir() {
+        let dir = tmp_dir("run-sweep-outside");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let outside = full_dir(&dir, ".trash-outside");
+        run_sweep(
+            &state,
+            &[
+                SweepStep::RemoveTree(outside.clone()),
+                SweepStep::RemoveTree(PathBuf::from("..").join(".trash-outside")),
+                SweepStep::RemoveEmptyDir(PathBuf::from("..")),
+            ],
+        );
+        assert!(
+            outside.join("f").exists(),
+            "a tree outside the state dir was removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_a_tree_that_is_not_trash() {
+        let dir = tmp_dir("run-sweep-not-trash");
+        let browser = full_dir(&dir, &format!("{ROOT}/u/profile"));
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(PathBuf::from(ROOT).join("u")),
+                SweepStep::RemoveTree(PathBuf::from(ROOT)),
+            ],
+        );
+        assert!(browser.join("f").exists(), "a non-trash tree was removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_sweep_removes_a_trash_symlink_without_following_it() {
+        let dir = tmp_dir("run-sweep-symlink");
+        let target = full_dir(&dir, "elsewhere");
+        std::fs::create_dir_all(dir.join(ROOT)).unwrap();
+        let link = dir.join(ROOT).join(".trash-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveTree(
+                PathBuf::from(ROOT).join(".trash-link"),
+            )],
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err(), "symlink kept");
+        assert!(target.join("f").exists(), "the symlink was followed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_removes_a_trash_file() {
+        let dir = tmp_dir("run-sweep-file");
+        std::fs::create_dir_all(dir.join(OLD_ROOT)).unwrap();
+        let file = dir.join(OLD_ROOT).join(".trash-file");
+        std::fs::write(&file, b"x").unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveTree(
+                PathBuf::from(OLD_ROOT).join(".trash-file"),
+            )],
+        );
+        assert!(!file.exists(), "trash file kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // --- phase 3: copy leftovers and ephemeral browsers -------------------
+
+    fn in_browser(uuid: &str, name: &str) -> PathBuf {
+        PathBuf::from(ROOT).join(uuid).join(name)
+    }
+
+    #[test]
+    fn run_sweep_removes_copy_leftovers() {
+        let dir = tmp_dir("run-sweep-leftovers");
+        write_meta(&browser_dir(&dir, "u"), &bmeta("u", None)).unwrap();
+        let tmp = full_dir(&dir, &format!("{ROOT}/u/baseline.tmp"));
+        let meta_tmp = dir.join(ROOT).join("u").join(".meta.json.tmp");
+        std::fs::write(&meta_tmp, b"{").unwrap();
+        let old = full_dir(&dir, &format!("{ROOT}/u/profile.old"));
+        let profile = full_dir(&dir, &format!("{ROOT}/u/profile"));
+        // A meta temp file goes even where there is no meta.json.
+        std::fs::create_dir_all(dir.join(ROOT).join("m")).unwrap();
+        let lone_meta_tmp = dir.join(ROOT).join("m").join(".meta.json.tmp");
+        std::fs::write(&lone_meta_tmp, b"{").unwrap();
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(in_browser("u", "baseline.tmp")),
+                SweepStep::RemoveTree(in_browser("u", ".meta.json.tmp")),
+                SweepStep::RemoveTree(in_browser("u", "profile.old")),
+                SweepStep::RemoveTree(in_browser("m", ".meta.json.tmp")),
+            ],
+        );
+        assert!(!tmp.exists(), "baseline.tmp kept");
+        assert!(!meta_tmp.exists(), ".meta.json.tmp kept");
+        assert!(!lone_meta_tmp.exists(), "lone .meta.json.tmp kept");
+        assert!(!old.exists(), "profile.old kept next to profile");
+        assert!(profile.join("f").exists(), "profile lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_cleans_the_copy_leftovers_of_a_persistent_browser() {
+        use crate::browsers::{Baseline, PersistenceMeta};
+        let dir = tmp_dir("run-sweep-leftovers-persistent");
+        // An interrupted save or reset: what phase 3 leaves, with a
+        // `persistent` meta, with and without a baseline.
+        for (uuid, baseline) in [("s", Baseline::Saved), ("n", Baseline::None)] {
+            let mut meta = bmeta(uuid, None);
+            meta.persistence = Some(PersistenceMeta::Persistent { baseline });
+            write_meta(&browser_dir(&dir, uuid), &meta).unwrap();
+            full_dir(&dir, &format!("{ROOT}/{uuid}/baseline.tmp"));
+            full_dir(&dir, &format!("{ROOT}/{uuid}/profile.old"));
+            full_dir(&dir, &format!("{ROOT}/{uuid}/profile"));
+            full_dir(&dir, &format!("{ROOT}/{uuid}/baseline.old"));
+            run_sweep(
+                &dir,
+                &[
+                    SweepStep::RemoveTree(in_browser(uuid, "baseline.tmp")),
+                    SweepStep::RemoveTree(in_browser(uuid, "profile.old")),
+                    SweepStep::Rename {
+                        from: in_browser(uuid, "baseline.old"),
+                        to: in_browser(uuid, "baseline"),
+                    },
+                ],
+            );
+            let root = dir.join(ROOT).join(uuid);
+            assert!(!root.join("baseline.tmp").exists(), "{uuid}: .tmp kept");
+            assert!(!root.join("profile.old").exists(), "{uuid}: .old kept");
+            assert!(root.join("profile/f").exists(), "{uuid}: profile lost");
+            assert!(
+                root.join("baseline/f").exists(),
+                "{uuid}: baseline.old not renamed back"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_leaves_the_copy_leftovers_of_a_browser_whose_meta_names_another_uuid() {
+        let dir = tmp_dir("run-sweep-leftovers-other-uuid");
+        write_meta(&browser_dir(&dir, "b1"), &bmeta("someone-else", None)).unwrap();
+        full_dir(&dir, &format!("{ROOT}/b1/baseline.tmp"));
+        full_dir(&dir, &format!("{ROOT}/b1/profile"));
+        full_dir(&dir, &format!("{ROOT}/b1/profile.old"));
+        full_dir(&dir, &format!("{ROOT}/b1/baseline.old"));
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(in_browser("b1", "baseline.tmp")),
+                SweepStep::RemoveTree(in_browser("b1", "profile.old")),
+                SweepStep::Rename {
+                    from: in_browser("b1", "baseline.old"),
+                    to: in_browser("b1", "baseline"),
+                },
+            ],
+        );
+        let root = dir.join(ROOT).join("b1");
+        assert!(root.join("baseline.tmp/f").exists(), ".tmp removed");
+        assert!(root.join("profile.old/f").exists(), ".old removed");
+        assert!(root.join("baseline.old/f").exists(), ".old renamed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_an_old_target_without_its_target_and_other_names() {
+        let dir = tmp_dir("run-sweep-old-alone");
+        write_meta(&browser_dir(&dir, "u"), &bmeta("u", None)).unwrap();
+        let old = full_dir(&dir, &format!("{ROOT}/u/baseline.old"));
+        let profile = full_dir(&dir, &format!("{ROOT}/u/profile"));
+        let nested = full_dir(&dir, &format!("{ROOT}/u/profile/baseline.tmp"));
+        let outside = full_dir(&dir, "elsewhere/u/profile.tmp");
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::RemoveTree(in_browser("u", "baseline.old")),
+                SweepStep::RemoveTree(in_browser("u", "profile")),
+                SweepStep::RemoveTree(in_browser("u", "profile").join("baseline.tmp")),
+                SweepStep::RemoveTree(PathBuf::from("elsewhere/u/profile.tmp")),
+            ],
+        );
+        assert!(old.join("f").exists(), "the only baseline was removed");
+        assert!(profile.join("f").exists(), "a profile was removed");
+        assert!(
+            nested.join("f").exists(),
+            "a tree inside a profile was removed"
+        );
+        assert!(
+            outside.join("f").exists(),
+            "a leftover name outside the root was removed"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_renames_an_old_target_back() {
+        let dir = tmp_dir("run-sweep-rename");
+        write_meta(&browser_dir(&dir, "u"), &bmeta("u", None)).unwrap();
+        full_dir(&dir, &format!("{ROOT}/u/profile.old"));
+        run_sweep(
+            &dir,
+            &[SweepStep::Rename {
+                from: in_browser("u", "profile.old"),
+                to: in_browser("u", "profile"),
+            }],
+        );
+        let root = dir.join(ROOT).join("u");
+        assert!(root.join("profile").join("f").exists(), "not renamed back");
+        assert!(!root.join("profile.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_refuses_renames_it_did_not_plan() {
+        let dir = tmp_dir("run-sweep-rename-refused");
+        let root = dir.join(ROOT);
+        for uuid in ["a", "b", "c", "d"] {
+            write_meta(&browser_dir(&dir, uuid), &bmeta(uuid, None)).unwrap();
+        }
+        // Onto an existing (even empty) target: rename(2) would replace it.
+        full_dir(&dir, &format!("{ROOT}/a/profile.old"));
+        std::fs::create_dir_all(root.join("a").join("profile")).unwrap();
+        // Across browser directories, and between unrelated names.
+        full_dir(&dir, &format!("{ROOT}/b/profile.old"));
+        full_dir(&dir, &format!("{ROOT}/c/baseline.old"));
+        full_dir(&dir, &format!("{ROOT}/d/meta.json.old"));
+        run_sweep(
+            &dir,
+            &[
+                SweepStep::Rename {
+                    from: in_browser("a", "profile.old"),
+                    to: in_browser("a", "profile"),
+                },
+                SweepStep::Rename {
+                    from: in_browser("b", "profile.old"),
+                    to: in_browser("x", "profile"),
+                },
+                SweepStep::Rename {
+                    from: in_browser("c", "baseline.old"),
+                    to: in_browser("c", "profile"),
+                },
+                SweepStep::Rename {
+                    from: in_browser("d", "meta.json.old"),
+                    to: in_browser("d", "meta.json"),
+                },
+                SweepStep::Rename {
+                    from: PathBuf::from("..").join("profile.old"),
+                    to: PathBuf::from("..").join("profile"),
+                },
+            ],
+        );
+        assert!(root.join("a/profile.old/f").exists(), "replaced a target");
+        assert!(
+            root.join("b/profile.old/f").exists(),
+            "moved across browsers"
+        );
+        assert!(!root.join("x").exists(), "moved across browsers");
+        assert!(
+            root.join("c/baseline.old/f").exists(),
+            "renamed to another target"
+        );
+        assert!(
+            root.join("d/meta.json.old/f").exists(),
+            "renamed a non-copy name"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The meta.json texts of a browser `uuid` of each kind the sweep must
+    /// leave alone, by label: unknown persistence, unreadable, missing.
+    fn untouchable_metas() -> Vec<(&'static str, Option<String>)> {
+        let base = r#""uuid":"p","name":"n","origin_group":null,"migrated_from":null"#;
+        vec![
+            (
+                "unknown",
+                Some(format!(r#"{{{base},"persistence":{{"kind":"later"}}}}"#)),
+            ),
+            ("unreadable", Some("{".to_string())),
+            ("missing", None),
+        ]
+    }
+
+    #[test]
+    fn run_sweep_touches_no_copy_leftover_of_a_browser_with_an_unknown_or_unreadable_meta() {
+        let dir = tmp_dir("run-sweep-untouchable");
+        let mut steps = Vec::new();
+        for (uuid, json) in untouchable_metas() {
+            let browser = browser_with_meta(&dir, uuid, json.as_deref());
+            for name in ["baseline.tmp", "profile.tmp", "profile.old", "baseline.old"] {
+                full_dir(&browser, name);
+            }
+            steps.extend([
+                SweepStep::RemoveTree(in_browser(uuid, "baseline.tmp")),
+                SweepStep::RemoveTree(in_browser(uuid, "profile.tmp")),
+                SweepStep::RemoveTree(in_browser(uuid, "profile.old")),
+                SweepStep::Rename {
+                    from: in_browser(uuid, "baseline.old"),
+                    to: in_browser(uuid, "baseline"),
+                },
+            ]);
+        }
+        run_sweep(&dir, &steps);
+        for (uuid, _) in untouchable_metas() {
+            let browser = dir.join(ROOT).join(uuid);
+            for name in ["baseline.tmp", "profile.tmp", "profile.old", "baseline.old"] {
+                assert!(
+                    browser.join(name).join("f").exists(),
+                    "{uuid}: {name} touched"
+                );
+            }
+            assert!(!browser.join("baseline").exists(), "{uuid}: renamed");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn browser_with_meta(dir: &Path, uuid: &str, meta: Option<&str>) -> PathBuf {
+        let path = full_dir(dir, &format!("{ROOT}/{uuid}/profile"));
+        let browser = path.parent().unwrap().to_path_buf();
+        if let Some(json) = meta {
+            std::fs::write(browser.join("meta.json"), json).unwrap();
+        }
+        browser
+    }
+
+    #[test]
+    fn run_sweep_removes_an_ephemeral_browser() {
+        let dir = tmp_dir("run-sweep-ephemeral");
+        let mut meta = bmeta("e", None);
+        meta.persistence = Some(crate::browsers::PersistenceMeta::Ephemeral);
+        let browser = browser_with_meta(&dir, "e", None);
+        write_meta(&browser, &meta).unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveEphemeral(PathBuf::from(ROOT).join("e"))],
+        );
+        assert!(!browser.exists(), "ephemeral browser kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_never_removes_a_browser_whose_meta_names_another_uuid() {
+        let dir = tmp_dir("run-sweep-ephemeral-other-uuid");
+        let mut meta = bmeta("someone-else", None);
+        meta.persistence = Some(crate::browsers::PersistenceMeta::Ephemeral);
+        let browser = browser_with_meta(&dir, "e", None);
+        write_meta(&browser, &meta).unwrap();
+        run_sweep(
+            &dir,
+            &[SweepStep::RemoveEphemeral(PathBuf::from(ROOT).join("e"))],
+        );
+        assert!(browser.join("profile/f").exists(), "browser removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_sweep_never_removes_a_browser_whose_meta_is_not_ephemeral() {
+        let dir = tmp_dir("run-sweep-not-ephemeral");
+        let base = r#""uuid":"p","name":"n","origin_group":null,"migrated_from":null"#;
+        let cases = [
+            (
+                "persistent",
+                Some(format!(
+                    r#"{{{base},"persistence":{{"kind":"persistent"}}}}"#
+                )),
+            ),
+            ("phase2", Some(format!("{{{base}}}"))),
+            (
+                "unknown",
+                Some(format!(r#"{{{base},"persistence":{{"kind":"later"}}}}"#)),
+            ),
+            ("unreadable", Some("{".to_string())),
+            ("missing", None),
+        ];
+        let mut steps = Vec::new();
+        for (uuid, json) in &cases {
+            browser_with_meta(&dir, uuid, json.as_deref());
+            steps.push(SweepStep::RemoveEphemeral(PathBuf::from(ROOT).join(uuid)));
+        }
+        // Not a browser directory: the root itself, and a path inside one.
+        let mut meta = bmeta("e", None);
+        meta.persistence = Some(crate::browsers::PersistenceMeta::Ephemeral);
+        let inner = browser_with_meta(&dir, "e", None).join("profile");
+        write_meta(&inner, &meta).unwrap();
+        write_meta(&dir.join(ROOT), &meta).unwrap();
+        steps.push(SweepStep::RemoveEphemeral(in_browser("e", "profile")));
+        steps.push(SweepStep::RemoveEphemeral(PathBuf::from(ROOT)));
+        run_sweep(&dir, &steps);
+        for (uuid, _) in &cases {
+            assert!(
+                dir.join(ROOT).join(uuid).join("profile/f").exists(),
+                "{uuid} browser removed"
+            );
+        }
+        assert!(
+            inner.join("f").exists(),
+            "a profile was removed as ephemeral"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_are_every_browser_profile_with_its_pre_migration_path() {
+        let state = Path::new("/s");
+        let scan = crate::browsers::Scan {
+            browsers: vec![
+                crate::browsers::ScanEntry {
+                    name: "a".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("a", Some("g"))),
+                    children: vec!["meta.json".into(), "profile".into()],
+                },
+                crate::browsers::ScanEntry {
+                    name: "b".to_string(),
+                    meta: crate::browsers::MetaRead::Missing,
+                    children: vec!["profile".into()],
+                },
+                crate::browsers::ScanEntry {
+                    name: ".trash-c-1-0".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("c", None)),
+                    children: vec!["profile".into()],
+                },
+            ],
+            old: vec!["x".to_string()],
+        };
+        let a = profile_path(&browser_dir(state, "a"));
+        let b = profile_path(&browser_dir(state, "b"));
+        assert_eq!(
+            orphan_candidates(state, &scan),
+            vec![
+                (a.clone(), vec![a, state.join(OLD_ROOT).join("g")]),
+                (b.clone(), vec![b]),
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_pinned_uses_the_pinned_candidate_when_present() {
+        let dir = tmp_dir("pinned-present");
+        touch_exec(&dir.join("chromium"));
+        touch_exec(&dir.join("google-chrome"));
+        let path = std::env::join_paths([&dir]).unwrap();
+        assert_eq!(
+            resolve_pinned_in(Some("google-chrome"), &path),
+            Some(("google-chrome".to_string(), dir.join("google-chrome")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_pinned_falls_back_to_the_first_candidate_when_absent() {
+        let dir = tmp_dir("pinned-absent");
+        touch_exec(&dir.join("chromium-browser"));
+        touch_exec(&dir.join("google-chrome"));
+        let path = std::env::join_paths([&dir]).unwrap();
+        let expected = Some(("chromium-browser".to_string(), dir.join("chromium-browser")));
+        assert_eq!(resolve_pinned_in(Some("chromium"), &path), expected);
+        assert_eq!(resolve_pinned_in(None, &path), expected);
+        // A name that is no candidate is treated as absent.
+        assert_eq!(resolve_pinned_in(Some("firefox"), &path), expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_pinned_skips_a_pinned_name_that_is_not_executable() {
+        let dir = tmp_dir("pinned-not-executable");
+        std::fs::write(dir.join("google-chrome"), b"not a program").unwrap();
+        touch_exec(&dir.join("chromium-browser"));
+        let path = std::env::join_paths([&dir]).unwrap();
+        assert_eq!(
+            resolve_pinned_in(Some("google-chrome"), &path),
+            Some(("chromium-browser".to_string(), dir.join("chromium-browser")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_pinned_finds_nothing_in_an_empty_path() {
+        assert_eq!(resolve_pinned_in(None, &OsString::from("")), None);
+        assert_eq!(
+            resolve_pinned_in(Some("chromium"), &OsString::from("")),
+            None
+        );
+    }
+
+    #[test]
+    fn debugging_port_arg_is_zero_without_a_port_and_explicit_with_one() {
+        assert_eq!(debugging_port_arg(None), "--remote-debugging-port=0");
+        assert_eq!(
+            debugging_port_arg(Some(9333)),
+            "--remote-debugging-port=9333"
+        );
+    }
+
+    fn trash_entries(dir: &Path) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with(TRASH_PREFIX))
+            })
+            .collect();
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn remove_all_at_exit_renames_everything_away_and_deletes_it() {
+        let dir = tmp_dir("exit-removes");
+        let a = dir.join("a");
+        let b = dir.join("b");
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d.join("profile")).unwrap();
+            std::fs::write(d.join("profile/f"), b"x").unwrap();
+        }
+        remove_all_at_exit(vec![a.clone(), b.clone()], Instant::now() + EXIT_BUDGET);
+        assert!(!a.exists() && !b.exists());
+        assert!(trash_entries(&dir).is_empty(), "trash left after the wait");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_all_at_exit_stops_waiting_at_the_deadline_and_leaves_the_rest_as_trash() {
+        let dir = tmp_dir("exit-deadline");
+        let fast = dir.join("fast");
+        let slow = dir.join("slow");
+        for d in [&fast, &slow] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(d.join("f"), b"x").unwrap();
+        }
+        // The slow deletion blocks until released (or, should the call
+        // wrongly wait for it, gives up after HANG without deleting).
+        const HANG: Duration = Duration::from_secs(10);
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let budget = Duration::from_secs(1);
+        let started = Instant::now();
+        remove_all_by(
+            &[fast.clone(), slow.clone()],
+            started + budget,
+            move |trash| {
+                let name = trash.file_name().unwrap().to_string_lossy().into_owned();
+                if name.contains("slow") {
+                    let held = held.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = held.recv_timeout(HANG);
+                } else {
+                    std::fs::remove_dir_all(trash).unwrap();
+                }
+            },
+        );
+        let took = started.elapsed();
+        assert!(took >= budget, "returned before the deadline: {took:?}");
+        assert!(
+            took < budget + HANG / 2,
+            "waited past the deadline: {took:?}"
+        );
+        let left = trash_entries(&dir);
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert!(
+            left[0]
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains("slow"),
+            "{left:?}"
+        );
+        assert!(
+            left[0].join("f").exists(),
+            "the cut-off trash is not on disk"
+        );
+        assert!(!fast.exists() && !slow.exists());
+        drop(release);
+        // The public entry point also returns at once on a deadline in the past.
+        let b = dir.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        let started = Instant::now();
+        remove_all_at_exit(vec![b.clone()], Instant::now());
+        assert!(started.elapsed() < HANG / 2);
+        assert!(!b.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_all_at_exit_renames_every_directory_before_any_deletion() {
+        let dir = tmp_dir("exit-order");
+        let dirs: Vec<PathBuf> = (0..3).map(|i| dir.join(format!("d{i}"))).collect();
+        for d in &dirs {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        // What each deletion saw when it began; it deletes nothing, so each
+        // sees the whole picture.
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let record = Arc::clone(&seen);
+        let (originals, root) = (dirs.clone(), dir.clone());
+        remove_all_by(&dirs, Instant::now() + Duration::from_secs(30), move |_| {
+            let originals_gone = originals.iter().all(|d| !d.exists());
+            let trash = trash_entries(&root).len();
+            record
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((originals_gone, trash));
+        });
+        let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(seen, vec![(true, 3); 3]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_include_an_old_directory_still_owed_its_rename() {
+        let state = Path::new("/s");
+        let scan = crate::browsers::Scan {
+            browsers: vec![
+                // Owed: migrated_from "g", no profile/, browsers/g exists.
+                crate::browsers::ScanEntry {
+                    name: "a".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("a", Some("g"))),
+                    children: vec!["meta.json".into()],
+                },
+                // No profile/ and its old directory is gone: nothing to reap.
+                crate::browsers::ScanEntry {
+                    name: "b".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("b", Some("h"))),
+                    children: vec!["meta.json".into()],
+                },
+                // Not migrated, no profile/: nothing.
+                crate::browsers::ScanEntry {
+                    name: "c".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("c", None)),
+                    children: vec!["meta.json".into()],
+                },
+            ],
+            old: vec!["g".to_string()],
+        };
+        let old = state.join(OLD_ROOT).join("g");
+        assert_eq!(
+            orphan_candidates(state, &scan),
+            vec![(old.clone(), vec![old])]
+        );
+    }
+
+    fn migration_steps() -> Vec<MigrationStep> {
+        vec![
+            MigrationStep::CreateMeta(bmeta("u1", Some("g1"))),
+            MigrationStep::CreateMeta(bmeta("u2", Some("g2"))),
+            MigrationStep::Link {
+                group_uuid: "g1".into(),
+                browser_uuid: "u1".into(),
+            },
+            MigrationStep::Rename {
+                old: "g1".into(),
+                browser_uuid: "u1".into(),
+            },
+            MigrationStep::Rename {
+                old: "g2".into(),
+                browser_uuid: "u2".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn run_migration_writes_metas_then_links_once_then_renames() {
+        let dir = tmp_dir("migrate");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        full_dir(&dir, &format!("{OLD_ROOT}/g2"));
+        let mut calls = Vec::new();
+        let problems = run_migration(&dir, &migration_steps(), |links| {
+            // Metas first, renames only after the write.
+            assert!(matches!(
+                read_meta(&browser_dir(&dir, "u2")),
+                crate::browsers::MetaRead::Ok(_)
+            ));
+            assert!(
+                dir.join(OLD_ROOT).join("g1").exists(),
+                "renamed before the write"
+            );
+            calls.push(links.to_vec());
+            true
+        });
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(calls, vec![vec![("g1".to_string(), "u1".to_string())]]);
+        for (old, uuid) in [("g1", "u1"), ("g2", "u2")] {
+            assert!(profile_path(&browser_dir(&dir, uuid)).join("f").exists());
+            assert!(!dir.join(OLD_ROOT).join(old).exists());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_migration_renames_nothing_when_the_state_write_fails() {
+        let dir = tmp_dir("migrate-write-fails");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        full_dir(&dir, &format!("{OLD_ROOT}/g2"));
+        let problems = run_migration(&dir, &migration_steps(), |_| false);
+        assert!(
+            problems.is_empty(),
+            "the write reports itself: {problems:?}"
+        );
+        assert!(dir.join(OLD_ROOT).join("g1").join("f").exists());
+        assert!(dir.join(OLD_ROOT).join("g2").join("f").exists());
+        // The metas stay: the next start reuses them (replay).
+        assert!(matches!(
+            read_meta(&browser_dir(&dir, "u1")),
+            crate::browsers::MetaRead::Ok(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_migration_reports_a_failed_rename_and_does_the_others() {
+        let dir = tmp_dir("migrate-rename-fails");
+        // g1 is gone, so its rename fails; g2 still moves.
+        full_dir(&dir, &format!("{OLD_ROOT}/g2"));
+        let problems = run_migration(&dir, &migration_steps(), |_| true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("g1"), "{problems:?}");
+        assert!(profile_path(&browser_dir(&dir, "u2")).join("f").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_migration_skips_link_and_rename_of_a_meta_it_could_not_write() {
+        let dir = tmp_dir("migrate-meta-fails");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        // The root is a file: no browser directory can be made.
+        std::fs::write(dir.join(ROOT), b"").unwrap();
+        let mut links_seen = None;
+        let problems = run_migration(&dir, &migration_steps(), |links| {
+            links_seen = Some(links.to_vec());
+            true
+        });
+        assert_eq!(links_seen, Some(Vec::new()));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(dir.join(OLD_ROOT).join("g1").join("f").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_failing_keeps_the_directory() {
+        let dir = tmp_dir("spawn-linked-fails");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", None)).unwrap();
+        let got = spawn_existing(&dir, "u1", |_| Err::<(), _>(BrowserError::NoBinary));
+        assert!(got.is_err());
+        assert!(browser_dir(&dir, "u1").join("meta.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_finishes_an_owed_migration_rename_first() {
+        let dir = tmp_dir("spawn-owed-rename");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
+        assert!(got.unwrap(), "spawned before the old profile was moved in");
+        assert!(!dir.join(OLD_ROOT).join("g1").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_never_renames_a_migrated_from_that_leaves_the_old_root() {
+        let dir = tmp_dir("spawn-bad-old-name");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("../x"))).unwrap();
+        // `browsers/../x` names this directory: it must not become the profile.
+        full_dir(&dir, "x");
+        std::fs::create_dir_all(dir.join(OLD_ROOT)).unwrap();
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
+        assert!(
+            !got.unwrap(),
+            "a directory outside the old root was moved in"
+        );
+        assert!(dir.join("x").join("f").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn orphan_candidates_ignore_a_migrated_from_that_leaves_the_old_root() {
+        let state = Path::new("/s");
+        let scan = crate::browsers::Scan {
+            browsers: vec![
+                crate::browsers::ScanEntry {
+                    name: "a".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("a", Some("../x"))),
+                    children: vec!["meta.json".into(), "profile".into()],
+                },
+                crate::browsers::ScanEntry {
+                    name: "b".to_string(),
+                    meta: crate::browsers::MetaRead::Ok(bmeta("b", Some("a/b"))),
+                    children: vec!["meta.json".into()],
+                },
+            ],
+            old: vec!["a/b".to_string()],
+        };
+        let a = profile_path(&browser_dir(state, "a"));
+        assert_eq!(orphan_candidates(state, &scan), vec![(a.clone(), vec![a])]);
+    }
+
+    #[test]
+    fn a_failed_owed_rename_names_both_directories() {
+        let err = BrowserError::Migration {
+            old: PathBuf::from("/s/browsers/g1"),
+            target: PathBuf::from("/s/browser-profiles/u1/profile"),
+            error: std::io::Error::from_raw_os_error(libc::EXDEV),
+        };
+        let text = err.to_string();
+        assert!(text.contains("/s/browsers/g1"), "{text}");
+        assert!(text.contains("/s/browser-profiles/u1/profile"), "{text}");
+        assert!(text.contains("by hand"), "{text}");
+    }
+
+    #[test]
+    fn run_migration_reports_a_failed_rename_with_both_directories() {
+        let dir = tmp_dir("migrate-rename-text");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        // The target's parent is a file: the rename cannot land.
+        std::fs::create_dir_all(dir.join(ROOT)).unwrap();
+        std::fs::write(browser_dir(&dir, "u1"), b"").unwrap();
+        let steps = vec![crate::browsers::MigrationStep::Rename {
+            old: "g1".to_string(),
+            browser_uuid: "u1".to_string(),
+        }];
+        let problems = run_migration(&dir, &steps, |_| true);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        let old = dir.join(OLD_ROOT).join("g1");
+        let target = profile_path(&browser_dir(&dir, "u1"));
+        assert!(
+            problems[0].contains(&old.display().to_string()),
+            "{problems:?}"
+        );
+        assert!(
+            problems[0].contains(&target.display().to_string()),
+            "{problems:?}"
+        );
+        assert!(problems[0].contains("by hand"), "{problems:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_with_the_old_profile_gone_spawns_fresh() {
+        let dir = tmp_dir("spawn-old-gone");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.to_path_buf()));
+        assert_eq!(got.unwrap(), profile_path(&browser_dir(&dir, "u1")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawn_existing_does_not_spawn_when_the_owed_rename_fails() {
         use std::os::unix::fs::PermissionsExt as _;
         // SAFETY: `geteuid` is a pure read of the calling process's identity.
         if unsafe { libc::geteuid() } == 0 {
             return; // root ignores the directory permissions this relies on
         }
-        let dir = tmp_dir("sweep-trash");
-        let root = profiles_root(&dir);
-        let trash = root.join(format!("{TRASH_PREFIX}{UUID_A}-1-0"));
-        std::fs::create_dir_all(trash.join("Default")).unwrap();
-        std::fs::write(trash.join("Default").join("Cookies"), b"x").unwrap();
-        // Undeletable, like a tree the background remover is halfway through.
-        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o500)).unwrap();
-
+        let dir = tmp_dir("spawn-owed-rename-fails");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        let old_root = dir.join(OLD_ROOT);
+        std::fs::set_permissions(&old_root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut spawned = false;
+        let got = spawn_existing(&dir, "u1", |_| {
+            spawned = true;
+            Ok(())
+        });
+        std::fs::set_permissions(&old_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(got, Err(BrowserError::Migration { .. })));
         assert!(
-            sweep_profiles(&dir, &live_set(&[UUID_B])).is_ok(),
-            "a trash directory the sweep could not remove was reported as an error"
+            !spawned,
+            "spawned on a fresh profile while the old one waits"
         );
-
-        // A *real* stale profile that cannot be removed is still an error.
-        let stale = root.join(UUID_A);
-        std::fs::create_dir_all(stale.join("Default")).unwrap();
-        std::fs::write(stale.join("Default").join("Cookies"), b"x").unwrap();
-        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o500)).unwrap();
-        assert!(sweep_profiles(&dir, &live_set(&[UUID_B])).is_err());
-
-        std::fs::set_permissions(&trash, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(old_root.join("g1").join("f").exists());
+        assert!(!profile_path(&browser_dir(&dir, "u1")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn remove_profile_is_idempotent() {
-        let dir = tmp_dir("remove");
-        let profile = profile_dir(&dir, UUID_B);
-        std::fs::create_dir_all(&profile).unwrap();
-        remove_profile(&profile).unwrap();
-        remove_profile(&profile).unwrap(); // missing dir is success
-        assert!(!profile.exists());
+    fn spawn_existing_renames_a_set_aside_profile_back_before_spawning() {
+        let dir = tmp_dir("spawn-restore-old");
+        let browser = browser_dir(&dir, "u1");
+        write_meta(&browser, &bmeta("u1", None)).unwrap();
+        full_dir(&browser, "profile.old");
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
+        assert!(
+            got.unwrap(),
+            "spawned on a fresh profile next to profile.old"
+        );
+        assert!(!browser.join("profile.old").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_restores_profile_old_even_without_a_readable_meta() {
+        let dir = tmp_dir("spawn-restore-old-no-meta");
+        let browser = browser_dir(&dir, "u1");
+        full_dir(&browser, "profile.old");
+        std::fs::write(browser.join("meta.json"), b"{").unwrap();
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("f").exists()));
+        assert!(
+            got.unwrap(),
+            "spawned on a fresh profile next to profile.old"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_restores_profile_old_and_leaves_an_owed_old_directory() {
+        let dir = tmp_dir("spawn-restore-old-and-owed");
+        let browser = browser_dir(&dir, "u1");
+        write_meta(&browser, &bmeta("u1", Some("g1"))).unwrap();
+        std::fs::create_dir_all(browser.join("profile.old")).unwrap();
+        std::fs::write(browser.join("profile.old/kept"), b"x").unwrap();
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        let got = spawn_existing(&dir, "u1", |profile| Ok(profile.join("kept").exists()));
+        assert!(got.unwrap(), "profile.old was not the profile spawned on");
+        assert!(dir.join(OLD_ROOT).join("g1/f").exists(), "old dir moved");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_does_not_spawn_when_restoring_profile_old_fails() {
+        let dir = tmp_dir("spawn-restore-old-fails");
+        let browser = browser_dir(&dir, "u1");
+        write_meta(&browser, &bmeta("u1", Some("g1"))).unwrap();
+        full_dir(&browser, "profile.old");
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        let mut spawned = false;
+        let got = spawn_existing_by(
+            &dir,
+            "u1",
+            |_| {
+                spawned = true;
+                Ok(())
+            },
+            |_, _| Err(std::io::Error::other("EXDEV")),
+        );
+        let Err(err) = got else {
+            panic!("started although profile.old could not be put back")
+        };
+        assert!(matches!(err, BrowserError::Restore(..)), "{err:?}");
+        assert!(
+            err.to_string().contains(&browser.display().to_string()),
+            "{err}"
+        );
+        assert!(!spawned, "spawned on a fresh profile next to profile.old");
+        assert!(browser.join("profile.old/f").exists(), "profile.old lost");
+        assert!(!profile_path(&browser).exists(), "a profile was made");
+        assert!(dir.join(OLD_ROOT).join("g1/f").exists(), "old dir lost");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spawn_existing_does_not_spawn_when_the_owed_rename_fails_whoever_runs_it() {
+        let dir = tmp_dir("spawn-owed-rename-fails-injected");
+        write_meta(&browser_dir(&dir, "u1"), &bmeta("u1", Some("g1"))).unwrap();
+        full_dir(&dir, &format!("{OLD_ROOT}/g1"));
+        let mut spawned = false;
+        let got = spawn_existing_by(
+            &dir,
+            "u1",
+            |_| {
+                spawned = true;
+                Ok(())
+            },
+            |_, _| Err(std::io::Error::other("EXDEV")),
+        );
+        assert!(matches!(got, Err(BrowserError::Migration { .. })));
+        assert!(!spawned);
+        assert!(dir.join(OLD_ROOT).join("g1/f").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn browser_profile_directories_are_created_private() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tmp_dir("profile-mode");
+        let profile = profile_path(&browser_dir(&dir, "u1"));
+        create_profile_dir(&profile).unwrap();
+        for path in [profile.parent().unwrap(), profile.as_path()] {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", path.display());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

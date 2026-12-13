@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,7 +15,10 @@ use vte4::{PtyFlags, Terminal, TerminalExt, TerminalExtManual};
 
 use crate::android::{self, Android};
 use crate::autostart;
-use crate::browser::{self, Browser, CapturedFrame, ProfileDisposition};
+use crate::browser::{self, Browser, BrowserParts, CapturedFrame, LivePids};
+use crate::browsers::{
+    self, BrowserModel, Effect, Event, MenuEntry, SpawnGate, Token, TokenSource, UserAction,
+};
 use crate::claude;
 use crate::cli::{ANDROID_ENV_KEYS, CDP_ENV_KEYS};
 use crate::codex;
@@ -195,8 +198,14 @@ const NAV_BURST_MS: u64 = 3000;
 
 /// CDP discovery: poll the profile's DevToolsActivePort file this often…
 const CDP_POLL_MS: u64 = 100;
-/// …and give up after this many attempts (10 s total).
+/// …and give up after this many attempts (10 s total): the browser is then
+/// stopped (`Event::CdpTimeout`).
 const CDP_POLL_TRIES: u32 = 100;
+
+/// The action group of a pane host's tab context menu.
+const TAB_ACTIONS: &str = "browser";
+/// The icon on the Browser tab of a persistent browser.
+const LOCK_ICON: &str = "changes-prevent-symbolic";
 
 /// Environment keys published into each tab's tmux session (see
 /// docs/superpowers/specs/2026-07-30-cdp-endpoint-design.md); the pair
@@ -423,14 +432,17 @@ pub struct Group {
     id: usize,
     /// Stable, never-reused identity of this group. Group *ids* are reused
     /// (`max(id) + 1` after a delete), so anything that outlives the group —
-    /// above all the browser profile directory — is keyed by this instead.
+    /// a browser's `origin_group`, the CLI's group references — uses this.
     uuid: String,
     name: String, // empty = unnamed, no header shown
     css: &'static str,
     last_active: usize,
-    /// The group's browser, if it has one. Dropping it kills Chromium, closes
-    /// the pane and removes the profile directory (see `browser::Browser`).
-    browser: Option<Browser>,
+    /// The browser this group shows, a uuid under
+    /// `<state_dir>/browser-profiles/` and a key of `App::browsers`;
+    /// persisted as `SavedGroup::browser`. Set when the group creates a
+    /// browser, cleared once that browser is gone or doomed (see
+    /// `App::browser_event`).
+    browser_uuid: Option<String>,
     /// The Android pane, in at most one group at a time (one Waydroid per
     /// machine). Dropping it stops the session and closes the pane.
     android: Option<Android>,
@@ -531,6 +543,9 @@ struct PaneHost {
     /// Set while the app adds, removes or selects pages itself, so the view's
     /// signals do not echo those changes back as messages.
     syncing: Rc<Cell<bool>>,
+    /// What the group's browser menu offers now (`None`: no linked browser);
+    /// the tab context menu enables its actions from it.
+    browser_menu: Rc<Cell<Option<browsers::Menu>>>,
 }
 
 impl PaneHost {
@@ -592,11 +607,68 @@ impl PaneHost {
             }
         });
 
+        // The Browser tab's context menu: its actions live on the host and
+        // are enabled, on opening, only for the Browser page and only as far
+        // as the browser's menu allows; a disabled entry is hidden.
+        let browser_menu: Rc<Cell<Option<browsers::Menu>>> = Rc::new(Cell::new(None));
+        let actions = gio::SimpleActionGroup::new();
+        let menu = gio::Menu::new();
+        let mut entries = Vec::new();
+        for entry in MenuEntry::ALL {
+            let simple = gio::SimpleAction::new(entry.name(), None);
+            simple.set_enabled(false);
+            simple.connect_activate({
+                let input = input.clone();
+                // "Close browser" has its own message, as on the header menu.
+                move |_, _| {
+                    let _ = input.send(match entry.action() {
+                        Some(action) => Msg::BrowserAction(action),
+                        None => Msg::CloseBrowser,
+                    });
+                }
+            });
+            actions.add_action(&simple);
+            let item = gio::MenuItem::new(
+                Some(entry.label()),
+                Some(&format!("{TAB_ACTIONS}.{}", entry.name())),
+            );
+            item.set_attribute_value("hidden-when", Some(&"action-disabled".to_variant()));
+            menu.append_item(&item);
+            entries.push((entry, simple));
+        }
+        root.insert_action_group(TAB_ACTIONS, Some(&actions));
+        view.set_menu_model(Some(&menu));
+        view.connect_setup_menu({
+            let browser_menu = browser_menu.clone();
+            move |_, page| {
+                let is_browser = page.is_some_and(|page| {
+                    PaneKind::from_widget_name(page.child().widget_name().as_str())
+                        == Some(PaneKind::Browser)
+                });
+                let offered = browser_menu.get().filter(|_| is_browser);
+                for (entry, action) in &entries {
+                    action.set_enabled(offered.is_some_and(|menu| entry.enabled(&menu)));
+                }
+            }
+        });
+
         Self {
             root,
             view,
             pages: RefCell::new(Vec::new()),
             syncing,
+            browser_menu,
+        }
+    }
+
+    /// Record what the group's browser menu offers, and show the lock on
+    /// the Browser tab of a persistent browser.
+    fn set_browser_menu(&self, menu: Option<browsers::Menu>) {
+        self.browser_menu.set(menu);
+        if let Some(page) = self.page(PaneKind::Browser) {
+            let lock = menu.is_some_and(|menu| menu.lock);
+            let icon = lock.then(|| gio::ThemedIcon::new(LOCK_ICON));
+            page.set_icon(icon.as_ref());
         }
     }
 
@@ -713,8 +785,40 @@ pub struct App {
     /// Tracked explicitly so detaching works even after the group was pruned.
     attached_host: Option<usize>,
     /// Groups still waiting for their browser to be restored after a restart,
-    /// active group first. Drained one per idle callback.
+    /// active group first, and groups whose browser was asked for before
+    /// start-up maintenance was done. Drained one per idle callback once
+    /// `browser_maintenance_done`.
     pending_browser_restore: Vec<usize>,
+    /// The groups of `pending_browser_restore` the user queued (Alt-2, the
+    /// CLI) rather than the start-up restore.
+    queued_by_user: HashMap<usize, QueuedStart>,
+    /// Dialog notices of the start-up restore batch, shown as one dialog
+    /// once its queue is drained (`hold_dialog`).
+    held_notices: Vec<String>,
+    /// Every browser's lifecycle model, by browser uuid: linked or not,
+    /// doomed ones included. The only owner of a browser's runtime state.
+    browsers: HashMap<String, BrowserModel>,
+    /// The running Chromiums, by incarnation. Stopped only by taking one out
+    /// and apart (`exec_stop`, a death, `shutdown`); dropping one whole is a
+    /// bug path that kills Chromium at once (see `browser::Browser`).
+    browser_handles: HashMap<Token, Browser>,
+    /// Browsers whose last `WriteMeta` failed: the meta is written again at
+    /// the end of each later `browser_run` for them and once at exit, until
+    /// it lands.
+    meta_unwritten: HashSet<String>,
+    /// Set while a start-up restore runs its browser's events: a failed
+    /// start is then shown once per batch (`browser_restore_error_shown`).
+    restoring_browser: bool,
+    /// Hands every browser spawn a fresh incarnation token.
+    tokens: TokenSource,
+    /// Pids of the browser children not yet reaped, for the exit path.
+    live_pids: LivePids,
+    /// Panes of browsers being stopped off the GTK thread, unparented but
+    /// alive until `Msg::BrowserStopped` says their Chromium is gone.
+    stopping_panes: HashMap<Token, klamottenkiste::WaylandPane>,
+    /// Whether start-up maintenance (orphans reaped, trash swept) is done;
+    /// no browser spawns before it.
+    browser_maintenance_done: bool,
     /// The group whose Android is waiting to be restored after a restart.
     /// One per machine, so at most one. Persisted as `android_owner` while
     /// it waits (see `state::android_owner_desired`).
@@ -723,7 +827,8 @@ pub struct App {
     /// browser, never restarted).
     browser_poll_running: bool,
     /// Whether a restore failure was already reported; keeps a broken setup
-    /// from stacking one dialog per group.
+    /// from stacking one dialog per group. Reset once the queue is drained
+    /// (`restore_failure_shown_after`).
     browser_restore_error_shown: bool,
     window: gtk::ApplicationWindow,
     input: relm4::Sender<Msg>,
@@ -757,13 +862,9 @@ pub struct App {
     monitor: Option<gio::FileMonitor>,
     /// Where the presentation model is persisted.
     state_path: PathBuf,
-    /// The state directory; browser profiles live under `browsers/` in it.
+    /// The state directory; browser directories live under
+    /// `browser-profiles/` in it.
     state_dir: PathBuf,
-    /// Group uuids were minted during this run's `state::load` and have not
-    /// reached disk yet. While this is set, the uuids are not stable across
-    /// restarts, so nothing may be deleted on the strength of them — see
-    /// [`profile_sweep_allowed`]. `Cell` because `save_state` takes `&self`.
-    uuids_unpersisted: Cell<bool>,
     /// Whether the "could not save state" notice was already shown; keeps a
     /// full disk from stacking one dialog per layout change.
     save_error_shown: Cell<bool>,
@@ -925,16 +1026,46 @@ pub enum Msg {
     HideSelectHint(u64),
     /// Open the "hold Shift to select" explanation dialog.
     ShowSelectHelp,
-    /// Alt-2: spawn the active group's browser if it has none, otherwise
-    /// toggle it between shown and hidden.
+    /// Alt-2, as `state::browser_key_step` decides: hide a visible area
+    /// that holds panes, bring an existing browser page to the front, show
+    /// the area for a browser that restarts by itself (a save or reset in
+    /// flight), and otherwise start the group's browser (`Event::Start`, or
+    /// a new one).
     ToggleBrowser,
-    /// Tear down the active group's browser: kill Chromium, close the pane,
-    /// remove the profile directory. The next Alt-2 spawns a fresh one.
+    /// Close the active group's browser (`Event::Close`): an ephemeral one
+    /// ends with its profile, a persistent one stops and is kept. A browser
+    /// only queued for a spawn is taken out of the queue instead.
     CloseBrowser,
-    /// The Chromium hosted by this group's browser exited on its own. Tears
-    /// down like `CloseBrowser`, but keeps the profile directory so the
-    /// session survives the crash.
-    BrowserDied(usize),
+    /// The Chromium of incarnation `token` of browser `uuid` exited on its
+    /// own: reap what is left of it, close the pane, then `Event::Died`.
+    BrowserDied {
+        uuid: String,
+        token: Token,
+    },
+    /// A browser stopped off the GTK thread has exited and been reaped: its
+    /// pane, kept in `stopping_panes` until now, is closed, then
+    /// `Event::Stopped`.
+    BrowserStopped {
+        uuid: String,
+        token: Token,
+    },
+    /// A save or reset copy of browser `uuid` finished (`Event::CopyDone`).
+    BrowserCopyDone {
+        uuid: String,
+        result: Result<(), browsers::CopyError>,
+    },
+    /// A browser menu action on the active group's browser, from the header
+    /// popover or the tab menu: asks for confirmation where `confirm` says
+    /// so, else goes on.
+    BrowserAction(UserAction),
+    /// The user confirmed `action` on browser `uuid`.
+    BrowserActionConfirmed {
+        uuid: String,
+        action: UserAction,
+    },
+    /// Start-up browser maintenance (orphan reaping, the trash sweep) is
+    /// done: browsers may spawn, and the queued ones do now.
+    BrowserMaintenanceDone,
     /// The user dragged the terminal/browser divider.
     BrowserSplitChanged,
     /// Timer tick: reap exited Chromium processes.
@@ -943,9 +1074,15 @@ pub enum Msg {
     RestoreBrowser(usize),
     /// Restart restore: bring this group's Android back, hidden.
     RestoreAndroid(usize),
-    /// CDP discovery finished for this group's browser: the endpoint, or
-    /// `None` when `DevToolsActivePort` never appeared or never parsed.
-    CdpReady(usize, Option<browser::CdpEndpoint>),
+    /// CDP discovery finished for incarnation `token` of browser `uuid`:
+    /// the endpoint (`Event::CdpReady`), or `None` when `DevToolsActivePort`
+    /// never appeared or never parsed within the poll's 10 s
+    /// (`Event::CdpTimeout`).
+    CdpReady {
+        uuid: String,
+        token: Token,
+        endpoint: Option<browser::CdpEndpoint>,
+    },
     /// Copy the active group's CDP endpoint URL to the clipboard.
     CopyCdpEndpoint,
     /// The user picked a tab in a group's pane area: group id, pane. Acted
@@ -1359,8 +1496,12 @@ impl SimpleComponent for App {
                 pack_end = &gtk::MenuButton {
                     set_icon_name: "view-more-symbolic",
                     set_tooltip_text: Some("Browser options"),
+                    // Also while the browser is stopped or copying: its tab
+                    // is gone then, and this menu still offers its Save,
+                    // Reset and Delete. Alt-2 restarts it; there is no
+                    // Start entry.
                     #[watch]
-                    set_visible: model.active_group_has_browser(),
+                    set_visible: model.active_group_linked(),
 
                     #[wrap(Some)]
                     set_popover = &browser_menu.clone() {
@@ -1377,11 +1518,49 @@ impl SimpleComponent for App {
                             },
 
                             gtk::Button {
-                                set_label: "Close browser",
+                                set_label: MenuEntry::Close.label(),
                                 add_css_class: "flat",
+                                #[watch]
+                                set_sensitive: model.active_browser_offers(MenuEntry::Close),
                                 connect_clicked[sender, browser_menu] => move |_| {
                                     browser_menu.popdown();
                                     sender.input(Msg::CloseBrowser);
+                                },
+                            },
+
+                            // "Save baseline", or "Update baseline…" once
+                            // there is one.
+                            gtk::Button {
+                                #[watch]
+                                set_label: model.active_save_entry().label(),
+                                add_css_class: "flat",
+                                #[watch]
+                                set_sensitive: model.active_browser_offers(model.active_save_entry()),
+                                connect_clicked[sender, browser_menu] => move |_| {
+                                    browser_menu.popdown();
+                                    sender.input(Msg::BrowserAction(UserAction::SaveBaseline));
+                                },
+                            },
+
+                            gtk::Button {
+                                set_label: MenuEntry::Reset.label(),
+                                add_css_class: "flat",
+                                #[watch]
+                                set_sensitive: model.active_browser_offers(MenuEntry::Reset),
+                                connect_clicked[sender, browser_menu] => move |_| {
+                                    browser_menu.popdown();
+                                    sender.input(Msg::BrowserAction(UserAction::ResetToBaseline));
+                                },
+                            },
+
+                            gtk::Button {
+                                set_label: MenuEntry::Delete.label(),
+                                add_css_class: "flat",
+                                #[watch]
+                                set_sensitive: model.active_browser_offers(MenuEntry::Delete),
+                                connect_clicked[sender, browser_menu] => move |_| {
+                                    browser_menu.popdown();
+                                    sender.input(Msg::BrowserAction(UserAction::Delete));
                                 },
                             },
                         },
@@ -1688,6 +1867,16 @@ impl SimpleComponent for App {
                 .build(),
             attached_host: None,
             pending_browser_restore: Vec::new(),
+            queued_by_user: HashMap::new(),
+            held_notices: Vec::new(),
+            browsers: HashMap::new(),
+            browser_handles: HashMap::new(),
+            meta_unwritten: HashSet::new(),
+            restoring_browser: false,
+            tokens: TokenSource::new(),
+            live_pids: LivePids::default(),
+            stopping_panes: HashMap::new(),
+            browser_maintenance_done: false,
             pending_android_restore: None,
             browser_poll_running: false,
             browser_restore_error_shown: false,
@@ -1708,7 +1897,6 @@ impl SimpleComponent for App {
             state_dir: state::state_dir(),
             // Set for real in `restore_or_fresh`, which is the load that the
             // model is actually built from.
-            uuids_unpersisted: Cell::new(false),
             save_error_shown: Cell::new(false),
             pending_kills: Vec::new(),
             reselecting: Rc::new(Cell::new(false)),
@@ -1904,7 +2092,7 @@ impl SimpleComponent for App {
                     }
                     // Already the active tab, but its group just switched to
                     // Terminals: activate() skipped the funnel, so sync here.
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
             }
             Msg::CloseTab(id) => self.close_tab(id),
@@ -2030,14 +2218,36 @@ impl SimpleComponent for App {
             Msg::ToggleBrowser => self.toggle_browser(),
             Msg::CloseBrowser => {
                 if let Some(group) = self.active_group() {
-                    // Deliberate close: the user is done with this browser, so
-                    // the profile goes with it.
-                    self.close_browser(group, ProfileDisposition::Remove);
+                    self.close_browser(group);
                 }
             }
-            // Unexpected death: keep the profile so the next Alt-2 relaunches
-            // into it and Chromium restores the session, cookies and logins.
-            Msg::BrowserDied(group) => self.close_browser(group, ProfileDisposition::Keep),
+            Msg::BrowserDied { uuid, token } => self.browser_died(&uuid, token),
+            Msg::BrowserStopped { uuid, token } => {
+                if let Some(pane) = self.stopping_panes.remove(&token) {
+                    pane.close();
+                }
+                self.browser_event(&uuid, Event::Stopped { token });
+            }
+            Msg::BrowserCopyDone { uuid, result } => {
+                self.browser_event(&uuid, Event::CopyDone { result });
+            }
+            // Either the event now, or a dialog whose answer comes back as
+            // `BrowserActionConfirmed`.
+            Msg::BrowserAction(action) => self.browser_action(action),
+            Msg::BrowserActionConfirmed { uuid, action } => {
+                if self.browser_action_allowed(action) {
+                    self.browser_event(&uuid, browsers::action_event(action));
+                }
+            }
+            // Nothing new to persist: the queued groups were saved as open
+            // when they were queued.
+            Msg::BrowserMaintenanceDone => {
+                self.browser_maintenance_done = true;
+                // Save, Reset and Delete are offered from now on.
+                self.refresh_browser_ui();
+                self.queue_browser_restore();
+                return;
+            }
             Msg::BrowserSplitChanged => {
                 self.on_browser_split_changed();
                 return;
@@ -2051,37 +2261,26 @@ impl SimpleComponent for App {
             }
             Msg::RestoreBrowser(group) => self.restore_browser(group),
             Msg::RestoreAndroid(group) => self.restore_android(group),
-            // Runtime state only: nothing here is persisted, so return early
-            // to skip the save_state() at the bottom (like PollBrowsers).
-            Msg::CdpReady(group_id, endpoint) => {
-                let Some(group) = self.groups.iter_mut().find(|g| g.id == group_id) else {
-                    return;
-                };
-                let Some(browser) = group.browser.as_mut() else {
-                    return;
-                };
-                match endpoint {
-                    Some(endpoint) => {
-                        let url = endpoint.url();
-                        browser.set_cdp(endpoint);
-                        self.cdp_env_set(group_id, &url);
-                    }
+            // The model ignores a stale token; a timeout stops the browser.
+            Msg::CdpReady {
+                uuid,
+                token,
+                endpoint,
+            } => {
+                let event = match endpoint {
+                    Some(endpoint) => Event::CdpReady { token, endpoint },
                     None => {
-                        eprintln!("kabelsalat: no CDP endpoint for group {group_id} within 10 s");
+                        eprintln!("kabelsalat: no CDP endpoint for browser {uuid} within 10 s");
+                        Event::CdpTimeout { token }
                     }
-                }
-                // The CLI's snapshot carries the endpoint, so `kabelsalat
-                // browser` can answer with it from the moment it exists.
-                self.publish_groups();
-                self.refresh_cdp_menu();
-                return;
+                };
+                self.browser_event(&uuid, event);
             }
             Msg::CopyCdpEndpoint => {
                 let url = self
                     .active_group()
                     .and_then(|id| self.groups.iter().find(|g| g.id == id))
-                    .and_then(|g| g.browser.as_ref())
-                    .and_then(|b| b.cdp_url());
+                    .and_then(|g| self.group_cdp_url(g));
                 if let (Some(url), Some(display)) = (url, gtk::gdk::Display::default()) {
                     display.clipboard().set_text(&url);
                 }
@@ -2377,7 +2576,7 @@ impl SimpleComponent for App {
                 // mode change: the user flips the header toggle themselves.
                 self.load_overview(group_id);
                 if self.active_group() == Some(group_id) {
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
                 // save_state() at the bottom of update() persists the root
                 // and republishes the snapshot (issues included) the CLI reads.
@@ -2396,7 +2595,7 @@ impl SimpleComponent for App {
                     return; // the #[watch] echo of a switch: nothing changed
                 }
                 group.overview_mode = on;
-                self.sync_overview();
+                self.sync_overview(OverviewSync::Activated);
                 // The mode is persisted per group: fall through to the save.
             }
             Msg::ShowTab(uuid) => {
@@ -2406,7 +2605,7 @@ impl SimpleComponent for App {
                 self.leave_overview_for(id);
                 if !self.activate(id) {
                     // Already active: activate() skipped the funnel.
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
             }
             Msg::ResolveIssue(index) => {
@@ -2517,9 +2716,10 @@ impl SimpleComponent for App {
         self.save_state();
     }
 
-    /// On app exit, kill every hosted Chromium but keep its profile directory:
-    /// the group still exists in the saved state and its browser is restored
-    /// on the next start from exactly that profile.
+    /// On app exit, stop every hosted Chromium, keep every persistent
+    /// browser and remove the rest within `browser::EXIT_BUDGET` (see
+    /// `exit_browsers`). relm4 runs no `update()` on the way out, so this
+    /// does not go through the browsers' models.
     fn shutdown(&mut self, _widgets: &mut Self::Widgets, _output: relm4::Sender<Self::Output>) {
         // Read the live divider back into its group *before* detaching, then
         // clear the attachment so the position notify from unparenting cannot
@@ -2534,11 +2734,18 @@ impl SimpleComponent for App {
         let browser_group_ids: Vec<usize> = self
             .groups
             .iter()
-            .filter(|g| g.browser.is_some())
+            .filter(|g| self.group_cdp_url(g).is_some())
             .map(|g| g.id)
             .collect();
         for id in browser_group_ids {
             self.cdp_env_unset(id);
+        }
+        // A meta that could not be written is tried once more before the
+        // stop: an `Ephemeral` one left on disk for a persistent browser
+        // would cost its profile at the next start.
+        let unwritten: Vec<String> = self.meta_unwritten.iter().cloned().collect();
+        for uuid in unwritten {
+            self.retry_meta(&uuid);
         }
         // Remote sessions outlive the app like local ones; only the ssh
         // masters go. The next start logs in again.
@@ -2547,17 +2754,15 @@ impl SimpleComponent for App {
                 link.worker.exit_master();
             }
         }
-        // One shared SIGTERM deadline for all of them: serial teardown cost
-        // `n * TERM_GRACE` of frozen UI, this costs at most TERM_GRACE however
-        // many browsers there are. `Keep` preserves every profile for restore.
-        browser::shutdown_all(
-            self.groups.iter_mut().filter_map(|g| g.browser.as_mut()),
-            browser::TERM_GRACE,
-            ProfileDisposition::Keep,
-        );
+        // `update()` does not run on the way out, so persist here: without
+        // this, a resize followed by a quit loses the new divider position.
+        // Before the browsers are taken apart: `browser_open` is derived
+        // from the models as they are now.
+        self.save_state();
+        self.exit_browsers();
         // Android's display dies with this process, so its session is
-        // stopped too. The `Android` stays on its group, torn down, so the
-        // save below still records the owner and the next start restores it.
+        // stopped too. The `Android` stays on its group, torn down; the save
+        // above recorded the owner, so the next start restores it.
         let android_groups: Vec<usize> = self
             .groups
             .iter()
@@ -2572,9 +2777,6 @@ impl SimpleComponent for App {
                 android.teardown();
             }
         }
-        // `update()` does not run on the way out, so persist here: without
-        // this, a resize followed by a quit loses the new divider position.
-        self.save_state();
     }
 }
 
@@ -2616,7 +2818,7 @@ impl App {
             name: String::new(),
             css: GROUP_PALETTE[(id - 1) % GROUP_PALETTE.len()],
             last_active: 0,
-            browser: None,
+            browser_uuid: None,
             android: None,
             panes_visible: false,
             front_pane: PaneKind::Browser,
@@ -2642,16 +2844,58 @@ impl App {
     /// sessions, or fall back to a fresh single tab. Persists the result.
     fn restore_or_fresh(&mut self, sender: &ComponentSender<Self>) {
         let loaded = state::load_detailed(&self.state_path);
-        let saved = loaded.state;
-        self.uuids_unpersisted.set(loaded.uuids_backfilled);
-        // Get freshly minted uuids onto disk *now*, before anything keys off
-        // them. Written verbatim: this is exactly the file that was read, plus
-        // the uuids, so it cannot lose anything the model has not seen yet. If
-        // it fails, `uuids_unpersisted` stays set and the profile sweep below
-        // stands down instead of deleting every profile it cannot match.
-        if loaded.uuids_backfilled {
-            self.persist(&saved);
+        let mut saved = loaded.state;
+        let backfilled = loaded.uuids_backfilled;
+        // Move the old per-group profiles into browser directories: metas,
+        // then the links in one state write (which also gets freshly minted
+        // group uuids onto disk, written verbatim plus links and uuids), then
+        // the renames. A failed write keeps the links out of `saved` and
+        // renames nothing.
+        // A link to a browser that yields no model (say an ephemeral one
+        // made after a failed link write, which the sweep removes) is no
+        // link: it must not keep the group from its old profile.
+        let before = browsers::scan(&self.state_dir);
+        let steps = browsers::plan_migration(
+            &browsers::effective_links(&group_refs(&saved.groups), &before),
+            &before,
+            &mut state::new_uuid,
+        );
+        let problems = browser::run_migration(&self.state_dir, &steps, |links| {
+            if links.is_empty() && !backfilled {
+                return true;
+            }
+            let mut next = saved.clone();
+            link_groups(&mut next.groups, links);
+            let written = self.persist(&next);
+            if written {
+                saved = next;
+            }
+            written
+        });
+        if !problems.is_empty() {
+            for problem in &problems {
+                eprintln!("kabelsalat: browser profile migration: {problem}");
+            }
+            self.show_notice(&format!(
+                "Some browser profiles could not be moved to their new place:\n\n{}\n\n\
+                 Nothing was deleted; the next start tries again.",
+                problems.join("\n")
+            ));
         }
+        // Taken after the migration: it sees the new metas. Every browser
+        // that yields a model is loaded, stopped; links to any other browser
+        // (missing, unreadable, ephemeral, of a later version) and duplicate
+        // links are dropped (persisted by the next save). A group that had
+        // its browser open and lost its link gets a fresh one with the
+        // restores. The sweep and the orphan reaping work from this scan too.
+        let scan = browsers::scan(&self.state_dir);
+        self.load_browsers(&scan);
+        // `plan_links` keeps exactly the links to browsers `load_browsers`
+        // loaded from this scan (the same rule; a test in browsers.rs pins
+        // it), so every link
+        // left names a model.
+        let broken = browsers::plan_links(&group_refs(&saved.groups), &scan);
+        unlink_groups(&mut saved.groups, &broken);
         self.sidebar_visible = saved.sidebar_visible;
         self.sidebar_width = saved.sidebar_width;
         if let Some(width) = saved.sidebar_width {
@@ -2691,9 +2935,17 @@ impl App {
             // Empty state and no sessions → current fresh-start behavior.
             self.sidebar_visible = true;
             self.open_group(sender);
-            // No group ever had a browser here, but the stale-profile sweep
-            // must still run.
-            self.start_browser_maintenance();
+            // The saved groups are dropped: their browsers lose their origin
+            // as a prune's do (a persistent one is kept, its meta rewritten
+            // without the group; nothing is deleted). Every loaded model is
+            // stopped, so this only writes metas — before the maintenance
+            // below, as `prune_empty_groups` does on the restore path.
+            for uuid in linked_browsers(&saved.groups) {
+                self.browser_event(&uuid, Event::OriginRemoved);
+            }
+            // No group gets a browser back here, but the trash sweep must
+            // still run.
+            self.start_browser_maintenance(&scan);
             self.save_state();
             return;
         }
@@ -2708,7 +2960,7 @@ impl App {
                 name: group.name.clone(),
                 css: GROUP_PALETTE[group.palette % GROUP_PALETTE.len()],
                 last_active: 0,
-                browser: None,
+                browser_uuid: group.browser.clone(),
                 android: None,
                 // Restored as "wanted"; the actual pane comes up later, one
                 // group at a time, in start_browser_maintenance().
@@ -2863,9 +3115,37 @@ impl App {
         // browser_open (see `browser_open_desired`). Reversing the order would
         // persist browser_open=false for all of them until the first
         // RestoreBrowser save.
-        self.start_browser_maintenance();
+        self.start_browser_maintenance(&scan);
         self.queue_android_restore();
         self.save_state();
+    }
+
+    /// Start-up: a stopped model for every browser on disk that yields one,
+    /// its meta written once where `load` asks for it (a phase-2 meta). The
+    /// browsers left alone (unreadable meta, a later version's) are reported
+    /// in one notice and otherwise untouched.
+    fn load_browsers(&mut self, scan: &browsers::Scan) {
+        let found = browsers::startup_models(scan);
+        for (model, rewrite) in found.models {
+            let uuid = model.id().uuid.clone();
+            if rewrite {
+                let dir = browsers::browser_dir(&self.state_dir, &uuid);
+                if let Err(err) = browsers::write_meta(&dir, &model.meta()) {
+                    eprintln!("kabelsalat: could not update {}: {err}", dir.display());
+                }
+            }
+            self.browsers.insert(uuid, model);
+        }
+        if !found.problems.is_empty() {
+            for problem in &found.problems {
+                eprintln!("kabelsalat: browser left alone: {problem}");
+            }
+            self.show_notice(&format!(
+                "Some browser profiles were left alone because their settings could not be \
+                 read:\n\n{}\n\nThey stay on disk untouched; their groups get a new browser.",
+                found.problems.join("\n")
+            ));
+        }
     }
 
     /// Serialize the current presentation model to disk (atomic write).
@@ -2887,7 +3167,7 @@ impl App {
                 // still be written as open — otherwise any save inside the
                 // restore window silently forgets it.
                 browser_open: browser_open_desired(
-                    g.browser.is_some(),
+                    self.linked_model(g),
                     &self.pending_browser_restore,
                     g.id,
                 ),
@@ -2901,6 +3181,7 @@ impl App {
                 overview_root: g.overview_root.clone(),
                 overview_mode: g.overview_mode,
                 android_front: state::android_front_to_save(g.front_pane, g.front_wanted),
+                browser: g.browser_uuid.clone(),
             })
             .collect();
         let tabs = self
@@ -2976,7 +3257,7 @@ impl App {
                     name: g.name.clone(),
                     tabs: self.tabs.iter().filter(|t| t.group == g.id).count(),
                     host: g.host.clone(),
-                    cdp: g.browser.as_ref().and_then(|b| b.cdp_url()),
+                    cdp: self.group_cdp_url(g),
                     android: g.android.as_ref().map(|a| crate::cli::AndroidInfo {
                         ctl: a.control_socket_path().to_path_buf(),
                         adb: a.adb().filter(|_| a.is_running()).map(str::to_string),
@@ -3002,14 +3283,12 @@ impl App {
         );
     }
 
-    /// Write `state` to disk and account for the outcome. A success clears
-    /// `uuids_unpersisted` — whatever uuids the model carries are now on disk.
-    /// A failure keeps the flag (so no profile sweep will trust them) and, on
-    /// its first occurrence, tells the user, like every other browser-affecting
-    /// failure does.
-    fn persist(&self, state: &SavedState) {
+    /// Write `state` to disk; returns whether it landed. A failure is told
+    /// to the user on its first occurrence, like every other
+    /// browser-affecting failure.
+    fn persist(&self, state: &SavedState) -> bool {
         match state::save(state, &self.state_path) {
-            Ok(()) => self.uuids_unpersisted.set(false),
+            Ok(()) => true,
             Err(err) => {
                 eprintln!("failed to save state: {err}");
                 if !self.save_error_shown.replace(true) {
@@ -3019,6 +3298,7 @@ impl App {
                          correctly after a restart."
                     ));
                 }
+                false
             }
         }
     }
@@ -3554,7 +3834,6 @@ impl App {
 
     // ---- browser pane ---------------------------------------------------
 
-    /// Does the active group have a browser at all? Drives the overflow menu.
     /// Tooltip of the "New remote group" button: its shortcut, or why it is
     /// insensitive.
     fn remote_button_tooltip(&self) -> String {
@@ -3563,10 +3842,70 @@ impl App {
             .unwrap_or_else(|| "New remote group (Ctrl+Shift+H)".to_string())
     }
 
-    fn active_group_has_browser(&self) -> bool {
-        self.active_group()
-            .and_then(|id| self.groups.iter().find(|g| g.id == id))
-            .is_some_and(|g| g.browser.is_some())
+    /// The model of the browser group `g` links, if any.
+    fn linked_model(&self, g: &Group) -> Option<&BrowserModel> {
+        g.browser_uuid
+            .as_ref()
+            .and_then(|uuid| self.browsers.get(uuid))
+    }
+
+    /// The running Chromium of group `g`'s browser, if there is one.
+    fn group_handle(&self, g: &Group) -> Option<&Browser> {
+        self.linked_model(g)
+            .and_then(BrowserModel::token)
+            .and_then(|token| self.browser_handles.get(&token))
+    }
+
+    /// The CDP endpoint URL of group `g`'s browser, while it is ready.
+    fn group_cdp_url(&self, g: &Group) -> Option<String> {
+        self.linked_model(g)
+            .and_then(BrowserModel::endpoint)
+            .map(browsers::CdpEndpoint::url)
+    }
+
+    /// The active group's browser: its uuid and model.
+    fn active_browser(&self) -> Option<(String, &BrowserModel)> {
+        let group = self
+            .active_group()
+            .and_then(|id| self.groups.iter().find(|g| g.id == id))?;
+        let uuid = group.browser_uuid.clone()?;
+        let model = self.browsers.get(&uuid)?;
+        Some((uuid, model))
+    }
+
+    /// Whether `group`'s browser page is there or on its way
+    /// (`state::PageFacts::coming`): the one reading of it Alt-2, the
+    /// start-up restore and `kabelsalat browser` share.
+    fn page_facts(&self, group: &Group) -> state::PageFacts {
+        state::PageFacts {
+            has_page: self.group_handle(group).is_some(),
+            linked_wants_running: self.linked_model(group).map(BrowserModel::wants_running),
+            queued: self.pending_browser_restore.contains(&group.id),
+        }
+    }
+
+    /// Is the active group linked to a browser, running or not? Drives the
+    /// header's browser menu button.
+    fn active_group_linked(&self) -> bool {
+        self.active_browser().is_some()
+    }
+
+    /// Does the active group's browser menu offer `entry` now? Save, Reset
+    /// and Delete wait for start-up maintenance (`Menu::gated`).
+    fn active_browser_offers(&self, entry: MenuEntry) -> bool {
+        self.active_browser().is_some_and(|(_, model)| {
+            entry.enabled(&model.menu().gated(self.browser_maintenance_done))
+        })
+    }
+
+    /// The header's save entry: "Update baseline…" once there is a baseline,
+    /// also while a save, a reset or maintenance keeps it insensitive
+    /// (`browsers::save_entry`).
+    fn active_save_entry(&self) -> MenuEntry {
+        self.active_browser()
+            .map_or(MenuEntry::SaveBaseline, |(_, model)| {
+                browsers::save_entry(model)
+            })
     }
 
     /// Does the active group have panes that are currently hidden? Drives
@@ -3585,7 +3924,7 @@ impl App {
         self.active_group()
             .and_then(|id| self.groups.iter().find(|g| g.id == id))
             .is_some_and(|g| match g.front_pane {
-                PaneKind::Browser => g.browser.as_ref().is_some_and(Browser::is_running),
+                PaneKind::Browser => self.group_handle(g).is_some_and(Browser::is_running),
                 PaneKind::Android => g.android.as_ref().is_some_and(Android::is_running),
             })
     }
@@ -3614,7 +3953,7 @@ impl App {
                 result.map_err(|err| err.to_string()),
             ));
         };
-        match (group.front_pane, &group.browser, &group.android) {
+        match (group.front_pane, self.group_handle(group), &group.android) {
             (PaneKind::Browser, Some(browser), _) => browser.capture_frame(callback),
             (PaneKind::Android, _, Some(android)) => android.capture_frame(callback),
             _ => {}
@@ -3679,8 +4018,7 @@ impl App {
         let url = self
             .active_group()
             .and_then(|id| self.groups.iter().find(|g| g.id == id))
-            .and_then(|g| g.browser.as_ref())
-            .and_then(|b| b.cdp_url());
+            .and_then(|g| self.group_cdp_url(g));
         match url {
             Some(url) => {
                 self.cdp_label.set_label(url.trim_start_matches("http://"));
@@ -3735,7 +4073,7 @@ impl App {
         }
         // Every switch path funnels through here, so this is where the new
         // active group's overview mode is restored.
-        self.sync_overview();
+        self.sync_overview(OverviewSync::Activated);
     }
 
     /// Restore a split, waiting for an allocation that can actually hold it.
@@ -3806,9 +4144,11 @@ impl App {
     }
 
     /// Alt-2: a visible area → hide it, whichever pane is in front; a hidden
-    /// one → show it with the browser in front, spawning one if there is
-    /// none (see `state::browser_key_step`). Never panics: a failure to
-    /// spawn leaves the group as it was and reports the reason.
+    /// one, or one with nothing in it → show it with the browser in front,
+    /// starting the group's browser if it has no page and none is coming
+    /// from a save's or reset's restart (see `state::browser_key_step`): its
+    /// linked browser, or a new ephemeral one. A failed start is told by the
+    /// model's notice and hides the empty area again (`settle_area`).
     fn toggle_browser(&mut self) {
         let Some(id) = self.active_group() else {
             return;
@@ -3816,39 +4156,46 @@ impl App {
         let Some(group) = self.groups.iter().find(|g| g.id == id) else {
             return;
         };
-        match state::browser_key_step(group.browser.is_some(), group.panes_visible) {
+        let facts = state::BrowserKeyFacts::new(
+            self.page_facts(group),
+            group.panes_visible,
+            group.has_panes(),
+        );
+        match state::browser_key_step(facts) {
             BrowserKeyStep::Hide => {
+                // Hiding an area whose browser is only queued cancels the
+                // spawn: nothing should come up behind the user's back.
+                self.cancel_queued(id);
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
                     group.panes_visible = false;
                 }
             }
-            BrowserKeyStep::Front => {
+            BrowserKeyStep::Front | BrowserKeyStep::Show => {
                 if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                    // The browser is open: the key brings it to the front.
+                    // The browser is open, or its page comes with the
+                    // restart of a save or reset: the key brings it to the
+                    // front.
                     group.front_pane = PaneKind::Browser;
                     group.panes_visible = true;
                 }
             }
             BrowserKeyStep::Spawn => {
-                // Keyed by the group's uuid: ids are reused, so an id-keyed
-                // profile could be one the startup sweep is still deleting.
-                let uuid = group.uuid.clone();
-                // Cloned like the uuid, so no borrow of `self.groups` is alive
-                // across the spawn.
-                let default_url = group.default_url.clone();
-                match Browser::spawn(&uuid, &self.state_dir, default_url.as_deref()) {
-                    Ok(browser) => {
-                        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                            group.add_pane(PaneKind::Browser, browser.widget().upcast_ref(), false);
-                            group.browser = Some(browser);
-                            group.panes_visible = true;
-                        }
-                        self.start_browser_poll();
-                        self.start_cdp_poll(id);
-                    }
-                    Err(err) => {
-                        self.show_notice(&err.to_string());
-                        return;
+                // The area opens now with the browser in front; its page
+                // comes with the spawn — now, or when a queued start, a stop
+                // or a copy is done.
+                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+                    group.front_pane = PaneKind::Browser;
+                    group.panes_visible = true;
+                }
+                match browsers::spawn_gate(self.browser_maintenance_done) {
+                    // A failed start hides the empty area again
+                    // (`settle_area`).
+                    SpawnGate::Now => self.start_group_browser(id),
+                    // Start-up maintenance may still be ending an orphan on
+                    // this very profile: the spawn waits for it.
+                    SpawnGate::Queue => {
+                        queue_browser_spawn(&mut self.pending_browser_restore, id);
+                        self.queued_by_user.insert(id, QueuedStart::Key);
                     }
                 }
             }
@@ -3857,36 +4204,600 @@ impl App {
         self.focus_panes_or_terminal();
     }
 
-    /// Tear a group's browser down: terminate and reap Chromium, close the
-    /// pane, then either remove the profile directory (deliberate close) or
-    /// keep it (unexpected death, so the session can come back).
-    ///
-    /// Idempotent: a second call for a group whose browser is already gone —
-    /// e.g. a duplicate `BrowserDied` from the exit poll — is a no-op.
-    fn close_browser(&mut self, id: usize, disposition: ProfileDisposition) {
-        let Some(group) = self.groups.iter_mut().find(|g| g.id == id) else {
+    /// The user closed a group's browser: `Event::Close` to it (an ephemeral
+    /// one ends with its profile, a persistent one stops and is kept). A
+    /// browser only queued for a spawn is taken out of the queue instead,
+    /// and the area closes if nothing else is in it.
+    fn close_browser(&mut self, id: usize) {
+        if self.cancel_queued(id) {
+            if let Some(group) = self.groups.iter_mut().find(|g| g.id == id)
+                && !group.has_panes()
+            {
+                group.panes_visible = false;
+            }
+            self.sync_pane_host();
+            return;
+        }
+        let Some(uuid) = self
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .and_then(|g| g.browser_uuid.clone())
+        else {
             return;
         };
-        let Some(mut browser) = group.browser.take() else {
+        self.browser_event(&uuid, Event::Close);
+    }
+
+    /// Incarnation `token` of browser `uuid` exited on its own: reap what is
+    /// left of it and close its pane now, then tell the model, which keeps a
+    /// persistent browser stopped and removes an ephemeral one.
+    fn browser_died(&mut self, uuid: &str, token: Token) {
+        if let Some(browser) = self.browser_handles.remove(&token) {
+            let BrowserParts { pane, child, .. } = browser.into_parts();
+            browser::reap_dead(child, &self.live_pids);
+            self.remove_browser_page(pane.upcast_ref(), false);
+            pane.close();
+        }
+        self.browser_event(uuid, Event::Died { token });
+    }
+
+    /// Take the browser page holding `widget` off the host of the group it
+    /// is in — found by the page itself, not by a link, so a page whose
+    /// browser has no model or link any more is unparented too before its
+    /// pane closes. With `keep_area` (the browser restarts by itself: a save
+    /// or reset) the area's visibility and the front pane stay as they are,
+    /// so the restarted page comes back where it was; otherwise they follow
+    /// the close. The keyboard moves on if the page held it.
+    fn remove_browser_page(&mut self, widget: &gtk::Widget, keep_area: bool) {
+        let had_focus = pane_has_focus(widget);
+        let Some(group) = self.groups.iter_mut().find(|g| {
+            g.panes
+                .page(PaneKind::Browser)
+                .is_some_and(|page| &page.child() == widget)
+        }) else {
             return;
         };
-        let had_focus = pane_has_focus(browser.widget().upcast_ref());
+        let id = group.id;
         // Unparent first, so the compositor is torn down outside the layout.
         group.panes.remove(PaneKind::Browser);
-        let other_open = group.has_panes();
-        group.front_pane =
-            state::front_after_close(group.front_pane, PaneKind::Browser, other_open);
-        if !other_open {
-            group.panes_visible = false;
+        if !keep_area {
+            let other_open = group.has_panes();
+            group.front_pane =
+                state::front_after_close(group.front_pane, PaneKind::Browser, other_open);
+            if !other_open {
+                group.panes_visible = false;
+            }
         }
-        // NLL: `group` is done; &self calls are fine from here. Runs only
-        // when a browser was actually present, so a duplicate BrowserDied
-        // (see the doc comment above) stays a true no-op.
-        self.cdp_env_unset(id);
         self.sync_pane_host();
-        browser.teardown(disposition);
-        drop(browser);
         self.refocus_after_close(id, had_focus);
+    }
+
+    /// Start group `id`'s browser: its linked browser (`Event::Start`), or a
+    /// new ephemeral one named after the group, which the group then links
+    /// (`BrowserModel::create`). A link to a browser without a model is no
+    /// browser and is replaced.
+    fn start_group_browser(&mut self, id: usize) {
+        let Some(group) = self.groups.iter().find(|g| g.id == id) else {
+            return;
+        };
+        if let Some(uuid) = group
+            .browser_uuid
+            .clone()
+            .filter(|uuid| self.browsers.contains_key(uuid))
+        {
+            self.browser_event(&uuid, Event::Start);
+            return;
+        }
+        let identity = browsers::Identity {
+            uuid: state::new_uuid(),
+            name: group.name.clone(),
+            origin_group: Some(group.uuid.clone()),
+            migrated_from: None,
+            binary: None,
+            port: None,
+        };
+        let uuid = identity.uuid.clone();
+        let (model, effects) = BrowserModel::create(identity, &mut self.tokens);
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.browser_uuid = Some(uuid.clone());
+        }
+        let mut queue = VecDeque::new();
+        let effects = self.commit_browser(&uuid, None, model, effects, &mut queue);
+        self.browser_run(&uuid, queue, effects);
+    }
+
+    /// A menu action on the active group's browser: the confirmation
+    /// `browsers::confirm` asks for, or the event at once.
+    fn browser_action(&mut self, action: UserAction) {
+        if !self.browser_action_allowed(action) {
+            return;
+        }
+        let Some((uuid, model)) = self.active_browser() else {
+            return;
+        };
+        match browsers::confirm(action, &model.menu()) {
+            None => self.browser_event(&uuid, browsers::action_event(action)),
+            Some(confirm) => self.confirm_browser_action(uuid, action, confirm),
+        }
+    }
+
+    /// Whether `action` may reach a browser now (`browsers::action_allowed`):
+    /// the menus offer none before start-up maintenance is done, so one that
+    /// arrives anyway is dropped with a toast.
+    fn browser_action_allowed(&self, action: UserAction) -> bool {
+        let allowed = browsers::action_allowed(action, self.browser_maintenance_done);
+        if !allowed {
+            self.show_toast(
+                "The browsers are still being checked after the start; try again in a moment.",
+            );
+        }
+        allowed
+    }
+
+    /// The confirmation dialog for `action` on browser `uuid`; its confirm
+    /// response sends `Msg::BrowserActionConfirmed`.
+    fn confirm_browser_action(&self, uuid: String, action: UserAction, confirm: browsers::Confirm) {
+        let dialog = adw::AlertDialog::new(Some(&confirm.heading), Some(&confirm.body));
+        dialog.add_response("cancel", "Cancel");
+        dialog.add_response("confirm", &confirm.confirm_label);
+        let appearance = if confirm.destructive {
+            autostart::Appearance::Destructive
+        } else {
+            autostart::Appearance::Suggested
+        };
+        dialog.set_response_appearance("confirm", response_appearance(appearance));
+        dialog.set_default_response(Some("cancel"));
+        dialog.set_close_response("cancel");
+        let input = self.input.clone();
+        dialog.connect_response(Some("confirm"), move |_, _| {
+            let _ = input.send(Msg::BrowserActionConfirmed {
+                uuid: uuid.clone(),
+                action,
+            });
+        });
+        dialog.present(Some(&self.window));
+    }
+
+    /// Feed `event` to browser `uuid`'s model and carry out what follows:
+    ///
+    /// 1. The event goes on a local queue.
+    /// 2. Pop an event, take the model out of `browsers`, `step` it, put the
+    ///    result back (or drop it: the browser is gone) and run its effects
+    ///    in order (`run_effect`); a synchronous effect queues its result
+    ///    event. Until the queue is empty: a loop, no recursion.
+    /// 3. A browser that is gone or doomed loses its group's link.
+    /// 4. The group it was linked to keeps an area with nothing in it
+    ///    marked visible only while a page is coming (`settle_area`).
+    /// 5. The tab icons, the menus, the pane area and the CLI snapshot are
+    ///    refreshed.
+    ///
+    /// It does not save: it relies on the `save_state()` at the end of
+    /// `update()`, which every message that reaches it falls through to.
+    /// So every caller must run inside `update()` and not return before
+    /// that save, or call `save_state()` itself; otherwise a changed link,
+    /// or a browser that no longer wants to run, is not on disk until some
+    /// later save.
+    fn browser_event(&mut self, uuid: &str, event: Event) {
+        self.browser_run(uuid, VecDeque::from([event]), Vec::new());
+    }
+
+    /// `browser_event` from `queue`, after running `effects` first (a new
+    /// browser's, from `BrowserModel::create`).
+    fn browser_run(&mut self, uuid: &str, mut queue: VecDeque<Event>, mut effects: Vec<Effect>) {
+        loop {
+            for effect in std::mem::take(&mut effects) {
+                self.run_effect(uuid, effect, &mut queue);
+            }
+            let Some(event) = queue.pop_front() else {
+                break;
+            };
+            let Some(model) = self.browsers.remove(uuid) else {
+                break;
+            };
+            let before = model.clone();
+            let (next, step_effects) = model.step(event, &mut self.tokens);
+            effects = match next {
+                Some(next) => {
+                    self.commit_browser(uuid, Some(before), next, step_effects, &mut queue)
+                }
+                None => step_effects,
+            };
+        }
+        self.retry_meta(uuid);
+        let linked = self.browser_group(uuid);
+        if self.browsers.get(uuid).is_none_or(BrowserModel::doomed) {
+            for group in self
+                .groups
+                .iter_mut()
+                .filter(|g| g.browser_uuid.as_deref() == Some(uuid))
+            {
+                group.browser_uuid = None;
+            }
+        }
+        if let Some(id) = linked {
+            self.settle_area(id, uuid);
+        }
+        self.refresh_browser_ui();
+    }
+
+    /// Install browser `uuid`'s `next` model as `browsers::commit` says,
+    /// coming from `before` (`None`: just created): an ephemeral browser
+    /// turning persistent (Save baseline) has its meta on disk first, or the
+    /// step does not happen (a later failure would leave an `Ephemeral`
+    /// meta the next sweep removes the profile for); a new browser whose
+    /// meta cannot be written fails its start instead of spawning. Returns
+    /// the effects to run; an event that follows goes to the front of
+    /// `queue`.
+    fn commit_browser(
+        &mut self,
+        uuid: &str,
+        before: Option<BrowserModel>,
+        next: BrowserModel,
+        effects: Vec<Effect>,
+        queue: &mut VecDeque<Event>,
+    ) -> Vec<Effect> {
+        let dir = browsers::browser_dir(&self.state_dir, uuid);
+        let commit = browsers::commit(before, next, effects, |meta| {
+            browsers::write_meta(&dir, meta).map_err(|err| err.to_string())
+        });
+        match commit {
+            browsers::Commit::Go {
+                model,
+                effects,
+                then,
+            } => {
+                self.browsers.insert(uuid.to_string(), model);
+                if let Some(then) = then {
+                    queue.push_front(then);
+                }
+                effects
+            }
+            browsers::Commit::Refused { model, error } => {
+                eprintln!("kabelsalat: could not make browser {uuid} persistent: {error}");
+                self.show_notice(&format!(
+                    "The baseline could not be saved: the browser's settings could not be \
+                     written ({error}). The browser goes on as it was."
+                ));
+                self.browsers.insert(uuid.to_string(), model);
+                Vec::new()
+            }
+        }
+    }
+
+    /// After browser `uuid` took its events: group `id`'s area, marked
+    /// visible with nothing in it, stays so only while a page is coming
+    /// (`settled_area`). Only ever hides; focus is left alone.
+    fn settle_area(&mut self, id: usize, uuid: &str) {
+        let wants_running = self
+            .browsers
+            .get(uuid)
+            .is_some_and(BrowserModel::wants_running);
+        let queued = self.pending_browser_restore.contains(&id);
+        if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            group.panes_visible = settled_area(
+                group.panes_visible,
+                group.has_panes(),
+                wants_running,
+                queued,
+            );
+        }
+    }
+
+    /// Show every group's browser state: the lock on the Browser tab, what
+    /// the tab menu offers, the pane area and the CDP menu
+    /// (`sync_pane_host`), and the CLI snapshot.
+    fn refresh_browser_ui(&mut self) {
+        let done = self.browser_maintenance_done;
+        for group in &self.groups {
+            group.panes.set_browser_menu(
+                self.linked_model(group)
+                    .map(|model| model.menu().gated(done)),
+            );
+        }
+        self.sync_pane_host();
+        self.publish_groups();
+    }
+
+    // lifecycle:begin
+    /// The effect executor: decides nothing, every arm hands the effect to
+    /// its `exec_*` helper. A synchronous effect queues its result event.
+    #[deny(
+        clippy::wildcard_enum_match_arm,
+        clippy::match_wildcard_for_single_variants,
+        clippy::wildcard_in_or_patterns
+    )]
+    fn run_effect(&mut self, uuid: &str, effect: Effect, queue: &mut VecDeque<Event>) {
+        match effect {
+            Effect::Spawn {
+                token,
+                port,
+                binary,
+            } => queue.push_back(self.exec_spawn(uuid, token, port, binary)),
+            Effect::Stop { token } => self.exec_stop(uuid, token, queue),
+            Effect::Copy(op) => self.exec_copy(uuid, op, queue),
+            Effect::RemoveDir => self.exec_remove_dir(uuid),
+            Effect::WriteMeta => self.exec_write_meta(uuid),
+            Effect::PublishEndpoint => self.exec_publish_endpoint(uuid),
+            Effect::UnpublishEndpoint => self.exec_unpublish_endpoint(uuid),
+            Effect::Notice(notice) => self.exec_notice(notice),
+        }
+    }
+    // lifecycle:end
+
+    /// The group linking browser `uuid`, if any: none or one.
+    fn browser_group(&self, uuid: &str) -> Option<usize> {
+        self.groups
+            .iter()
+            .find(|g| g.browser_uuid.as_deref() == Some(uuid))
+            .map(|g| g.id)
+    }
+
+    /// `Effect::Spawn`: launch Chromium on the browser's `profile/` (after a
+    /// set-aside `profile.old` or an owed migration rename is put in place,
+    /// see `browser::spawn_existing`), with the linked group's default URL.
+    /// Its page joins the linked group's host quietly — no focus, the front
+    /// pane only when it is the first; whether the area shows is the
+    /// caller's — or no host without a group. Returns `Spawned` or
+    /// `SpawnFailed`.
+    fn exec_spawn(
+        &mut self,
+        uuid: &str,
+        token: Token,
+        port: Option<u16>,
+        binary: Option<String>,
+    ) -> Event {
+        let group_id = self.browser_group(uuid);
+        let default_url = group_id
+            .and_then(|id| self.groups.iter().find(|g| g.id == id))
+            .and_then(|g| g.default_url.clone());
+        let result = browser::spawn_existing(&self.state_dir, uuid, |profile| {
+            Browser::spawn(
+                profile,
+                default_url.as_deref(),
+                &self.live_pids,
+                port,
+                binary.as_deref(),
+            )
+        });
+        match result {
+            Ok(browser) => {
+                let binary = browser.binary().to_owned();
+                let profile = browser.profile().to_path_buf();
+                if let Some(group) =
+                    group_id.and_then(|id| self.groups.iter_mut().find(|g| g.id == id))
+                {
+                    group.add_pane(PaneKind::Browser, browser.widget().upcast_ref(), true);
+                }
+                self.browser_handles.insert(token, browser);
+                self.start_browser_poll();
+                self.start_cdp_poll(uuid, token, &profile);
+                Event::Spawned { token, binary }
+            }
+            Err(err) => {
+                eprintln!("kabelsalat: starting browser {uuid}: {err}");
+                Event::SpawnFailed {
+                    token,
+                    error: err.to_string(),
+                }
+            }
+        }
+    }
+
+    /// `Effect::Stop`: take the Chromium apart, its page off the host (the
+    /// area and the front pane stay when the browser restarts by itself),
+    /// its pane into `stopping_panes`, and stop it off the GTK thread; the
+    /// worker reports `Msg::BrowserStopped`. Nothing is deleted here. With
+    /// nothing running for `token`, it is stopped already: `Stopped` now.
+    fn exec_stop(&mut self, uuid: &str, token: Token, queue: &mut VecDeque<Event>) {
+        let Some(browser) = self.browser_handles.remove(&token) else {
+            queue.push_back(Event::Stopped { token });
+            return;
+        };
+        let BrowserParts { pane, child, .. } = browser.into_parts();
+        let keep_area = self
+            .browsers
+            .get(uuid)
+            .is_some_and(BrowserModel::wants_running);
+        self.remove_browser_page(pane.upcast_ref(), keep_area);
+        self.stopping_panes.insert(token, pane);
+        let input = self.input.clone();
+        let uuid = uuid.to_string();
+        // Runs on the worker thread: only a message, never GTK.
+        browser::stop_in_background(child, self.live_pids.clone(), move || {
+            let _ = input.send(Msg::BrowserStopped { uuid, token });
+        });
+    }
+
+    /// `Effect::Copy`: `browsers::swap_copy` on a worker thread, reported
+    /// as `Msg::BrowserCopyDone`; never on the GTK thread. Without a thread
+    /// the copy fails at once.
+    fn exec_copy(&mut self, uuid: &str, op: browsers::CopyOp, queue: &mut VecDeque<Event>) {
+        let dir = browsers::browser_dir(&self.state_dir, uuid);
+        let input = self.input.clone();
+        let owned = uuid.to_string();
+        let spawned = std::thread::Builder::new()
+            .name("kabelsalat-browser-copy".to_string())
+            .spawn(move || {
+                let result = browsers::swap_copy(&dir, op);
+                let _ = input.send(Msg::BrowserCopyDone {
+                    uuid: owned,
+                    result,
+                });
+            });
+        if let Err(err) = spawned {
+            queue.push_back(Event::CopyDone {
+                result: Err(browsers::CopyError(format!(
+                    "no thread to copy the profile on: {err}"
+                ))),
+            });
+        }
+    }
+
+    /// `Effect::RemoveDir`: the whole browser directory, renamed to trash
+    /// now and deleted on a thread. If it cannot be moved aside it stays,
+    /// and a persistent browser, which would come back at the next start,
+    /// is reported (`browsers::delete_failure_notice`). Once it is gone, an
+    /// old directory still owed its migration rename goes too
+    /// (`browsers::owed_old_dir`): it is this browser's profile, and the
+    /// next start would make a browser of it again.
+    fn exec_remove_dir(&self, uuid: &str) {
+        let dir = browsers::browser_dir(&self.state_dir, uuid);
+        let meta = browsers::read_meta(&dir);
+        let owed = browsers::owed_old_dir(
+            &meta,
+            browsers::profile_path(&dir).symlink_metadata().is_ok(),
+            |old| {
+                self.state_dir
+                    .join(browsers::OLD_ROOT)
+                    .join(old)
+                    .symlink_metadata()
+                    .is_ok()
+            },
+        );
+        match browser::remove_dir_in_background(&dir) {
+            browser::Removal::Started | browser::Removal::Missing => {}
+            browser::Removal::Failed(err) => {
+                if let Some(text) = browsers::delete_failure_notice(&meta, &dir, &err) {
+                    self.show_notice(&text);
+                }
+                return;
+            }
+        }
+        let Some(old) = owed.map(|rel| self.state_dir.join(rel)) else {
+            return;
+        };
+        match browser::remove_dir_in_background(&old) {
+            browser::Removal::Started | browser::Removal::Missing => {}
+            browser::Removal::Failed(err) => self.show_notice(&format!(
+                "The browser's old profile {} could not be moved aside ({err}). \
+                 The next start makes a browser of it again; remove that directory \
+                 by hand to delete it.",
+                old.display()
+            )),
+        }
+    }
+
+    /// `Effect::WriteMeta`: the model's meta as it is after the step; a
+    /// failure is a toast, the model goes on and the write is retried
+    /// (`retry_meta`). A gone model has nothing to write.
+    fn exec_write_meta(&mut self, uuid: &str) {
+        let Some(model) = self.browsers.get(uuid) else {
+            return;
+        };
+        let dir = browsers::browser_dir(&self.state_dir, uuid);
+        match browsers::write_meta(&dir, &model.meta()) {
+            Ok(()) => {
+                self.meta_unwritten.remove(uuid);
+            }
+            Err(err) => {
+                eprintln!("kabelsalat: could not write {}: {err}", dir.display());
+                self.show_toast(&format!("The browser's settings could not be saved: {err}"));
+                self.meta_unwritten.insert(uuid.to_string());
+            }
+        }
+    }
+
+    /// Write browser `uuid`'s meta again if its last `WriteMeta` failed. A
+    /// browser that is gone or doomed needs none (and writing would make its
+    /// directory again); quiet on failure, the next try comes.
+    fn retry_meta(&mut self, uuid: &str) {
+        if !self.meta_unwritten.contains(uuid) {
+            return;
+        }
+        let written = match browsers::meta_to_retry(self.browsers.get(uuid)) {
+            None => true,
+            Some(meta) => {
+                let dir = browsers::browser_dir(&self.state_dir, uuid);
+                browsers::write_meta(&dir, &meta)
+                    .inspect_err(|err| {
+                        eprintln!("kabelsalat: could not write {} again: {err}", dir.display())
+                    })
+                    .is_ok()
+            }
+        };
+        if written {
+            self.meta_unwritten.remove(uuid);
+        }
+    }
+
+    /// `Effect::PublishEndpoint`: the endpoint into the linked group's
+    /// sessions; nothing without a group.
+    fn exec_publish_endpoint(&self, uuid: &str) {
+        let url = self
+            .browsers
+            .get(uuid)
+            .and_then(BrowserModel::endpoint)
+            .map(browsers::CdpEndpoint::url);
+        if let (Some(id), Some(url)) = (self.browser_group(uuid), url) {
+            self.cdp_env_set(id, &url);
+        }
+    }
+
+    /// `Effect::UnpublishEndpoint`: idempotent; nothing without a group.
+    fn exec_unpublish_endpoint(&self, uuid: &str) {
+        if let Some(id) = self.browser_group(uuid) {
+            self.cdp_env_unset(id);
+        }
+    }
+
+    /// `Effect::Notice`: a dialog or a toast, as `browsers::notice_show`
+    /// says; a failed start during a start-up restore only once per batch.
+    fn exec_notice(&mut self, notice: browsers::Notice) {
+        let (channel, text) = browsers::notice_show(&notice);
+        eprintln!("kabelsalat: {text}");
+        match channel {
+            browsers::NoticeChannel::StartDialog => {
+                if start_failure_shown(
+                    self.restoring_browser,
+                    &mut self.browser_restore_error_shown,
+                ) {
+                    self.show_notice(&text);
+                }
+            }
+            browsers::NoticeChannel::Dialog => {
+                if let Some(text) =
+                    hold_dialog(self.restoring_browser, text, &mut self.held_notices)
+                {
+                    self.show_notice(&text);
+                }
+            }
+            browsers::NoticeChannel::Toast => self.show_toast(&text),
+        }
+    }
+
+    /// App exit (`shutdown`, after the save): which browsers go is decided
+    /// first (`BrowserModel::quit`), then every Chromium is stopped — those
+    /// a stop worker holds included — and the panes closed, then the
+    /// directories owed removal are renamed to trash and deleted within
+    /// `browser::EXIT_BUDGET`, counted from the start of the stop. Running
+    /// copies are abandoned: they only ever replace by rename, and the
+    /// browser is persistent by then.
+    fn exit_browsers(&mut self) {
+        let remove: Vec<PathBuf> = self
+            .browsers
+            .iter()
+            .filter(|(_, model)| model.quit() == browsers::QuitAction::Remove)
+            .map(|(uuid, _)| browsers::browser_dir(&self.state_dir, uuid))
+            .collect();
+        let deadline = Instant::now() + browser::EXIT_BUDGET;
+        let (children, panes): (Vec<_>, Vec<_>) = self
+            .browser_handles
+            .drain()
+            .map(|(_, browser)| {
+                let BrowserParts { pane, child, .. } = browser.into_parts();
+                (child, pane)
+            })
+            .unzip();
+        browser::stop_all_at_exit(children, &self.live_pids, browser::BROWSER_STOP_GRACE);
+        // Only now that no Chromium is left do the compositors go.
+        for pane in panes
+            .into_iter()
+            .chain(self.stopping_panes.drain().map(|(_, pane)| pane))
+        {
+            pane.close();
+        }
+        browser::remove_all_at_exit(remove, deadline);
     }
 
     /// After a pane of group `id` closed: if it held the keyboard, hand it to
@@ -4028,7 +4939,7 @@ impl App {
         if let Err(err) = tmux.set_environment(tab_uuid, ENV_GROUP, &group.uuid) {
             eprintln!("kabelsalat: set {ENV_GROUP} on {tab_uuid}: {err}");
         }
-        let url = group.browser.as_ref().and_then(|b| b.cdp_url());
+        let url = self.group_cdp_url(group);
         for key in CDP_ENV_KEYS {
             let result = match &url {
                 Some(url) => tmux.set_environment(tab_uuid, key, url),
@@ -4066,7 +4977,7 @@ impl App {
     /// exists.
     fn group_env_pairs(&self, group_id: usize) -> Option<Vec<(&'static str, String)>> {
         self.groups.iter().find(|g| g.id == group_id).map(|g| {
-            let cdp = g.browser.as_ref().and_then(|b| b.cdp_url());
+            let cdp = self.group_cdp_url(g);
             let android = g.android.as_ref().and_then(android_env);
             crate::cli::session_env_pairs(
                 &g.uuid,
@@ -4078,18 +4989,15 @@ impl App {
         })
     }
 
-    /// Watch for `DevToolsActivePort` in the group's profile. The file shows
-    /// up roughly half a second after spawn, so this cannot block the main
-    /// thread; stat-ing a file is cheap enough for a 100 ms local timeout
-    /// (same reasoning as the BROWSER_POLL_SECS timer, not the linger thread).
-    fn start_cdp_poll(&self, group_id: usize) {
-        let Some(group) = self.groups.iter().find(|g| g.id == group_id) else {
-            return;
-        };
-        if group.browser.is_none() {
-            return;
-        }
-        let profile = browser::profile_dir(&self.state_dir, &group.uuid);
+    /// Watch for `DevToolsActivePort` in the profile of incarnation `token`
+    /// of browser `uuid`. The file shows up roughly half a second after
+    /// spawn, so this cannot block the main thread; stat-ing a file is cheap
+    /// enough for a 100 ms local timeout (same reasoning as the
+    /// BROWSER_POLL_SECS timer, not the linger thread). After
+    /// `CDP_POLL_TRIES` it reports `None`, which stops the browser.
+    fn start_cdp_poll(&self, uuid: &str, token: Token, profile: &Path) {
+        let uuid = uuid.to_string();
+        let profile = profile.to_path_buf();
         let port_file = browser::devtools_port_path(&profile);
         let input = self.input.clone();
         let mut tries = 0u32;
@@ -4098,17 +5006,26 @@ impl App {
             if let Ok(contents) = std::fs::read_to_string(&port_file)
                 && let Some(endpoint) = browser::parse_devtools_active_port(&contents)
             {
-                let _ = input.send(Msg::CdpReady(group_id, Some(endpoint)));
+                let _ = input.send(Msg::CdpReady {
+                    uuid: uuid.clone(),
+                    token,
+                    endpoint: Some(endpoint),
+                });
                 return gtk::glib::ControlFlow::Break;
             }
-            // Profile gone = browser closed mid-poll; stop quietly. The
-            // CdpReady(None) on timeout is still delivered so the failure is
-            // logged in exactly one place, the handler.
+            // Profile gone = browser removed mid-poll: stop quietly and send
+            // nothing. That incarnation is no longer starting (the browser is
+            // gone or stopping), so a `CdpTimeout` would be ignored anyway.
+            // Only the timeout below sends `CdpReady(None)`.
             if !profile.is_dir() {
                 return gtk::glib::ControlFlow::Break;
             }
             if tries >= CDP_POLL_TRIES {
-                let _ = input.send(Msg::CdpReady(group_id, None));
+                let _ = input.send(Msg::CdpReady {
+                    uuid: uuid.clone(),
+                    token,
+                    endpoint: None,
+                });
                 return gtk::glib::ControlFlow::Break;
             }
             gtk::glib::ControlFlow::Continue
@@ -4119,16 +5036,29 @@ impl App {
     /// as `BrowserDied` / `AndroidDied`.
     fn poll_browsers(&mut self) {
         let mut dead = Vec::new();
+        for (token, browser) in self.browser_handles.iter_mut() {
+            match browser.has_exited() {
+                Ok(true) => dead.push(*token),
+                Ok(false) => {}
+                Err(err) => eprintln!("kabelsalat: browser {token:?} could not be polled: {err}"),
+            }
+        }
+        for token in dead {
+            // A handle belongs to a model's current incarnation; should one
+            // have none, the empty uuid still reaps it and removes its page
+            // (`remove_browser_page` finds it by the page), and the model
+            // step is a no-op.
+            let uuid = self
+                .browsers
+                .iter()
+                .find(|(_, model)| model.token() == Some(token))
+                .map(|(uuid, _)| uuid.clone())
+                .unwrap_or_default();
+            let _ = self.input.send(Msg::BrowserDied { uuid, token });
+        }
         let mut android_dead = Vec::new();
         for group in self.groups.iter_mut() {
             let id = group.id;
-            if let Some(browser) = &mut group.browser {
-                match browser.has_exited() {
-                    Ok(true) => dead.push(id),
-                    Ok(false) => {}
-                    Err(err) => eprintln!("kabelsalat: browser {id} could not be polled: {err}"),
-                }
-            }
             if let Some(android) = &mut group.android {
                 match android.has_exited() {
                     Ok(exited) => {
@@ -4147,9 +5077,6 @@ impl App {
                 }
             }
         }
-        for id in dead {
-            let _ = self.input.send(Msg::BrowserDied(id));
-        }
         for (id, boot, reason) in android_dead {
             let _ = self
                 .input
@@ -4157,35 +5084,41 @@ impl App {
         }
     }
 
-    /// Post-restore browser work: sweep stale profile directories on a worker
-    /// thread (pure filesystem IO, no GTK), then bring restored browsers up
-    /// sequentially, the active group first, one per idle callback so the
-    /// window is interactive immediately.
-    fn start_browser_maintenance(&mut self) {
-        // Keyed by uuid: a never-reused key means a freshly created group can
-        // never claim a directory this sweep is concurrently deleting.
-        let live: HashSet<String> = self.groups.iter().map(|g| g.uuid.clone()).collect();
+    /// Post-restore browser work, once per start: on a worker thread (pure
+    /// process and filesystem work, no GTK) end the Chromiums a previous
+    /// instance left running on our profiles, sweep the trash (both from the
+    /// start-up `scan`, taken after the migration), then report
+    /// `Msg::BrowserMaintenanceDone`. No browser
+    /// spawns before that; the restored ones are queued here and come up on
+    /// its arrival, sequentially, the active group first, one per idle
+    /// callback so the window is interactive immediately.
+    fn start_browser_maintenance(&mut self, scan: &browsers::Scan) {
+        // Neither depends on `state.json`: a corrupt state file cannot cause
+        // a deletion.
+        let orphans = browser::orphan_candidates(&self.state_dir, scan);
+        let sweep = browsers::plan_sweep(scan);
         let state_dir = self.state_dir.clone();
-        // The sweep decides purely by uuid, so it is only safe while the uuids
-        // it compares against are the ones the next start will see too.
-        if profile_sweep_allowed(self.uuids_unpersisted.get()) {
-            std::thread::spawn(move || {
-                if let Err(err) = browser::sweep_profiles(&state_dir, &live) {
-                    eprintln!("kabelsalat: stale browser profiles: {err}");
-                }
+        let input = self.input.clone();
+        let spawned = std::thread::Builder::new()
+            .name("kabelsalat-browser-maintenance".to_string())
+            .spawn(move || {
+                // Before the sweep, and before any spawn: an orphan holds its
+                // profile's `SingletonLock`.
+                browser::reap_orphans(&orphans, browser::BROWSER_STOP_GRACE);
+                browser::run_sweep(&state_dir, &sweep);
+                let _ = input.send(Msg::BrowserMaintenanceDone);
             });
-        } else {
-            eprintln!(
-                "kabelsalat: skipping the stale browser profile sweep — group ids \
-                 could not be persisted, so no profile can be proven stale"
-            );
+        if let Err(err) = spawned {
+            // Browsers must not wait forever on maintenance that never runs.
+            eprintln!("kabelsalat: could not start the browser maintenance thread ({err})");
+            let _ = self.input.send(Msg::BrowserMaintenanceDone);
         }
 
         let active = self.active_group();
         let mut pending: Vec<usize> = self
             .groups
             .iter()
-            .filter(|g| g.panes_visible && g.browser.is_none())
+            .filter(|g| g.panes_visible && self.group_handle(g).is_none())
             .map(|g| g.id)
             .collect();
         // The browser the user can actually see becomes usable first.
@@ -4197,12 +5130,18 @@ impl App {
                 group.panes_visible = false;
             }
         }
-        self.pending_browser_restore = pending;
-        self.queue_browser_restore();
+        for id in pending {
+            queue_browser_spawn(&mut self.pending_browser_restore, id);
+        }
     }
 
-    /// Ask for the next pending restore on an idle callback.
+    /// Ask for the next pending restore on an idle callback — once start-up
+    /// maintenance is done; until then the queue only grows.
     fn queue_browser_restore(&self) {
+        match browsers::spawn_gate(self.browser_maintenance_done) {
+            SpawnGate::Now => {}
+            SpawnGate::Queue => return,
+        }
         let Some(id) = self.pending_browser_restore.first().copied() else {
             return;
         };
@@ -4212,41 +5151,50 @@ impl App {
         });
     }
 
-    /// Bring one restored group's browser up, then queue the next. A group
-    /// that vanished (or gained a browser) meanwhile is simply skipped.
+    /// Take group `id` out of the spawn queue, with the record of who queued
+    /// it; returns whether it was queued.
+    fn cancel_queued(&mut self, id: usize) -> bool {
+        self.queued_by_user.remove(&id);
+        cancel_queued_spawn(&mut self.pending_browser_restore, id)
+    }
+
+    /// Bring one restored group's browser up — its linked browser
+    /// (`Event::Start`) or, without a link, a new ephemeral one — then queue
+    /// the next. The area keeps its visibility; a failed start hides it
+    /// again if it is empty (`settle_area`). A group that vanished, or
+    /// whose browser runs or is about to meanwhile, is simply skipped.
     fn restore_browser(&mut self, id: usize) {
         self.pending_browser_restore.retain(|&g| g != id);
         let wanted = self
             .groups
             .iter()
-            .find(|g| g.id == id && g.browser.is_none())
-            .map(|g| (g.uuid.clone(), g.default_url.clone()));
-        if let Some((uuid, default_url)) = wanted {
-            match Browser::spawn(&uuid, &self.state_dir, default_url.as_deref()) {
-                Ok(browser) => {
-                    if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                        group.add_pane(PaneKind::Browser, browser.widget().upcast_ref(), true);
-                        group.browser = Some(browser);
-                    }
-                    self.start_browser_poll();
-                    self.start_cdp_poll(id);
-                }
-                Err(err) => {
-                    eprintln!("kabelsalat: restoring browser for group {id}: {err}");
-                    if let Some(group) = self.groups.iter_mut().find(|g| g.id == id)
-                        && !group.has_panes()
-                    {
-                        group.panes_visible = false;
-                    }
-                    // One dialog, however many groups fail for the same reason.
-                    if !self.browser_restore_error_shown {
-                        self.browser_restore_error_shown = true;
-                        self.show_notice(&err.to_string());
-                    }
-                }
-            }
+            .find(|g| g.id == id)
+            .is_some_and(|g| !self.page_facts(g).coming());
+        let plan = queued_start_plan(
+            self.queued_by_user.remove(&id),
+            self.active_group() == Some(id),
+        );
+        if wanted {
+            // One dialog for the whole start-up batch, however many groups
+            // fail; a start the user asked for always reports its failure.
+            self.restoring_browser = plan.batch;
+            self.start_group_browser(id);
+            self.restoring_browser = false;
+        }
+        self.browser_restore_error_shown = restore_failure_shown_after(
+            &self.pending_browser_restore,
+            self.browser_restore_error_shown,
+        );
+        if self.pending_browser_restore.is_empty()
+            && let Some(text) = held_dialog(&mut self.held_notices)
+        {
+            self.show_notice(&text);
         }
         self.sync_pane_host();
+        if wanted && plan.focus {
+            // As Alt-2 does on the direct path.
+            self.focus_panes_or_terminal();
+        }
         self.queue_browser_restore();
     }
 
@@ -4428,8 +5376,8 @@ impl App {
 
     /// `kabelsalat browser`: bring a group's browser up the way a restore
     /// does — hidden unless the group is the active one — and never focus
-    /// it. A group that already has one, or that is remote (the CLI refused
-    /// it against a snapshot copy), is left alone.
+    /// it. A group whose browser runs or is about to, or that is remote (the
+    /// CLI refused it against a snapshot copy), is left alone.
     fn open_browser(&mut self, group_uuid: &str) {
         let Some(id) = self
             .groups
@@ -4443,34 +5391,37 @@ impl App {
         if self.group_host(id).is_some() {
             return;
         }
-        let Some((uuid, default_url)) = self
-            .groups
-            .iter()
-            .find(|g| g.id == id && g.browser.is_none())
-            .map(|g| (g.uuid.clone(), g.default_url.clone()))
-        else {
+        let Some(group) = self.groups.iter().find(|g| g.id == id) else {
             return;
         };
+        if self
+            .linked_model(group)
+            .is_some_and(BrowserModel::wants_running)
+        {
+            return;
+        }
+        // Whether another pane was open before the browser's page joins.
+        let other_open = group.has_panes();
         let active = self.active_group() == Some(id);
-        match Browser::spawn(&uuid, &self.state_dir, default_url.as_deref()) {
-            Ok(browser) => {
-                if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
-                    // Quiet: the front pane and the area only change when this
-                    // is the group's first pane (see the state.rs tests).
-                    let other_open =
-                        group.add_pane(PaneKind::Browser, browser.widget().upcast_ref(), true);
-                    group.panes_visible =
-                        state::quiet_open_visible(group.panes_visible, active, other_open);
-                    group.browser = Some(browser);
-                }
-                self.start_browser_poll();
-                self.start_cdp_poll(id);
+        match browsers::spawn_gate(self.browser_maintenance_done) {
+            SpawnGate::Now => self.start_group_browser(id),
+            // Start-up maintenance first; the browser comes up with the
+            // restores, quietly, the area decided now as it would be then.
+            SpawnGate::Queue => {
+                queue_browser_spawn(&mut self.pending_browser_restore, id);
+                self.queued_by_user.entry(id).or_insert(QueuedStart::Cli);
             }
-            Err(err) => {
-                eprintln!("kabelsalat: opening the browser of group {id}: {err}");
-                self.show_notice(&err.to_string());
-                return;
-            }
+        }
+        let coming = self
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .is_some_and(|g| self.page_facts(g).coming());
+        if coming && let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
+            // Quiet: the front pane and the area only change when this is
+            // the group's first pane (see the state.rs tests).
+            group.panes_visible =
+                state::quiet_open_visible(group.panes_visible, active, other_open);
         }
         self.sync_pane_host();
     }
@@ -5231,10 +6182,13 @@ impl App {
         self.rebuild_list();
     }
 
-    /// Drop every group that has no tabs left. A pruned group's panes go with
-    /// it — its `Browser` (kill Chromium, close the pane, remove the profile
-    /// dir) and its `Android` (stop the session, close the pane) — so its
-    /// pane host must be unparented first.
+    /// Drop every group that has no tabs left. A pruned group's linked
+    /// browser hears `Event::OriginRemoved` first (an ephemeral one ends, a
+    /// persistent one is stopped and kept without a group), then the link
+    /// goes with the group. Nothing here touches its Android: the `Android`
+    /// is dropped with the group, and its `Drop` tears it down (stops the
+    /// session, closes the pane). An attached pane host is unparented
+    /// first.
     fn prune_empty_groups(&mut self) {
         let live: HashSet<usize> = self.tabs.iter().map(|t| t.group).collect();
         if self.groups.iter().all(|g| live.contains(&g.id)) {
@@ -5246,32 +6200,29 @@ impl App {
             self.browser_paned.set_end_child(gtk::Widget::NONE);
             self.attached_host = None;
         }
-        // A group that lost its browser to an unexpected Chromium exit keeps
-        // its profile while the group lives (so the next Alt-2 restores the
-        // session). Once the group itself goes away there is no `Browser` left
-        // to dispose of it, so reclaim it here — otherwise it would survive
-        // until the next startup sweep.
-        for uuid in reclaimable_profiles(
-            self.groups
-                .iter()
-                .map(|g| (g.id, g.uuid.as_str(), g.browser.is_some())),
-            &live,
-        ) {
-            browser::remove_profile_in_background(&browser::profile_dir(&self.state_dir, &uuid));
+        // What happens to each browser is its model's to say; a running
+        // one is stopped off the GTK thread. Nothing here waits on a
+        // Chromium.
+        let links: Vec<String> = self
+            .groups
+            .iter()
+            .filter(|g| !live.contains(&g.id))
+            .filter_map(|g| g.browser_uuid.clone())
+            .collect();
+        for uuid in links {
+            self.browser_event(&uuid, Event::OriginRemoved);
         }
-        // One shared SIGTERM deadline for all doomed browsers. Dropping the
-        // groups below would tear each one down serially instead, costing
-        // `k * TERM_GRACE` of frozen UI when k groups empty at once; this
-        // costs at most TERM_GRACE. `shutdown_all` leaves each `Browser`
-        // already torn down, so the later `Drop` is a no-op.
-        browser::shutdown_all(
-            self.groups
-                .iter_mut()
-                .filter(|g| !live.contains(&g.id))
-                .filter_map(|g| g.browser.as_mut()),
-            browser::TERM_GRACE,
-            ProfileDisposition::Remove,
-        );
+        // Group ids are reused: a pruned group's queued spawn must not come
+        // up in the next group that gets its id.
+        let dropped: Vec<usize> = self
+            .groups
+            .iter()
+            .filter(|g| !live.contains(&g.id))
+            .map(|g| g.id)
+            .collect();
+        for id in dropped {
+            self.cancel_queued(id);
+        }
         self.groups.retain(|g| live.contains(&g.id));
     }
 
@@ -6534,12 +7485,153 @@ fn android_env(android: &Android) -> Option<[(&'static str, String); 2]> {
     ))
 }
 
-/// Should a group be persisted as having its browser open? True while it has a
-/// live `Browser`, and also while it is still queued for restore — restore is
-/// sequential and idle-driven, so several groups are legitimately "open but not
-/// yet spawned" at once, and a save in that window must not forget them.
-fn browser_open_desired(has_browser: bool, pending_restore: &[usize], id: usize) -> bool {
-    has_browser || pending_restore.contains(&id)
+/// Should a group be persisted as having its browser open? True while its
+/// linked browser wants to run (also while it is stopped for a save or reset
+/// it restarts from), and also while the group is still queued for restore —
+/// restore is sequential and idle-driven, so several groups are legitimately
+/// "open but not yet spawned" at once, and a save in that window must not
+/// forget them. Pure.
+fn browser_open_desired(
+    linked: Option<&BrowserModel>,
+    pending_restore: &[usize],
+    id: usize,
+) -> bool {
+    linked.is_some_and(BrowserModel::wants_running) || pending_restore.contains(&id)
+}
+
+/// Whether a failed browser start is shown: always, except within a
+/// start-up restore batch, which shows its first one only (`shown` records
+/// it). Pure.
+fn start_failure_shown(in_restore: bool, shown: &mut bool) -> bool {
+    if !in_restore {
+        return true;
+    }
+    !std::mem::replace(shown, true)
+}
+
+/// Who queued a browser start behind start-up maintenance, if not the
+/// start-up restore itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueuedStart {
+    /// Alt-2.
+    Key,
+    /// `kabelsalat browser`.
+    Cli,
+}
+
+/// How a queued start runs once its turn comes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct QueuedPlan {
+    /// Part of the start-up restore batch: a failure is shown once per batch
+    /// (`start_failure_shown`); a start the user asked for always shows it.
+    batch: bool,
+    /// Focus follows the start (`focus_panes_or_terminal`).
+    focus: bool,
+}
+
+/// The plan of a queued start from `origin` (`None`: the start-up restore)
+/// for a group that is (`active`) or is not the active one now. Pure.
+fn queued_start_plan(origin: Option<QueuedStart>, active: bool) -> QueuedPlan {
+    match origin {
+        None => QueuedPlan {
+            batch: true,
+            focus: false,
+        },
+        Some(QueuedStart::Key) => QueuedPlan {
+            batch: false,
+            focus: active,
+        },
+        Some(QueuedStart::Cli) => QueuedPlan {
+            batch: false,
+            focus: false,
+        },
+    }
+}
+
+/// `browser_restore_error_shown` once a queued start ran, with `pending`
+/// left in the queue: a drained queue ends the batch, so the next batch
+/// shows its first failure again. Pure.
+fn restore_failure_shown_after(pending: &[usize], shown: bool) -> bool {
+    shown && !pending.is_empty()
+}
+
+/// A dialog notice `text`: shown now (returned), or — within a start-up
+/// restore batch (`in_restore`) — held in `held` for the batch's one dialog
+/// (`held_dialog`), so a changed browser binary does not open one dialog
+/// per browser. Pure.
+fn hold_dialog(in_restore: bool, text: String, held: &mut Vec<String>) -> Option<String> {
+    if !in_restore {
+        return Some(text);
+    }
+    held.push(text);
+    None
+}
+
+/// The one dialog for the notices `held` during a restore batch, which it
+/// empties; `None` when nothing was held. Pure.
+fn held_dialog(held: &mut Vec<String>) -> Option<String> {
+    let texts = std::mem::take(held);
+    (!texts.is_empty()).then(|| texts.join("\n\n"))
+}
+
+/// A group's area visibility once its browser has taken an event: an area
+/// that holds no page and gets none — the browser does not want to run
+/// (a failed start, a close or a failed restart during a save or reset)
+/// and no spawn is queued — is hidden, so the next Alt-2 starts the
+/// browser rather than hiding nothing. Never shows a hidden area. Pure.
+fn settled_area(panes_visible: bool, has_panes: bool, wants_running: bool, queued: bool) -> bool {
+    panes_visible && (has_panes || wants_running || queued)
+}
+
+/// The browsers `groups` link, in order: what a group dropped with them
+/// takes along. Pure.
+fn linked_browsers(groups: &[SavedGroup]) -> Vec<String> {
+    groups.iter().filter_map(|g| g.browser.clone()).collect()
+}
+
+/// Queue group `id` for a browser spawn once start-up maintenance is done:
+/// appended to `pending`, unless it is already waiting there. Pure.
+fn queue_browser_spawn(pending: &mut Vec<usize>, id: usize) {
+    if !pending.contains(&id) {
+        pending.push(id);
+    }
+}
+
+/// Take group `id` out of the spawn queue; returns whether it was queued.
+/// Pure.
+fn cancel_queued_spawn(pending: &mut Vec<usize>, id: usize) -> bool {
+    let queued = pending.contains(&id);
+    pending.retain(|&g| g != id);
+    queued
+}
+
+/// The groups as the migration and the link check see them. Pure.
+fn group_refs(groups: &[SavedGroup]) -> Vec<browsers::GroupRef> {
+    groups
+        .iter()
+        .map(|g| browsers::GroupRef {
+            uuid: g.uuid.clone(),
+            name: g.name.clone(),
+            browser: g.browser.clone(),
+        })
+        .collect()
+}
+
+/// Link each group named in `links` (group uuid, browser uuid) to its
+/// browser. Pure.
+fn link_groups(groups: &mut [SavedGroup], links: &[(String, String)]) {
+    for (group_uuid, browser_uuid) in links {
+        if let Some(group) = groups.iter_mut().find(|g| &g.uuid == group_uuid) {
+            group.browser = Some(browser_uuid.clone());
+        }
+    }
+}
+
+/// Clear the links of the groups whose uuids are in `uuids`. Pure.
+fn unlink_groups(groups: &mut [SavedGroup], uuids: &[String]) {
+    for group in groups.iter_mut().filter(|g| uuids.contains(&g.uuid)) {
+        group.browser = None;
+    }
 }
 
 /// Can a captured frame back a `gdk::MemoryTexture`? Pure.
@@ -6564,41 +7656,9 @@ fn frame_backs_texture(width: u32, height: u32, stride: usize, len: usize) -> bo
         && len >= needed
 }
 
-/// Uuids whose profile directory nobody will dispose of when the groups not in
-/// `live` are dropped. Pure.
-///
-/// A group that still holds a `Browser` needs no entry here: dropping the
-/// `Browser` removes the profile itself. A group whose browser already died
-/// (profile deliberately kept) has nothing left to run that cleanup, so its
-/// profile is named here instead.
-fn reclaimable_profiles<'a, I>(groups: I, live: &HashSet<usize>) -> Vec<String>
-where
-    I: IntoIterator<Item = (usize, &'a str, bool)>,
-{
-    groups
-        .into_iter()
-        .filter(|(id, _, has_browser)| !has_browser && !live.contains(id))
-        .map(|(_, uuid, _)| uuid.to_string())
-        .collect()
-}
-
 /// Whether the keyboard focus is in `widget` or one of its descendants.
 fn pane_has_focus(widget: &gtk::Widget) -> bool {
     widget.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN)
-}
-
-/// May the stale-profile sweep run? Only when the group uuids in the loaded
-/// state are known to be on disk. Pure.
-///
-/// The sweep deletes every profile directory whose name is not a live group
-/// uuid. That is only sound while the uuids are stable across restarts. When
-/// `state::load` had to backfill uuids and writing them back failed, the next
-/// start mints *different* ones — so today's "live" set is provably worthless
-/// as a liveness oracle, and every existing profile would look stale. Standing
-/// down leaves at most some genuinely stale directories on disk, which the next
-/// successful start sweeps up; the alternative destroys live sessions.
-fn profile_sweep_allowed(uuids_unpersisted: bool) -> bool {
-    !uuids_unpersisted
 }
 
 /// Whether a `list-sessions` result *definitively* proves the tab's backing
@@ -7250,19 +8310,22 @@ impl App {
     /// overview, feed the view. Reached from `sync_pane_host`, so every
     /// switch path restores the new group's mode. Coming back to the
     /// terminals hands focus to the active terminal, as `activate` does.
-    fn sync_overview(&mut self) {
+    fn sync_overview(&mut self, cause: OverviewSync) {
         // The root is read on activation whatever the group's mode: a group
         // whose data is missing (opened since the restore) or in an error
         // state (the root was absent or unreadable then) is read again, so a
         // root that appeared later recovers — unless a read is already on
-        // its way. Only the drawing stays lazy.
+        // its way. Data that just arrived is never a reason to read again.
+        // Only the drawing stays lazy.
         let unloaded = self.active_group().filter(|id| {
             self.groups.iter().any(|g| {
                 g.id == *id
-                    && g.host.is_none()
-                    && g.overview_root.is_some()
-                    && g.overview_load.is_none()
-                    && g.overview.as_ref().is_none_or(|data| data.error.is_some())
+                    && overview_read_wanted(
+                        cause,
+                        g.host.is_none() && g.overview_root.is_some(),
+                        g.overview_load.is_some(),
+                        g.overview.as_ref().map(|data| data.error.is_some()),
+                    )
             })
         });
         if let Some(group_id) = unloaded {
@@ -7463,7 +8526,7 @@ impl App {
     /// new issues. No state save: nothing here is the state file's.
     fn overview_changed(&mut self, group_id: usize) {
         if self.active_group() == Some(group_id) {
-            self.sync_overview();
+            self.sync_overview(OverviewSync::Changed);
         }
         self.publish_groups();
     }
@@ -7919,6 +8982,32 @@ fn on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
     path.is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join(program).is_file()))
 }
 
+/// Why `App::sync_overview` runs: the active group or its mode was switched
+/// to, or the active group's overview data was just installed or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverviewSync {
+    Activated,
+    Changed,
+}
+
+/// Whether a sync reads the active group's root (again). `rooted_local`: the
+/// group is local and has a root; `pending`: a read is already on its way;
+/// `errored`: `None` while the group has no data yet, else whether its data
+/// is in an error state.
+fn overview_read_wanted(
+    cause: OverviewSync,
+    rooted_local: bool,
+    pending: bool,
+    errored: Option<bool>,
+) -> bool {
+    match cause {
+        OverviewSync::Activated => rooted_local && !pending && errored.unwrap_or(true),
+        // The data just arrived: reading again here would repeat a failed
+        // read without end.
+        OverviewSync::Changed => false,
+    }
+}
+
 /// What a directory monitor event means for the overview: a `*.md` file
 /// changed or went away, a directory appeared (created, moved in or
 /// renamed to), something other than a `*.md` file went away (the handler
@@ -8084,6 +9173,41 @@ fn run_tagger_within(argv: &[String], prompt: &str, timeout: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activating_a_group_reads_a_missing_or_errored_root() {
+        let wanted = |errored| overview_read_wanted(OverviewSync::Activated, true, false, errored);
+        assert!(wanted(None));
+        assert!(wanted(Some(true)));
+        assert!(!wanted(Some(false)));
+        assert!(!overview_read_wanted(
+            OverviewSync::Activated,
+            false,
+            false,
+            None
+        ));
+        assert!(!overview_read_wanted(
+            OverviewSync::Activated,
+            true,
+            true,
+            Some(true)
+        ));
+    }
+
+    /// A read that ends in an error (a root with too many directories, a
+    /// missing root) is installed and redrawn; that redraw must not read the
+    /// root again, or the failed read repeats without end.
+    #[test]
+    fn installing_overview_data_never_reads_the_root_again() {
+        for errored in [None, Some(true), Some(false)] {
+            assert!(!overview_read_wanted(
+                OverviewSync::Changed,
+                true,
+                false,
+                errored
+            ));
+        }
+    }
 
     // --- overview mode ------------------------------------------------------
 
@@ -8338,23 +9462,189 @@ mod tests {
         assert_eq!(sidebar_scroll(400.0, 300.0, Some((800.0, 30.0))), 530.0);
     }
 
+    fn browser_model(life: browsers::PersistentLife) -> browsers::BrowserModel {
+        browsers::BrowserModel::Persistent {
+            id: browsers::Identity {
+                uuid: "b1".into(),
+                name: "n".into(),
+                origin_group: None,
+                migrated_from: None,
+                binary: None,
+                port: None,
+            },
+            baseline: browsers::Baseline::None,
+            life,
+        }
+    }
+
     #[test]
-    fn live_browser_is_persisted_as_open() {
-        assert!(browser_open_desired(true, &[], 1));
+    fn a_browser_that_wants_to_run_is_persisted_as_open() {
+        let mut tokens = TokenSource::new();
+        let starting = browser_model(browsers::PersistentLife::Starting {
+            token: tokens.next(),
+        });
+        assert!(browser_open_desired(Some(&starting), &[], 1));
+        // Stopped for a save, to be restarted: still open.
+        let saving = browser_model(browsers::PersistentLife::Copying {
+            op: browsers::CopyOp::SaveBaseline,
+            then: browsers::AfterCopy::Restart,
+        });
+        assert!(browser_open_desired(Some(&saving), &[], 1));
+    }
+
+    #[test]
+    fn a_browser_that_does_not_want_to_run_is_persisted_as_closed() {
+        let stopped = browser_model(browsers::PersistentLife::Stopped);
+        assert!(!browser_open_desired(Some(&stopped), &[2, 3], 4));
+        assert!(!browser_open_desired(None, &[], 1));
     }
 
     #[test]
     fn group_queued_for_restore_is_persisted_as_open() {
         // The regression: a save inside the sequential restore window must
         // not write browser_open=false for groups not spawned yet.
-        assert!(browser_open_desired(false, &[2, 3], 3));
-        assert!(browser_open_desired(false, &[2, 3], 2));
+        let stopped = browser_model(browsers::PersistentLife::Stopped);
+        assert!(browser_open_desired(Some(&stopped), &[2, 3], 3));
+        assert!(browser_open_desired(None, &[2, 3], 2));
     }
 
     #[test]
-    fn group_without_browser_and_not_queued_is_persisted_as_closed() {
-        assert!(!browser_open_desired(false, &[2, 3], 4));
-        assert!(!browser_open_desired(false, &[], 1));
+    fn a_failed_start_is_shown_always_outside_a_restore_batch() {
+        let mut shown = true;
+        assert!(start_failure_shown(false, &mut shown));
+        let mut shown = false;
+        assert!(start_failure_shown(false, &mut shown));
+    }
+
+    #[test]
+    fn a_restore_batch_shows_its_first_failed_start_only() {
+        let mut shown = false;
+        assert!(start_failure_shown(true, &mut shown));
+        assert!(shown);
+        assert!(!start_failure_shown(true, &mut shown));
+    }
+
+    #[test]
+    fn a_queued_start_of_the_start_up_restore_is_part_of_the_batch() {
+        for active in [false, true] {
+            assert_eq!(
+                queued_start_plan(None, active),
+                QueuedPlan {
+                    batch: true,
+                    focus: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_queued_start_the_user_asked_for_always_reports_its_failure() {
+        // Alt-2: focus follows as on the direct path, if the group is still
+        // the active one.
+        assert_eq!(
+            queued_start_plan(Some(QueuedStart::Key), true),
+            QueuedPlan {
+                batch: false,
+                focus: true
+            }
+        );
+        assert_eq!(
+            queued_start_plan(Some(QueuedStart::Key), false),
+            QueuedPlan {
+                batch: false,
+                focus: false
+            }
+        );
+        // The CLI never moves focus.
+        for active in [false, true] {
+            assert_eq!(
+                queued_start_plan(Some(QueuedStart::Cli), active),
+                QueuedPlan {
+                    batch: false,
+                    focus: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn the_restore_batch_forgets_its_shown_failure_once_the_queue_is_drained() {
+        assert!(!restore_failure_shown_after(&[], true));
+        assert!(restore_failure_shown_after(&[3], true));
+        assert!(!restore_failure_shown_after(&[3], false));
+        // A later batch shows its first failure again.
+        let mut shown = restore_failure_shown_after(&[], true);
+        assert!(start_failure_shown(true, &mut shown));
+    }
+
+    #[test]
+    fn dialog_notices_of_a_restore_batch_are_held_for_one_dialog() {
+        let mut held = Vec::new();
+        // Outside a batch: shown at once.
+        assert_eq!(hold_dialog(false, "a".into(), &mut held), Some("a".into()));
+        assert!(held.is_empty());
+        // Within one: held, then shown together once the batch is drained.
+        assert_eq!(hold_dialog(true, "b".into(), &mut held), None);
+        assert_eq!(hold_dialog(true, "c".into(), &mut held), None);
+        assert_eq!(held_dialog(&mut held), Some("b\n\nc".into()));
+        assert!(held.is_empty());
+        assert_eq!(held_dialog(&mut held), None);
+    }
+
+    #[test]
+    fn the_effect_executor_keeps_the_lifecycle_rules() {
+        assert_eq!(
+            browsers::lifecycle_violations(include_str!("app.rs")),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn an_area_with_a_page_or_one_coming_stays_as_it_is() {
+        // settled_area(panes_visible, has_panes, wants_running, queued)
+        assert!(settled_area(true, true, false, false));
+        // Saved or reset: the browser restarts by itself.
+        assert!(settled_area(true, false, true, false));
+        // A spawn queued behind start-up maintenance.
+        assert!(settled_area(true, false, false, true));
+        // Settling never shows a hidden area.
+        assert!(!settled_area(false, true, true, true));
+        assert!(!settled_area(false, false, true, false));
+        assert!(!settled_area(false, false, false, true));
+    }
+
+    #[test]
+    fn an_empty_area_without_a_page_coming_is_hidden() {
+        // A failed start, or a close or a failed restart during a save.
+        assert!(!settled_area(true, false, false, false));
+    }
+
+    #[test]
+    fn the_browsers_of_dropped_saved_groups_are_their_links() {
+        let groups = [
+            saved_group("g1", "a", Some("b1")),
+            saved_group("g2", "b", None),
+            saved_group("g3", "c", Some("b3")),
+        ];
+        assert_eq!(
+            linked_browsers(&groups),
+            vec!["b1".to_string(), "b3".to_string()]
+        );
+    }
+
+    #[test]
+    fn a_spawn_before_maintenance_joins_the_restore_queue_at_the_end() {
+        let mut pending = vec![3, 1];
+        queue_browser_spawn(&mut pending, 7);
+        assert_eq!(pending, vec![3, 1, 7]);
+    }
+
+    #[test]
+    fn a_group_already_queued_is_not_queued_twice() {
+        let mut pending = vec![3, 1];
+        queue_browser_spawn(&mut pending, 3);
+        queue_browser_spawn(&mut pending, 1);
+        assert_eq!(pending, vec![3, 1]);
     }
 
     // --- captured frames -------------------------------------------------
@@ -8402,68 +9692,64 @@ mod tests {
         assert!(!frame_backs_texture(1, huge, 4, huge as usize * 4));
     }
 
-    // --- profile reclamation on group deletion ---------------------------
+    // --- browser links and the spawn queue ------------------------------
 
-    fn live_ids(ids: &[usize]) -> HashSet<usize> {
-        ids.iter().copied().collect()
+    fn saved_group(uuid: &str, name: &str, browser: Option<&str>) -> state::SavedGroup {
+        let mut group = state::SavedGroup::new(1, name.to_string(), 0);
+        group.uuid = uuid.to_string();
+        group.browser = browser.map(str::to_string);
+        group
     }
 
     #[test]
-    fn a_deleted_group_whose_browser_already_died_gets_its_profile_reclaimed() {
-        // The regression: after BrowserDied the profile is kept on purpose,
-        // but then no Browser remains to dispose of it when the group goes.
-        let groups = [(1, "uuid-1", false), (2, "uuid-2", false)];
+    fn group_refs_carry_uuid_name_and_link() {
+        let groups = [
+            saved_group("g1", "one", Some("b1")),
+            saved_group("g2", "", None),
+        ];
         assert_eq!(
-            reclaimable_profiles(groups.iter().copied(), &live_ids(&[1])),
-            vec!["uuid-2".to_string()]
+            group_refs(&groups),
+            vec![
+                browsers::GroupRef {
+                    uuid: "g1".into(),
+                    name: "one".into(),
+                    browser: Some("b1".into()),
+                },
+                browsers::GroupRef {
+                    uuid: "g2".into(),
+                    name: "".into(),
+                    browser: None,
+                },
+            ]
         );
     }
 
     #[test]
-    fn a_deleted_group_with_a_live_browser_is_left_to_its_browser() {
-        // Dropping the `Browser` removes the profile; queueing it here too
-        // would delete a path twice.
-        let groups = [(2, "uuid-2", true)];
-        assert!(reclaimable_profiles(groups.iter().copied(), &live_ids(&[])).is_empty());
+    fn link_groups_sets_the_named_groups_links_only() {
+        let mut groups = [saved_group("g1", "", None), saved_group("g2", "", None)];
+        link_groups(&mut groups, &[("g2".to_string(), "b2".to_string())]);
+        assert_eq!(groups[0].browser, None);
+        assert_eq!(groups[1].browser.as_deref(), Some("b2"));
     }
 
     #[test]
-    fn surviving_groups_never_lose_their_profile() {
-        let groups = [(1, "uuid-1", false), (2, "uuid-2", true)];
-        assert!(reclaimable_profiles(groups.iter().copied(), &live_ids(&[1, 2])).is_empty());
-    }
-
-    // --- profile keys are uuids, never reusable ids -----------------------
-
-    #[test]
-    fn profile_paths_are_keyed_by_uuid_so_a_reused_id_cannot_collide() {
-        // app.rs rebuilds next_group_id as max(id) + 1, so deleting the
-        // highest group makes the next one reuse that id. Two such groups must
-        // still get different profile directories.
-        let old = state::SavedGroup::new(3, "old".to_string(), 0);
-        let new = state::SavedGroup::new(3, "new".to_string(), 0);
-        assert_eq!(old.id, new.id);
-        assert_ne!(old.uuid, new.uuid);
-        let dir = std::path::Path::new("/state");
-        assert_ne!(
-            browser::profile_dir(dir, &old.uuid),
-            browser::profile_dir(dir, &new.uuid)
-        );
+    fn unlink_groups_clears_the_named_groups_links_only() {
+        let mut groups = [
+            saved_group("g1", "", Some("b1")),
+            saved_group("g2", "", Some("b2")),
+        ];
+        unlink_groups(&mut groups, &["g1".to_string()]);
+        assert_eq!(groups[0].browser, None);
+        assert_eq!(groups[1].browser.as_deref(), Some("b2"));
     }
 
     #[test]
-    fn a_group_uuid_survives_the_save_load_roundtrip_into_the_profile_path() {
-        let saved = state::SavedGroup::new(1, "g".to_string(), 0);
-        let restored_uuid = saved.uuid.clone();
-        let dir = std::path::Path::new("/state");
-        assert_eq!(
-            browser::profile_dir(dir, &restored_uuid),
-            browser::profile_dir(dir, &saved.uuid)
-        );
-        // And the sweep considers exactly that key live.
-        let live: HashSet<String> = std::iter::once(restored_uuid.clone()).collect();
-        assert!(!browser::is_stale_profile(&restored_uuid, &live));
-        assert!(browser::is_stale_profile("1", &live));
+    fn cancelling_a_queued_spawn_takes_the_group_out_of_the_queue() {
+        let mut pending = vec![3, 1, 2];
+        assert!(cancel_queued_spawn(&mut pending, 1));
+        assert_eq!(pending, vec![3, 2]);
+        assert!(!cancel_queued_spawn(&mut pending, 1), "not queued twice");
+        assert_eq!(pending, vec![3, 2]);
     }
 
     fn session(uuid: &str) -> SessionInfo {
@@ -8999,48 +10285,6 @@ mod tests {
         assert!(body.contains("3.1c")); // detected version
         assert!(body.contains("3.2")); // required minimum
         assert!(body.contains("apt install tmux"));
-    }
-
-    #[test]
-    fn sweep_is_allowed_when_uuids_are_known_to_be_on_disk() {
-        assert!(profile_sweep_allowed(false));
-    }
-
-    #[test]
-    fn sweep_stands_down_when_backfilled_uuids_were_not_persisted() {
-        // The regression: a failed state write used to leave freshly minted
-        // uuids in memory only, and the sweep then deleted every profile
-        // directory as "stale" — destroying live browser sessions.
-        assert!(!profile_sweep_allowed(true));
-    }
-
-    #[test]
-    fn a_backfilled_but_successfully_persisted_load_still_sweeps() {
-        // Backfill alone must not disable cleanup forever: once the write
-        // lands, the uuids are stable and the sweep is sound again.
-        let dir =
-            std::env::temp_dir().join(format!("kabelsalat-sweep-gate-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("state.json");
-        std::fs::write(
-            &path,
-            br#"{"groups":[{"id":0,"name":"","palette":0}],"tabs":[],"active":null,"sidebar_visible":true}"#,
-        )
-        .unwrap();
-
-        let loaded = state::load_detailed(&path);
-        assert!(loaded.uuids_backfilled);
-        assert!(!profile_sweep_allowed(loaded.uuids_backfilled));
-
-        // This is what `restore_or_fresh` does with the backfilled state.
-        state::save(&loaded.state, &path).unwrap();
-        let again = state::load_detailed(&path);
-        assert!(!again.uuids_backfilled);
-        assert!(profile_sweep_allowed(again.uuids_backfilled));
-        assert_eq!(again.state.groups[0].uuid, loaded.state.groups[0].uuid);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- remote reattach guard -------------------------------------------

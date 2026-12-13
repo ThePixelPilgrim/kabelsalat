@@ -8,6 +8,7 @@ pub mod android;
 mod app;
 pub mod autostart;
 pub mod browser;
+pub mod browsers;
 pub mod claude;
 mod cli;
 pub mod codex;

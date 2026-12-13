@@ -23,8 +23,10 @@ pub struct SavedGroup {
     /// Stable UUID assigned at group creation, in the same hyphenated v4 form
     /// as `SavedTab::uuid`. Group *ids* are reused (the next id is
     /// `max(id) + 1`, so deleting the highest group hands its id to the next
-    /// one), therefore anything that owns per-group data on disk — the browser
-    /// profile directory — must key off this uuid, never off `id`.
+    /// one), therefore anything that owns per-group data must key off this uuid,
+    /// never off `id`. The browser profile is not such data: profiles are keyed
+    /// by browser uuid under `browser-profiles/`, and `SavedGroup.browser`
+    /// links a group to one.
     /// `serde(default)` so state files predating this field load with an empty
     /// string; `load()` backfills a fresh uuid for every such group.
     #[serde(default)]
@@ -71,6 +73,11 @@ pub struct SavedGroup {
     /// the browser in front.
     #[serde(default)]
     pub android_front: bool,
+    /// The uuid of the browser this group shows, a directory under
+    /// `<state_dir>/browser-profiles/`. `None` = no browser linked yet.
+    /// `serde(default)` so older state files load unlinked.
+    #[serde(default)]
+    pub browser: Option<String>,
 }
 
 fn default_browser_split() -> f64 {
@@ -92,6 +99,7 @@ impl SavedGroup {
             overview_root: None,
             overview_mode: false,
             android_front: false,
+            browser: None,
         }
     }
 }
@@ -747,22 +755,80 @@ impl PaneKind {
 /// What Alt+2 does to the active group's pane area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BrowserKeyStep {
-    /// No browser yet: start one, in front, area visible.
+    /// No browser coming: start one (the linked browser's `Event::Start`,
+    /// or a new one), in front, area visible.
     Spawn,
     /// Browser to the front, area visible.
     Front,
+    /// The browser restarts by itself (a save or reset): mark the area
+    /// visible with the browser in front, so its page comes back shown.
+    Show,
     /// Hide the area; every pane keeps running.
     Hide,
 }
 
-/// Alt+2 toggles the pane area as a whole: a visible area hides, whichever
-/// pane is in front and whether or not a browser exists; a hidden one shows
-/// with the browser in front, spawning the browser when there is none. Pure.
-pub fn browser_key_step(has_browser: bool, panes_visible: bool) -> BrowserKeyStep {
-    if panes_visible {
+/// Whether a group's browser page is there or on its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageFacts {
+    /// The group's browser has a running Chromium, so a page.
+    pub has_page: bool,
+    /// Whether the linked browser wants to run; `None` without a link.
+    pub linked_wants_running: Option<bool>,
+    /// A spawn for the group waits for start-up maintenance.
+    pub queued: bool,
+}
+
+impl PageFacts {
+    /// A page is there or coming: it has one, its linked browser wants to
+    /// run (starting, or restarting after a save or reset), or a spawn
+    /// waits for start-up maintenance. Pure.
+    pub fn coming(self) -> bool {
+        self.has_page || self.linked_wants_running == Some(true) || self.queued
+    }
+}
+
+/// What Alt+2 looks at in the active group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BrowserKeyFacts {
+    /// The group's browser has a running Chromium, so a page.
+    pub has_page: bool,
+    /// Whether the linked browser wants to run; `None` without a link.
+    pub linked_wants_running: Option<bool>,
+    /// A spawn for the group waits for start-up maintenance.
+    pub queued: bool,
+    pub panes_visible: bool,
+    /// Any pane is open in the area.
+    pub has_panes: bool,
+}
+
+impl BrowserKeyFacts {
+    /// The facts of a group whose page is as `page` says.
+    pub fn new(page: PageFacts, panes_visible: bool, has_panes: bool) -> Self {
+        BrowserKeyFacts {
+            has_page: page.has_page,
+            linked_wants_running: page.linked_wants_running,
+            queued: page.queued,
+            panes_visible,
+            has_panes,
+        }
+    }
+}
+
+/// Alt+2 toggles the pane area as a whole: a visible area that shows
+/// something (a pane, or a spawn queued behind start-up maintenance, which
+/// hiding cancels) hides, whichever pane is in front and whether or not a
+/// browser exists. Otherwise the area shows with the browser in front: its
+/// page if it has one; the page the restart of a save or reset brings
+/// (`Show`, no start); or a start (`Spawn`) when nothing is coming — also
+/// on an area marked visible with nothing in it, which the user cannot see
+/// to hide. Pure.
+pub fn browser_key_step(facts: BrowserKeyFacts) -> BrowserKeyStep {
+    if facts.panes_visible && (facts.has_panes || facts.queued) {
         BrowserKeyStep::Hide
-    } else if has_browser {
+    } else if facts.has_page {
         BrowserKeyStep::Front
+    } else if facts.linked_wants_running == Some(true) {
+        BrowserKeyStep::Show
     } else {
         BrowserKeyStep::Spawn
     }
@@ -912,6 +978,7 @@ mod tests {
                     overview_root: None,
                     overview_mode: false,
                     android_front: false,
+                    browser: None,
                 },
                 SavedGroup {
                     uuid: "g-bbb".into(),
@@ -925,6 +992,7 @@ mod tests {
                     overview_root: None,
                     overview_mode: false,
                     android_front: true,
+                    browser: None,
                 },
             ],
             tabs: vec![
@@ -1863,6 +1931,7 @@ mod tests {
             overview_root: None,
             overview_mode: false,
             android_front: false,
+            browser: None,
         });
         // aaa/bbb/ccc are plain shells. Add a resumable claude, a claude that
         // is still live, and a claude on a remote host.
@@ -1977,15 +2046,128 @@ mod tests {
     }
 
     #[test]
+    fn a_page_is_coming_while_there_is_one_its_browser_wants_to_run_or_a_spawn_waits() {
+        for has_page in [false, true] {
+            for linked_wants_running in [None, Some(false), Some(true)] {
+                for queued in [false, true] {
+                    let page = PageFacts {
+                        has_page,
+                        linked_wants_running,
+                        queued,
+                    };
+                    let want = has_page || linked_wants_running == Some(true) || queued;
+                    assert_eq!(page.coming(), want, "{page:?}");
+                    let key = BrowserKeyFacts::new(page, true, false);
+                    assert_eq!(
+                        (key.has_page, key.linked_wants_running, key.queued),
+                        (has_page, linked_wants_running, queued)
+                    );
+                    assert!(key.panes_visible && !key.has_panes);
+                }
+            }
+        }
+    }
+
+    /// A group with no pane, no browser and a hidden area.
+    fn key_facts() -> BrowserKeyFacts {
+        BrowserKeyFacts {
+            has_page: false,
+            linked_wants_running: None,
+            queued: false,
+            panes_visible: false,
+            has_panes: false,
+        }
+    }
+
+    #[test]
     fn alt_2_toggles_the_pane_area_as_a_whole() {
         use BrowserKeyStep::*;
+        let page = BrowserKeyFacts {
+            has_page: true,
+            linked_wants_running: Some(true),
+            has_panes: true,
+            ..key_facts()
+        };
         // Area visible: hide it, whichever pane is in front, browser or not.
-        assert_eq!(browser_key_step(true, true), Hide);
-        assert_eq!(browser_key_step(false, true), Hide);
-        // Area hidden with a browser: show it with the browser in front.
-        assert_eq!(browser_key_step(true, false), Front);
+        let visible = |facts: BrowserKeyFacts| BrowserKeyFacts {
+            panes_visible: true,
+            ..facts
+        };
+        assert_eq!(browser_key_step(visible(page)), Hide);
+        let android_only = BrowserKeyFacts {
+            has_panes: true,
+            ..key_facts()
+        };
+        assert_eq!(browser_key_step(visible(android_only)), Hide);
+        // Area hidden with a browser page: show it with the browser in front.
+        assert_eq!(browser_key_step(page), Front);
         // Area hidden, no browser: spawn one (Android-only or empty group).
-        assert_eq!(browser_key_step(false, false), Spawn);
+        assert_eq!(browser_key_step(android_only), Spawn);
+        assert_eq!(browser_key_step(key_facts()), Spawn);
+    }
+
+    #[test]
+    fn alt_2_during_a_save_or_reset_shows_the_area_for_the_restart() {
+        use BrowserKeyStep::*;
+        // No page yet, the linked browser wants to run: its page comes with
+        // the restart. Nothing visible to hide, so the area is shown.
+        let restarting = BrowserKeyFacts {
+            linked_wants_running: Some(true),
+            ..key_facts()
+        };
+        assert_eq!(browser_key_step(restarting), Show);
+        let marked = BrowserKeyFacts {
+            panes_visible: true,
+            ..restarting
+        };
+        assert_eq!(browser_key_step(marked), Show);
+        // Another pane is showing: the area hides as always.
+        let with_android = BrowserKeyFacts {
+            has_panes: true,
+            ..marked
+        };
+        assert_eq!(browser_key_step(with_android), Hide);
+    }
+
+    #[test]
+    fn alt_2_starts_a_browser_that_does_not_want_to_run() {
+        use BrowserKeyStep::*;
+        // Linked but stopped (closed, or a save that ended with `Stay`): the
+        // start turns into `Event::Start`, even on an area left marked
+        // visible with nothing in it.
+        let stopped = BrowserKeyFacts {
+            linked_wants_running: Some(false),
+            ..key_facts()
+        };
+        assert_eq!(browser_key_step(stopped), Spawn);
+        let marked = BrowserKeyFacts {
+            panes_visible: true,
+            ..stopped
+        };
+        assert_eq!(browser_key_step(marked), Spawn);
+        // Not linked: a new browser, likewise.
+        let unlinked = BrowserKeyFacts {
+            panes_visible: true,
+            ..key_facts()
+        };
+        assert_eq!(browser_key_step(unlinked), Spawn);
+    }
+
+    #[test]
+    fn alt_2_on_a_spawn_queued_before_maintenance_hides_and_cancels_it() {
+        use BrowserKeyStep::*;
+        let queued = BrowserKeyFacts {
+            queued: true,
+            panes_visible: true,
+            ..key_facts()
+        };
+        assert_eq!(browser_key_step(queued), Hide);
+        // Queued by a restore with the area hidden: the key shows it.
+        let hidden = BrowserKeyFacts {
+            panes_visible: false,
+            ..queued
+        };
+        assert_eq!(browser_key_step(hidden), Spawn);
     }
 
     #[test]
@@ -2159,6 +2341,40 @@ mod tests {
         assert!(!back.groups[0].overview_mode);
         assert_eq!(back, state);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // --- browser link ---
+
+    #[test]
+    fn browser_link_survives_save_and_load() {
+        let dir = tmp_dir("browser-link");
+        let path = dir.join("state.json");
+        let mut state = sample_state();
+        state.groups[1].browser = Some("b-uuid".into());
+        save(&state, &path).unwrap();
+        let back = load(&path);
+        assert_eq!(back.groups[1].browser.as_deref(), Some("b-uuid"));
+        assert_eq!(back.groups[0].browser, None);
+        assert_eq!(back, state);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_group_browser_link_loads_as_written_and_as_none_when_absent_or_null() {
+        let load = |link: &str| {
+            let json = format!(
+                r#"{{
+                    "groups": [{{"id": 1, "name": "w", "palette": 0, "browser_open": true{link}}}],
+                    "tabs": [], "active": null, "sidebar_visible": true
+                }}"#
+            );
+            let state: SavedState = serde_json::from_str(&json).unwrap();
+            state.groups[0].browser.clone()
+        };
+        // An old state file, without the field.
+        assert_eq!(load(""), None);
+        assert_eq!(load(r#", "browser": null"#), None);
+        assert_eq!(load(r#", "browser": "b1""#), Some("b1".to_string()));
     }
 
     #[test]
