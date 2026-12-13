@@ -131,6 +131,9 @@ pub enum Cli {
         /// from the caller's `KABELSALAT_GROUP`.
         group: Option<String>,
     },
+    /// Make the running GUI restart in place, as "Restart kabelsalat" in
+    /// its primary menu does: after an upgrade the new binary takes over.
+    Restart,
 }
 
 impl Cli {
@@ -146,6 +149,7 @@ impl Cli {
                 | Cli::Android { .. }
                 | Cli::OverviewRoot { .. }
                 | Cli::OverviewIssues { .. }
+                | Cli::Restart
         )
     }
 }
@@ -331,6 +335,9 @@ Usage:
                                                separated); nothing and exit 0 when there are none
   kabelsalat resume                            Recreate saved claude/codex sessions on the tmux
                                                server without a GUI (what the boot unit runs)
+  kabelsalat restart                           Restart the running GUI in place, as the menu's
+                                               restart item does: the binary now on disk
+                                               takes over, tabs and groups stay
 
 Options for run:
   -g, --group <name|uuid>   Target group. A uuid always wins; otherwise the
@@ -346,7 +353,8 @@ Exit codes:
   0 success   1 kabelsalat not running   2 usage error (also an overview DIR that does not exist)
   3 group not found, ambiguous, remote (browser, android, overview), the new name is
     already taken, Android owned by another group or not open, or its pane did not answer
-  4 resume could not reach tmux, or the Android pane refused a request
+  4 resume could not reach tmux, the Android pane refused a request, or restart found
+    the binary gone from where the GUI was started
 "
 }
 
@@ -381,6 +389,15 @@ pub fn parse(args: &[String]) -> Result<Cli, UsageError> {
                 )));
             }
             Ok(Cli::Resume)
+        }
+        "restart" => {
+            if rest.len() > 1 {
+                return Err(UsageError(format!(
+                    "restart takes no arguments (got '{}')",
+                    rest[1]
+                )));
+            }
+            Ok(Cli::Restart)
         }
         other => Err(UsageError(format!("unknown command '{other}'"))),
     }
@@ -834,6 +851,9 @@ pub enum Action {
         /// Already absolute: resolved against the caller's directory.
         root: Option<PathBuf>,
     },
+    /// Restart the GUI in place, exactly as its primary menu's item does.
+    /// The one request that is not inert: the window is created anew.
+    Restart,
 }
 
 /// The complete result of an invocation: what to print, what to exit with,
@@ -1048,6 +1068,12 @@ pub fn dispatch(cli: &Cli, groups: &[GroupInfo], caller_cwd: &Path) -> Outcome {
             code: EXIT_OK,
             action: None,
         },
+        Cli::Restart => Outcome {
+            stdout: String::new(),
+            stderr: String::new(),
+            code: EXIT_OK,
+            action: Some(Action::Restart),
+        },
         Cli::Rename { group, name } => {
             let target = match resolve_group(groups, group) {
                 Ok(found) => found,
@@ -1167,6 +1193,22 @@ pub fn check_overview_root(action: &Action, is_dir: impl Fn(&Path) -> bool) -> O
             format!("kabelsalat: no such directory: {}\n", root.display()),
         )),
         _ => None,
+    }
+}
+
+/// The one check a restart needs before it is asked for: the binary must
+/// still be where the GUI was started from (the caller passes that fact).
+/// `Some` is the outcome to print and exit with instead of asking; without
+/// this the GUI would only show a notice and the caller would see success.
+pub fn check_restart(binary_present: bool) -> Option<Outcome> {
+    match binary_present {
+        true => None,
+        false => Some(Outcome::fail(
+            EXIT_FAILED,
+            "kabelsalat: cannot restart: the kabelsalat binary is no longer where it was \
+             started from\n"
+                .into(),
+        )),
     }
 }
 
@@ -1943,6 +1985,36 @@ mod tests {
         assert_eq!(out.code, EXIT_OK);
         assert!(out.action.is_none());
         assert!(!out.stderr.is_empty());
+    }
+
+    #[test]
+    fn restart_takes_no_arguments_and_needs_an_instance() {
+        assert_eq!(parse(&args(&["restart"])), Ok(Cli::Restart));
+        assert!(parse(&args(&["restart", "now"])).is_err());
+        assert!(Cli::Restart.needs_instance());
+    }
+
+    #[test]
+    fn restart_asks_the_gui_to_restart_and_prints_nothing() {
+        let out = dispatch(&Cli::Restart, &[], Path::new("/w"));
+        assert_eq!(out.code, EXIT_OK);
+        assert_eq!(out.action, Some(Action::Restart));
+        assert!(out.stdout.is_empty());
+        assert!(out.stderr.is_empty());
+    }
+
+    #[test]
+    fn restart_without_the_binary_fails_instead_of_asking() {
+        assert_eq!(check_restart(true), None);
+        let out = check_restart(false).expect("refused");
+        assert_eq!(out.code, EXIT_FAILED);
+        assert!(out.action.is_none());
+        assert!(out.stderr.contains("binary"));
+    }
+
+    #[test]
+    fn help_lists_restart() {
+        assert!(help_text().contains("kabelsalat restart"));
     }
 
     #[test]

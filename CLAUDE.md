@@ -61,6 +61,8 @@ This file provides guidance to Claude Code when working with code in this reposi
   only. `kabelsalat overview root` and `kabelsalat overview issues` touch no
   pane and never change a group's overview mode, the active group or focus;
   the user flips "Terminals | Overview" in the header bar themselves.
+  `kabelsalat restart` is the one exception to the inert rule: it asks for
+  exactly the primary menu's restart, which creates the window anew.
 - `src/overview/{model,layout,tagger,issues}.rs` are pure and unit-tested —
   frontmatter parsing and the node graph, layout and tiers, the tagger's
   watermark/significance/prompt/response rules and config, issue derivation
