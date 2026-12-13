@@ -1999,7 +1999,7 @@ impl SimpleComponent for App {
                     }
                     // Already the active tab, but its group just switched to
                     // Terminals: activate() skipped the funnel, so sync here.
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
             }
             Msg::CloseTab(id) => self.close_tab(id),
@@ -2474,7 +2474,7 @@ impl SimpleComponent for App {
                 // mode change: the user flips the header toggle themselves.
                 self.load_overview(group_id);
                 if self.active_group() == Some(group_id) {
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
                 // save_state() at the bottom of update() persists the root
                 // and republishes the snapshot (issues included) the CLI reads.
@@ -2493,7 +2493,7 @@ impl SimpleComponent for App {
                     return; // the #[watch] echo of a switch: nothing changed
                 }
                 group.overview_mode = on;
-                self.sync_overview();
+                self.sync_overview(OverviewSync::Activated);
                 // The mode is persisted per group: fall through to the save.
             }
             Msg::ShowTab(uuid) => {
@@ -2503,7 +2503,7 @@ impl SimpleComponent for App {
                 self.leave_overview_for(id);
                 if !self.activate(id) {
                     // Already active: activate() skipped the funnel.
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
             }
             Msg::ResolveIssue(index) => {
@@ -3959,7 +3959,7 @@ impl App {
         }
         // Every switch path funnels through here, so this is where the new
         // active group's overview mode is restored.
-        self.sync_overview();
+        self.sync_overview(OverviewSync::Activated);
     }
 
     /// Restore a split, waiting for an allocation that can actually hold it.
@@ -8062,19 +8062,22 @@ impl App {
     /// overview, feed the view. Reached from `sync_pane_host`, so every
     /// switch path restores the new group's mode. Coming back to the
     /// terminals hands focus to the active terminal, as `activate` does.
-    fn sync_overview(&mut self) {
+    fn sync_overview(&mut self, cause: OverviewSync) {
         // The root is read on activation whatever the group's mode: a group
         // whose data is missing (opened since the restore) or in an error
         // state (the root was absent or unreadable then) is read again, so a
         // root that appeared later recovers — unless a read is already on
-        // its way. Only the drawing stays lazy.
+        // its way. Data that just arrived is never a reason to read again.
+        // Only the drawing stays lazy.
         let unloaded = self.active_group().filter(|id| {
             self.groups.iter().any(|g| {
                 g.id == *id
-                    && g.host.is_none()
-                    && g.overview_root.is_some()
-                    && g.overview_load.is_none()
-                    && g.overview.as_ref().is_none_or(|data| data.error.is_some())
+                    && overview_read_wanted(
+                        cause,
+                        g.host.is_none() && g.overview_root.is_some(),
+                        g.overview_load.is_some(),
+                        g.overview.as_ref().map(|data| data.error.is_some()),
+                    )
             })
         });
         if let Some(group_id) = unloaded {
@@ -8275,7 +8278,7 @@ impl App {
     /// new issues. No state save: nothing here is the state file's.
     fn overview_changed(&mut self, group_id: usize) {
         if self.active_group() == Some(group_id) {
-            self.sync_overview();
+            self.sync_overview(OverviewSync::Changed);
         }
         self.publish_groups();
     }
@@ -8731,6 +8734,32 @@ fn on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
     path.is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join(program).is_file()))
 }
 
+/// Why `App::sync_overview` runs: the active group or its mode was switched
+/// to, or the active group's overview data was just installed or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverviewSync {
+    Activated,
+    Changed,
+}
+
+/// Whether a sync reads the active group's root (again). `rooted_local`: the
+/// group is local and has a root; `pending`: a read is already on its way;
+/// `errored`: `None` while the group has no data yet, else whether its data
+/// is in an error state.
+fn overview_read_wanted(
+    cause: OverviewSync,
+    rooted_local: bool,
+    pending: bool,
+    errored: Option<bool>,
+) -> bool {
+    match cause {
+        OverviewSync::Activated => rooted_local && !pending && errored.unwrap_or(true),
+        // The data just arrived: reading again here would repeat a failed
+        // read without end.
+        OverviewSync::Changed => false,
+    }
+}
+
 /// What a directory monitor event means for the overview: a `*.md` file
 /// changed or went away, a directory appeared (created, moved in or
 /// renamed to), something other than a `*.md` file went away (the handler
@@ -8896,6 +8925,41 @@ fn run_tagger_within(argv: &[String], prompt: &str, timeout: Duration) -> Result
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activating_a_group_reads_a_missing_or_errored_root() {
+        let wanted = |errored| overview_read_wanted(OverviewSync::Activated, true, false, errored);
+        assert!(wanted(None));
+        assert!(wanted(Some(true)));
+        assert!(!wanted(Some(false)));
+        assert!(!overview_read_wanted(
+            OverviewSync::Activated,
+            false,
+            false,
+            None
+        ));
+        assert!(!overview_read_wanted(
+            OverviewSync::Activated,
+            true,
+            true,
+            Some(true)
+        ));
+    }
+
+    /// A read that ends in an error (a root with too many directories, a
+    /// missing root) is installed and redrawn; that redraw must not read the
+    /// root again, or the failed read repeats without end.
+    #[test]
+    fn installing_overview_data_never_reads_the_root_again() {
+        for errored in [None, Some(true), Some(false)] {
+            assert!(!overview_read_wanted(
+                OverviewSync::Changed,
+                true,
+                false,
+                errored
+            ));
+        }
+    }
 
     // --- overview mode ------------------------------------------------------
 
