@@ -36,7 +36,7 @@ use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
 use crate::restart;
 use crate::state::{
     self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, PendingStart, RestoreStart,
-    SavedGroup, SavedState, SavedTab, SidebarOrder, StartAsker,
+    SavedGroup, SavedState, SavedTab, ShutdownStep, SidebarOrder, StartAsker,
 };
 use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl, TmuxError};
 
@@ -3003,66 +3003,87 @@ impl SimpleComponent for App {
     /// `exit_browsers`). relm4 runs no `update()` on the way out, so this
     /// does not go through the browsers' models.
     fn shutdown(&mut self, _widgets: &mut Self::Widgets, _output: relm4::Sender<Self::Output>) {
-        // Read the live divider back *before* detaching, then clear the
-        // attachment so the position notify from unparenting cannot
-        // overwrite it with a meaningless value.
-        self.on_browser_split_changed();
-        self.host_attached = false;
-        self.browser_paned.set_end_child(gtk::Widget::NONE);
-        // Sessions outlive the app; this is the one moment the app knows the
-        // endpoints are dying, so unset them before the browsers are killed
-        // rather than leaving the pair to rot in surviving sessions until the
-        // next startup's refresh.
-        let browser_group_ids: Vec<usize> = self
-            .groups
-            .iter()
-            .filter(|g| self.group_cdp_url(g).is_some())
-            .map(|g| g.id)
-            .collect();
-        for id in browser_group_ids {
-            self.cdp_env_unset(id);
-        }
-        // A meta that could not be written is tried once more before the
-        // stop: an `Ephemeral` one left on disk for a persistent browser
-        // would cost its profile at the next start.
-        let unwritten: Vec<String> = self.meta_unwritten.iter().cloned().collect();
-        for uuid in unwritten {
-            self.retry_meta(&uuid);
-        }
-        // Remote sessions outlive the app like local ones; only the ssh
-        // masters go. The next start logs in again.
-        for host in self.hosts.values() {
-            if let Some(link) = &host.link {
-                link.worker.exit_master();
-            }
-        }
-        // `update()` does not run on the way out, so persist here: without
-        // this, a resize followed by a quit loses the new divider position.
-        // Before the browsers are taken apart: `browser_open` is derived
-        // from the models as they are now.
-        self.save_state();
-        self.exit_browsers();
-        // Android's display dies with this process, so its session is
-        // stopped too. The `Android` stays on its group, torn down; the save
-        // above recorded the owner, so the next start restores it.
-        let android_groups: Vec<usize> = self
-            .groups
-            .iter()
-            .filter(|g| g.android.is_some())
-            .map(|g| g.id)
-            .collect();
-        for id in android_groups {
-            self.android_env_unset(id);
-        }
-        for group in &mut self.groups {
-            if let Some(android) = &mut group.android {
-                android.teardown();
-            }
+        // In the order of `state::shutdown_plan`: the state is saved before
+        // any browser is stopped.
+        for step in state::shutdown_plan() {
+            self.shutdown_step(step);
         }
     }
 }
 
 impl App {
+    /// One step of the shutdown (`state::shutdown_plan`).
+    fn shutdown_step(&mut self, step: ShutdownStep) {
+        match step {
+            // Read the live divider back *before* detaching, then clear the
+            // attachment so the position notify from unparenting cannot
+            // overwrite it with a meaningless value.
+            ShutdownStep::ReadSplit => {
+                self.on_browser_split_changed();
+                self.host_attached = false;
+                self.browser_paned.set_end_child(gtk::Widget::NONE);
+            }
+            // Sessions outlive the app; this is the one moment the app knows
+            // the endpoints are dying, so unset them before the browsers are
+            // killed rather than leaving the pair to rot in surviving
+            // sessions until the next startup's refresh.
+            ShutdownStep::UnsetEndpoints => {
+                let browser_group_ids: Vec<usize> = self
+                    .groups
+                    .iter()
+                    .filter(|g| self.group_cdp_url(g).is_some())
+                    .map(|g| g.id)
+                    .collect();
+                for id in browser_group_ids {
+                    self.cdp_env_unset(id);
+                }
+            }
+            // A meta that could not be written is tried once more before the
+            // stop: an `Ephemeral` one left on disk for a persistent browser
+            // would cost its profile at the next start.
+            ShutdownStep::RetryMetas => {
+                let unwritten: Vec<String> = self.meta_unwritten.iter().cloned().collect();
+                for uuid in unwritten {
+                    self.retry_meta(&uuid);
+                }
+            }
+            // Remote sessions outlive the app like local ones; only the ssh
+            // masters go. The next start logs in again.
+            ShutdownStep::EndRemoteMasters => {
+                for host in self.hosts.values() {
+                    if let Some(link) = &host.link {
+                        link.worker.exit_master();
+                    }
+                }
+            }
+            // `update()` does not run on the way out, so persist here:
+            // without this, a resize followed by a quit loses the new divider
+            // position. Before the browsers are taken apart: `browser_open`
+            // is derived from the models as they are now.
+            ShutdownStep::SaveState => self.save_state(),
+            ShutdownStep::ExitBrowsers => self.exit_browsers(),
+            // Android's display dies with this process, so its session is
+            // stopped too. The `Android` stays on its group, torn down; the
+            // save recorded the owner, so the next start restores it.
+            ShutdownStep::StopAndroid => {
+                let android_groups: Vec<usize> = self
+                    .groups
+                    .iter()
+                    .filter(|g| g.android.is_some())
+                    .map(|g| g.id)
+                    .collect();
+                for id in android_groups {
+                    self.android_env_unset(id);
+                }
+                for group in &mut self.groups {
+                    if let Some(android) = &mut group.android {
+                        android.teardown();
+                    }
+                }
+            }
+        }
+    }
+
     fn active_tab(&self) -> Option<&Tab> {
         self.active
             .and_then(|id| self.tabs.iter().find(|t| t.id == id))

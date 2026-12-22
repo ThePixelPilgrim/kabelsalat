@@ -944,6 +944,44 @@ pub fn browser_key_step(facts: BrowserKeyFacts) -> BrowserKeyStep {
     }
 }
 
+/// One step of the app's shutdown, which `App::shutdown` runs in the order
+/// of [`shutdown_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShutdownStep {
+    /// Read the live divider back and take the pane host out of the split.
+    ReadSplit,
+    /// Take every browser's endpoint out of the sessions, which outlive the
+    /// app, while it is still known.
+    UnsetEndpoints,
+    /// Write once more the metas that could not be written.
+    RetryMetas,
+    /// End the ssh masters of remote groups.
+    EndRemoteMasters,
+    /// Write `state.json`.
+    SaveState,
+    /// Stop the browsers and remove the ephemeral and doomed ones
+    /// (`exit_browsers`).
+    ExitBrowsers,
+    /// Take Android's endpoints out of the sessions and tear it down.
+    StopAndroid,
+}
+
+/// The shutdown in order. The state file is written before any browser is
+/// stopped, from the models as they are, so what wanted to run is restored;
+/// the endpoints leave the sessions and a lost meta is written before the
+/// stop. Pure.
+pub fn shutdown_plan() -> [ShutdownStep; 7] {
+    [
+        ShutdownStep::ReadSplit,
+        ShutdownStep::UnsetEndpoints,
+        ShutdownStep::RetryMetas,
+        ShutdownStep::EndRemoteMasters,
+        ShutdownStep::SaveState,
+        ShutdownStep::ExitBrowsers,
+        ShutdownStep::StopAndroid,
+    ]
+}
+
 impl SavedState {
     /// The state with the one split of the window written as `browser_split`
     /// and into every group too, so a version that still reads a group's
@@ -2763,6 +2801,37 @@ mod tests {
             ..key_facts()
         };
         assert_eq!(browser_key_step(queued), BrowserKeyStep::Start);
+    }
+
+    #[test]
+    fn the_shutdown_saves_the_state_before_any_browser_is_stopped() {
+        let plan = shutdown_plan();
+        let at = |step| {
+            let found: Vec<usize> = (0..plan.len()).filter(|i| plan[*i] == step).collect();
+            assert_eq!(found.len(), 1, "{step:?} once in {plan:?}");
+            found[0]
+        };
+        assert!(
+            at(ShutdownStep::ReadSplit) < at(ShutdownStep::SaveState),
+            "{plan:?}"
+        );
+        assert!(
+            at(ShutdownStep::SaveState) < at(ShutdownStep::ExitBrowsers),
+            "{plan:?}"
+        );
+        assert!(
+            at(ShutdownStep::UnsetEndpoints) < at(ShutdownStep::ExitBrowsers),
+            "{plan:?}"
+        );
+        assert!(
+            at(ShutdownStep::RetryMetas) < at(ShutdownStep::ExitBrowsers),
+            "{plan:?}"
+        );
+        assert!(
+            at(ShutdownStep::SaveState) < at(ShutdownStep::StopAndroid),
+            "{plan:?}"
+        );
+        at(ShutdownStep::EndRemoteMasters);
     }
 
     #[test]
