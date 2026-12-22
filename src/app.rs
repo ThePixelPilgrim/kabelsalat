@@ -4250,7 +4250,7 @@ impl App {
                 .iter()
                 .find(|g| g.id == *id)
                 .and_then(|g| g.browser_uuid.as_deref()),
-            PendingStart::Browser(_) => None,
+            PendingStart::Browser(_) | PendingStart::New { .. } => None,
         };
         state::start_serves(
             start,
@@ -4945,9 +4945,12 @@ impl App {
         entry.grab_focus();
     }
 
-    /// The names every other browser has (`browsers::taken_names`).
+    /// The names every other browser has (`browsers::taken_names`), and
+    /// those the queued new browsers will have (`state::queued_names`).
     fn taken_names(&self, except: Option<&str>) -> Vec<&str> {
-        browsers::taken_names(&self.browsers, except)
+        let mut taken = browsers::taken_names(&self.browsers, except);
+        taken.extend(state::queued_names(&self.pending_browser_restore));
+        taken
     }
 
     /// Show the active group's area with `kind` selected, as a page the user
@@ -4959,22 +4962,6 @@ impl App {
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
             group.selected = Some(kind);
             group.panes_visible = true;
-        }
-    }
-
-    /// Whether a new browser may spawn now (`browsers::spawn_gate`); the
-    /// `+` menu offers no "New browser…" before start-up maintenance is
-    /// done, so one that arrives anyway is dropped with a toast (there is no
-    /// queued start for a browser that does not exist yet).
-    fn may_spawn(&self) -> bool {
-        match browsers::spawn_gate(self.browser_maintenance_done) {
-            SpawnGate::Now => true,
-            SpawnGate::Queue => {
-                self.show_toast(
-                    "The browsers are still being checked after the start; try again in a moment.",
-                );
-                false
-            }
         }
     }
 
@@ -4993,9 +4980,6 @@ impl App {
                 return;
             }
         };
-        if !self.may_spawn() {
-            return;
-        }
         let Some(origin) = self
             .groups
             .iter()
@@ -5004,23 +4988,56 @@ impl App {
         else {
             return;
         };
+        let uuid = state::new_uuid();
+        // A failed spawn hides the empty area again (`settle_areas`).
+        self.show_in_active(PaneKind::Browser(uuid.clone()));
+        match browsers::spawn_gate(self.browser_maintenance_done) {
+            SpawnGate::Now => self.create_new_browser(uuid, &name, &origin),
+            // Start-up maintenance may still sweep: the browser is created
+            // when its turn comes, the area already showing it as coming.
+            SpawnGate::Queue => {
+                let start = PendingStart::New { uuid, name, origin };
+                queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
+                self.queued_by_user.insert(start, QueuedStart::Menu);
+            }
+        }
+        self.sync_pane_host();
+        self.focus_panes_or_terminal();
+    }
+
+    /// Create the new ephemeral browser `uuid` named `name`, with the group
+    /// of uuid `origin` as its origin while that group exists
+    /// (`BrowserModel::create`). A queued one (`PendingStart::New`) checks
+    /// its name once more: a start-up home created meanwhile may have taken
+    /// it.
+    fn create_new_browser(&mut self, uuid: String, name: &str, origin: &str) {
+        let name = match browsers::check_name(name, &self.taken_names(None)) {
+            Ok(name) => name,
+            Err(err) => {
+                self.show_toast(err.message());
+                self.close_selections(&PaneKind::Browser(uuid), false);
+                self.settle_areas();
+                return;
+            }
+        };
+        let origin_group = self
+            .groups
+            .iter()
+            .any(|g| g.uuid == origin)
+            .then(|| origin.to_string());
         let identity = browsers::Identity {
-            uuid: state::new_uuid(),
+            uuid,
             name,
-            origin_group: Some(origin),
+            origin_group,
             migrated_from: None,
             binary: None,
             port: None,
         };
         let uuid = identity.uuid.clone();
-        // A failed spawn hides the empty area again (`settle_areas`).
-        self.show_in_active(PaneKind::Browser(uuid.clone()));
         let (model, effects) = BrowserModel::create(identity, &mut self.tokens);
         let mut queue = VecDeque::new();
         let effects = self.commit_browser(&uuid, None, model, effects, &mut queue);
         self.browser_run(&uuid, queue, effects);
-        self.sync_pane_host();
-        self.focus_panes_or_terminal();
     }
 
     /// The `+` menu's Start: `Event::Start` to stopped browser `uuid`, shown
@@ -6020,6 +6037,8 @@ impl App {
                     .browsers
                     .get(uuid)
                     .is_some_and(|model| model.run_state() == RunState::Stopped),
+                // Nothing can have created it meanwhile.
+                PendingStart::New { .. } => true,
             };
         // "Active": the start brings up a page the active group waits for.
         let active = self
@@ -6034,6 +6053,9 @@ impl App {
             match &start {
                 PendingStart::Home(id) => self.start_home(*id, false),
                 PendingStart::Browser(uuid) => self.browser_event(uuid, Event::Start),
+                PendingStart::New { uuid, name, origin } => {
+                    self.create_new_browser(uuid.clone(), name, origin);
+                }
             }
             self.restoring_browser = false;
         }

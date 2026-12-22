@@ -1100,6 +1100,27 @@ pub enum PendingStart {
     Home(usize),
     /// This browser (by uuid), which has a model.
     Browser(String),
+    /// The `+` menu's "New browser…": a new ephemeral browser, its uuid
+    /// chosen when it was asked for (the asking group selects it at once),
+    /// named `name`, with the group of uuid `origin` as its origin. It has
+    /// no model until its turn comes.
+    New {
+        uuid: String,
+        name: String,
+        origin: String,
+    },
+}
+
+/// The names the queued new browsers (`PendingStart::New`) will have, in
+/// queue order: taken like the names of existing browsers. Pure.
+pub fn queued_names(pending: &[PendingStart]) -> Vec<&str> {
+    pending
+        .iter()
+        .filter_map(|start| match start {
+            PendingStart::New { name, .. } => Some(name.as_str()),
+            PendingStart::Home(_) | PendingStart::Browser(_) => None,
+        })
+        .collect()
 }
 
 /// Whether `start` brings up the page group `id` waits for: its own home
@@ -1121,6 +1142,11 @@ pub fn start_serves(
             home == Some(uuid.as_str())
                 || selected.is_some_and(|kind| *kind == PaneKind::Browser(uuid.clone()))
         }
+        // A new browser is nobody's home: only the group that asked for it
+        // has it selected.
+        PendingStart::New { uuid, .. } => {
+            selected.is_some_and(|kind| *kind == PaneKind::Browser(uuid.clone()))
+        }
     }
 }
 
@@ -1129,7 +1155,8 @@ pub fn start_serves(
 /// restarting from a save or reset put back at its restart slot (`slots`),
 /// those that do not `wanting` to run dropped — then the browsers of queued
 /// starts not yet there, in queue order: a `Browser` start's, and a `Home`
-/// start's group's home (`home_of`), if it has one. Pure.
+/// start's group's home (`home_of`), if it has one; never a queued new
+/// browser's. Pure.
 pub fn open_browsers(
     strip: &[String],
     slots: &[(String, u32)],
@@ -1159,6 +1186,9 @@ pub fn open_browsers(
         let queued = match start {
             PendingStart::Browser(uuid) => Some(uuid.clone()),
             PendingStart::Home(id) => home_of(*id),
+            // No meta yet, and a restore never recreates a non-home
+            // ephemeral browser.
+            PendingStart::New { .. } => None,
         };
         if let Some(uuid) = queued
             && !open.contains(&uuid)
@@ -2946,6 +2976,55 @@ mod tests {
             Some(&PaneKind::Android)
         ));
         assert!(!start_serves(&start, None, 1, None, None));
+    }
+
+    fn queued_new(uuid: &str, name: &str) -> PendingStart {
+        PendingStart::New {
+            uuid: uuid.into(),
+            name: name.into(),
+            origin: "g1".into(),
+        }
+    }
+
+    #[test]
+    fn a_queued_new_browser_serves_the_groups_that_selected_it() {
+        let start = queued_new("n", "web");
+        let n = PaneKind::Browser("n".into());
+        let c = PaneKind::Browser("c".into());
+        assert!(start_serves(&start, None, 1, None, Some(&n)));
+        assert!(start_serves(&start, None, 1, Some("h"), Some(&n)));
+        assert!(!start_serves(&start, None, 1, Some("h"), Some(&c)));
+        assert!(!start_serves(&start, None, 1, Some("h"), None));
+        assert!(!start_serves(
+            &start,
+            None,
+            1,
+            None,
+            Some(&PaneKind::Android)
+        ));
+    }
+
+    #[test]
+    fn a_queued_new_browser_is_not_among_the_open_browsers() {
+        // It has no meta yet, and a non-home ephemeral browser is never
+        // recreated by a restore.
+        let pending = [queued_new("n", "web"), PendingStart::Browser("q".into())];
+        assert_eq!(
+            open_browsers(&[], &[], &pending, |_| None, |_| true),
+            vec!["q"]
+        );
+    }
+
+    #[test]
+    fn the_names_of_queued_new_browsers_are_taken() {
+        let pending = [
+            PendingStart::Home(2),
+            queued_new("n", "web"),
+            PendingStart::Browser("q".into()),
+            queued_new("m", "web 2"),
+        ];
+        assert_eq!(queued_names(&pending), vec!["web", "web 2"]);
+        assert!(queued_names(&[]).is_empty());
     }
 
     #[test]

@@ -1042,8 +1042,8 @@ by name.
 10. **Before start-up maintenance** "New browser…" and Start are insensitive
     in both menus (`PaneHost.spawn_actions`). A `+` Start that arrives
     anyway is queued as `PendingStart::Browser`; a "New browser…" that
-    arrives anyway is dropped with the "still being checked" toast, because
-    `PendingStart` has no variant for a browser that does not exist yet.
+    arrives anyway is queued as `PendingStart::New { uuid, name, origin }`
+    (amended 2026-12-22, see note 34; it used to be dropped with a toast).
     Without an active group both do nothing.
 11. **Restart slots** are also given up when a restart fails and the model
     settles `Stopped` without a page: `state::restart_given_up(wants_running,
@@ -1192,3 +1192,23 @@ width and the front pane kept in `state.json`).
     for a save's restart. main's `front_after_open(…, wanted)`,
     `android_front_to_save` and `front_wanted` are not carried over: the
     pending selection itself plays their part.
+33. **An exit-time "Delete completely" removes the owed old directory.**
+    `exit_browsers` hands `browser::remove_all_at_exit` one
+    `browser::ExitRemoval { dir, owed_old }` per browser to remove, the
+    owed old directory computed with `browsers::owed_old_dir` before
+    anything moves (`App::owed_old`, shared with `exec_remove_dir`). As for
+    `RemoveDir`, the old directory goes only after its browser directory
+    was moved aside or was not there; one that cannot be moved keeps it.
+34. **"New browser…" before start-up maintenance is queued.**
+    `PendingStart::New { uuid, name, origin }` carries the uuid chosen at
+    once, so the asking group selects it and its area shows it as coming
+    (`start_serves`: a new browser serves only the groups that selected
+    it). Its name is taken while it waits (`state::queued_names`, in
+    `App::taken_names`) and checked again when its turn comes, since a
+    start-up home may have been created meanwhile; a clash drops it with
+    the name error as a toast and drops its selection. It is never in
+    `open_browsers` (no meta; a restore does not recreate a non-home
+    ephemeral browser). It runs with the `+` menu's plan
+    (`QueuedStart::Menu`). Its origin is its group while that group still
+    exists, else none. The menus stay insensitive before maintenance, as
+    for Start.
