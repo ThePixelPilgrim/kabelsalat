@@ -992,7 +992,8 @@ pub enum ShutdownStep {
 /// The shutdown in order. The state file is written before any browser is
 /// stopped, from the models as they are, so what wanted to run is restored;
 /// the endpoints leave the sessions and a lost meta is written before the
-/// stop. Pure.
+/// stop. Ending the ssh masters is bound to no other step. Every step runs
+/// once. Pure.
 pub fn shutdown_plan() -> [ShutdownStep; 7] {
     [
         ShutdownStep::ReadSplit,
@@ -2882,6 +2883,38 @@ mod tests {
     }
 
     // sdlint: proves ShutdownPath "the state file is written before any browser is stopped"
+    // sdlint: proves ShutdownPath "the state file is written before any browser is stopped"
+    #[test]
+    fn every_shutdown_step_is_in_the_plan_exactly_once() {
+        // Every variant, by a match that stops compiling when one is added
+        // without being listed here.
+        let listed = |step: ShutdownStep| match step {
+            ShutdownStep::ReadSplit
+            | ShutdownStep::UnsetEndpoints
+            | ShutdownStep::RetryMetas
+            | ShutdownStep::EndRemoteMasters
+            | ShutdownStep::SaveState
+            | ShutdownStep::ExitBrowsers
+            | ShutdownStep::StopAndroid => step,
+        };
+        let all = [
+            ShutdownStep::ReadSplit,
+            ShutdownStep::UnsetEndpoints,
+            ShutdownStep::RetryMetas,
+            ShutdownStep::EndRemoteMasters,
+            ShutdownStep::SaveState,
+            ShutdownStep::ExitBrowsers,
+            ShutdownStep::StopAndroid,
+        ]
+        .map(listed);
+        let plan = shutdown_plan();
+        for step in all {
+            let times = plan.iter().filter(|s| **s == step).count();
+            assert_eq!(times, 1, "{step:?} in {plan:?}");
+        }
+        assert_eq!(plan.len(), all.len());
+    }
+
     #[test]
     fn the_shutdown_saves_the_state_before_any_browser_is_stopped() {
         let plan = shutdown_plan();
