@@ -1209,9 +1209,11 @@ width and the front pane kept in `state.json`).
     once, so the asking group selects it and its area shows it as coming
     (`start_serves`: a new browser serves only the groups that selected
     it). Its name is taken while it waits (`state::queued_names`, in
-    `App::taken_names`) and checked again when its turn comes, since a
-    start-up home may have been created meanwhile; a clash drops it with
-    the name error as a toast and drops its selection. It is never in
+    `App::taken_names`, and as `reserved` in `browsers::home_choice`, so a
+    start-up home created meanwhile gets the next free name) and checked
+    again when its turn comes; a clash (left only for a browser renamed to
+    it meanwhile, which the rename dialog refuses) drops it with the name
+    error as a toast and drops its selection. It is never in
     `open_browsers` (no meta; a restore does not recreate a non-home
     ephemeral browser). It runs with the `+` menu's plan
     (`QueuedStart::Menu`). Its origin is its group while that group still

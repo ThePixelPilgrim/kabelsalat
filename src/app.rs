@@ -4771,7 +4771,8 @@ impl App {
             Some(uuid) => uuid,
             None => {
                 let candidates = browsers::home_candidates(&self.browsers);
-                match browsers::home_choice(&group.name, &candidates) {
+                let reserved = state::queued_names(&self.pending_browser_restore);
+                match browsers::home_choice(&group.name, &candidates, &reserved) {
                     HomeChoice::Adopt(uuid) => uuid,
                     HomeChoice::Create(name) => {
                         self.create_home(id, name, interactive);

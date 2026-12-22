@@ -2450,9 +2450,11 @@ pub enum HomeChoice {
 /// ephemeral browser is never adopted, and a group without a usable name
 /// (empty, blank, dashes only or reserved, where [`name_base`] falls back
 /// to "browser") never adopts: it always gets a new browser, so an unnamed
-/// group cannot take over another's saved logins. The app passes `browsers`
-/// sorted by uuid, so the choice is deterministic. Pure.
-pub fn home_choice(group_name: &str, browsers: &[HomeCandidate]) -> HomeChoice {
+/// group cannot take over another's saved logins. `reserved` are names no
+/// browser has yet but one is waiting for (a queued "New browser…"): a new
+/// home does not take them. The app passes `browsers` sorted by uuid, so
+/// the choice is deterministic. Pure.
+pub fn home_choice(group_name: &str, browsers: &[HomeCandidate], reserved: &[&str]) -> HomeChoice {
     let given = given_name_base(group_name);
     let base = name_base(group_name);
     match browsers
@@ -2461,7 +2463,11 @@ pub fn home_choice(group_name: &str, browsers: &[HomeCandidate]) -> HomeChoice {
     {
         Some(browser) => HomeChoice::Adopt(browser.uuid.clone()),
         None => {
-            let taken: Vec<&str> = browsers.iter().map(|b| b.name.as_str()).collect();
+            let taken: Vec<&str> = browsers
+                .iter()
+                .map(|b| b.name.as_str())
+                .chain(reserved.iter().copied())
+                .collect();
             HomeChoice::Create(auto_name(&base, &taken))
         }
     }
@@ -7350,9 +7356,12 @@ mod tests {
             candidate("a", "Web", true, false),
             candidate("b", "web", true, false),
         ];
-        assert_eq!(home_choice("web", &browsers), HomeChoice::Adopt("b".into()));
         assert_eq!(
-            home_choice(" web ", &browsers),
+            home_choice("web", &browsers, &[]),
+            HomeChoice::Adopt("b".into())
+        );
+        assert_eq!(
+            home_choice(" web ", &browsers, &[]),
             HomeChoice::Adopt("b".into())
         );
     }
@@ -7362,7 +7371,7 @@ mod tests {
     fn home_choice_ignores_an_ephemeral_browser_of_the_name() {
         let browsers = [candidate("a", "web", false, false)];
         assert_eq!(
-            home_choice("web", &browsers),
+            home_choice("web", &browsers, &[]),
             HomeChoice::Create("web 2".into())
         );
     }
@@ -7371,7 +7380,7 @@ mod tests {
     fn home_choice_ignores_a_doomed_browser_of_the_name() {
         let browsers = [candidate("a", "web", true, true)];
         assert_eq!(
-            home_choice("web", &browsers),
+            home_choice("web", &browsers, &[]),
             HomeChoice::Create("web 2".into())
         );
     }
@@ -7381,10 +7390,26 @@ mod tests {
     fn home_choice_without_a_match_creates_an_auto_name() {
         let browsers = [candidate("a", "other", true, false)];
         assert_eq!(
-            home_choice("web", &browsers),
+            home_choice("web", &browsers, &[]),
             HomeChoice::Create("web".into())
         );
-        assert_eq!(home_choice("web", &[]), HomeChoice::Create("web".into()));
+        assert_eq!(
+            home_choice("web", &[], &[]),
+            HomeChoice::Create("web".into())
+        );
+    }
+
+    #[test]
+    fn home_choice_leaves_the_name_of_a_queued_new_browser_free() {
+        let browsers = [candidate("a", "web", false, false)];
+        assert_eq!(
+            home_choice("web", &browsers, &["web 2"]),
+            HomeChoice::Create("web 3".into())
+        );
+        assert_eq!(
+            home_choice("web", &[], &["web"]),
+            HomeChoice::Create("web 2".into())
+        );
     }
 
     #[test]
@@ -7393,7 +7418,10 @@ mod tests {
             candidate("z", "web", true, false),
             candidate("a", "web", true, false),
         ];
-        assert_eq!(home_choice("web", &browsers), HomeChoice::Adopt("z".into()));
+        assert_eq!(
+            home_choice("web", &browsers, &[]),
+            HomeChoice::Adopt("z".into())
+        );
     }
 
     // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
@@ -7401,19 +7429,22 @@ mod tests {
     fn home_choice_for_an_unnamed_group_never_adopts() {
         // A new group has an empty name: adopting the persistent `browser`
         // would hand one group's saved logins to every unnamed group.
-        assert_eq!(home_choice("", &[]), HomeChoice::Create("browser".into()));
+        assert_eq!(
+            home_choice("", &[], &[]),
+            HomeChoice::Create("browser".into())
+        );
         let browsers = [candidate("a", "browser", true, false)];
         assert_eq!(
-            home_choice("", &browsers),
+            home_choice("", &browsers, &[]),
             HomeChoice::Create("browser 2".into())
         );
         assert_eq!(
-            home_choice("  ", &browsers),
+            home_choice("  ", &browsers, &[]),
             HomeChoice::Create("browser 2".into())
         );
         let browsers = [candidate("a", "browser", false, false)];
         assert_eq!(
-            home_choice("", &browsers),
+            home_choice("", &browsers, &[]),
             HomeChoice::Create("browser 2".into())
         );
     }
@@ -7422,7 +7453,7 @@ mod tests {
     fn home_choice_for_a_reserved_group_name_never_adopts() {
         let browsers = [candidate("a", "browser", true, false)];
         assert_eq!(
-            home_choice("list", &browsers),
+            home_choice("list", &browsers, &[]),
             HomeChoice::Create("browser 2".into())
         );
     }
@@ -7431,7 +7462,7 @@ mod tests {
     fn home_choice_for_a_group_named_browser_adopts_its_browser() {
         let browsers = [candidate("a", "browser", true, false)];
         assert_eq!(
-            home_choice("browser", &browsers),
+            home_choice("browser", &browsers, &[]),
             HomeChoice::Adopt("a".into())
         );
     }
