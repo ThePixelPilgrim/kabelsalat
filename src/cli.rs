@@ -2549,6 +2549,34 @@ mod tests {
     }
 
     #[test]
+    fn no_browser_command_saves_resets_deletes_or_renames_a_browser() {
+        // A lifecycle word after a browser is no subcommand: it is refused.
+        for word in ["save", "reset", "delete", "rename", "close"] {
+            assert!(
+                parse(&args(&["browser", "web", word])).is_err(),
+                "browser web {word}"
+            );
+        }
+        // Every browser form, for every browser and group of the snapshot,
+        // at most starts a browser or brings up a group's home.
+        let snapshot = browser_snapshot();
+        let mut calls = vec![Cli::Browser(BrowserCmd::List)];
+        calls.extend(snapshot.browsers.iter().map(|b| named(&b.uuid)));
+        calls.extend(snapshot.groups.iter().map(|g| home(Some(&g.uuid))));
+        for cli in calls {
+            let out = dispatch(&cli, &snapshot, Path::new("/w"));
+            assert!(
+                matches!(
+                    out.action,
+                    None | Some(Action::StartBrowser { .. } | Action::OpenBrowser { .. })
+                ),
+                "{cli:?}: {:?}",
+                out.action
+            );
+        }
+    }
+
+    #[test]
     fn help_lists_browser_name_and_list() {
         let help = help_text();
         assert!(help.contains("kabelsalat browser [-g <group>]"));

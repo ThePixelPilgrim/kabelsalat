@@ -966,6 +966,19 @@ pub fn home_groups(homes: &[(usize, Option<&str>)], uuid: &str) -> Vec<usize> {
         .collect()
 }
 
+/// The groups, by id, whose terminals get browser `uuid`'s CDP endpoint:
+/// its home groups that are local. A remote group may keep a local home
+/// browser, but its sessions live on another host and never get
+/// `KABELSALAT_CDP`. `homes` gives each group's id, home and whether it is
+/// remote. Pure.
+pub fn endpoint_groups(homes: &[(usize, Option<&str>, bool)], uuid: &str) -> Vec<usize> {
+    homes
+        .iter()
+        .filter(|(_, home, remote)| *home == Some(uuid) && !remote)
+        .map(|(id, _, _)| *id)
+        .collect()
+}
+
 /// Whether a remaining group uses browser `uuid`: as its home or as its
 /// selection. `groups` pairs each remaining group's home with its
 /// selection. Pure.
@@ -2767,6 +2780,31 @@ mod tests {
         assert_eq!(
             home_groups(&[(3, Some("b")), (1, Some("x")), (7, Some("b"))], "b"),
             vec![3, 7]
+        );
+    }
+
+    #[test]
+    fn a_remote_group_never_gets_its_home_browsers_endpoint() {
+        assert_eq!(endpoint_groups(&[], "b"), Vec::<usize>::new());
+        assert_eq!(
+            endpoint_groups(&[(1, Some("b"), false), (2, Some("x"), false)], "b"),
+            vec![1]
+        );
+        // A remote group sharing the home gets nothing; the local ones do.
+        assert_eq!(
+            endpoint_groups(
+                &[
+                    (3, Some("b"), false),
+                    (4, Some("b"), true),
+                    (7, Some("b"), false)
+                ],
+                "b"
+            ),
+            vec![3, 7]
+        );
+        assert_eq!(
+            endpoint_groups(&[(5, Some("b"), true)], "b"),
+            Vec::<usize>::new()
         );
     }
 

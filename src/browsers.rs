@@ -5915,6 +5915,17 @@ mod tests {
             }
             _ => {}
         }
+        // A browser's name changes only through its own Rename: no other
+        // event (a group's rename sends none) touches it.
+        if !matches!(event, Event::Rename { .. })
+            && let Some(after) = after
+        {
+            assert_eq!(
+                after.id().name,
+                before.id().name,
+                "only Rename renames: {what}"
+            );
+        }
         let removes = effects.iter().filter(|e| **e == Effect::RemoveDir).count();
         assert_eq!(removes, usize::from(after.is_none()), "{what}");
         if after.is_none() && is_persistent(before) {
@@ -6525,6 +6536,52 @@ mod tests {
             vec!["baseline.old", "baseline.tmp", "profile"]
         );
         assert_eq!(read(&dir, "baseline.old/f"), "b");
+    }
+
+    /// A copy abandoned at exit (its worker thread dies with the process)
+    /// stops between two of its steps. Whichever rename it stops before,
+    /// the target holds the old or the new version, or is missing while
+    /// `<target>.old` holds the old one, which the next start puts back.
+    #[test]
+    fn a_copy_abandoned_between_its_steps_leaves_the_old_or_the_new_version() {
+        for (op, target, old, new) in [
+            (CopyOp::SaveBaseline, "baseline", "b", "p"),
+            (CopyOp::ResetToBaseline, "profile", "p", "b"),
+        ] {
+            for stop_before in 0..3 {
+                let dir = browser_with(
+                    &format!("swap-abandoned-{target}-{stop_before}"),
+                    "p",
+                    Some("b"),
+                );
+                let renames = std::cell::Cell::new(0);
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    swap_copy_by(&dir, op, |from, to| {
+                        if renames.get() == stop_before {
+                            panic!("abandoned before rename {stop_before}");
+                        }
+                        renames.set(renames.get() + 1);
+                        fs::rename(from, to)
+                    })
+                }));
+                let what = format!(
+                    "{op:?} stopped before rename {stop_before}: {:?}",
+                    names_in(&dir)
+                );
+                let version = |rel: &str| fs::read_to_string(dir.join(rel).join("f")).ok();
+                match version(target) {
+                    Some(v) => assert!(v == old || v == new, "{what}"),
+                    None => assert_eq!(
+                        version(&format!("{target}.old")).as_deref(),
+                        Some(old),
+                        "{what}"
+                    ),
+                }
+                if run.is_ok() {
+                    assert_eq!(version(target).as_deref(), Some(new), "{what}");
+                }
+            }
+        }
     }
 
     #[test]

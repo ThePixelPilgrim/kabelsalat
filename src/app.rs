@@ -5312,6 +5312,17 @@ impl App {
         state::home_groups(&homes, uuid)
     }
 
+    /// The local home groups of browser `uuid`, whose terminals get its
+    /// endpoint (`state::endpoint_groups`).
+    fn endpoint_groups(&self, uuid: &str) -> Vec<usize> {
+        let homes: Vec<(usize, Option<&str>, bool)> = self
+            .groups
+            .iter()
+            .map(|g| (g.id, g.browser_uuid.as_deref(), g.host.is_some()))
+            .collect();
+        state::endpoint_groups(&homes, uuid)
+    }
+
     /// `Effect::Spawn`: launch Chromium on the browser's `profile/` (after a
     /// set-aside `profile.old` or an owed migration rename is put in place,
     /// see `browser::spawn_existing`), with the default URL of its first home
@@ -5526,8 +5537,8 @@ impl App {
     }
 
     /// `Effect::PublishEndpoint`: the endpoint into the sessions of every
-    /// group whose home the browser is (a remote group's are skipped in
-    /// `cdp_env_set`); nothing for a browser that is nobody's home.
+    /// local group whose home the browser is (`endpoint_groups`; a remote
+    /// group's are skipped); nothing for a browser that is nobody's home.
     fn exec_publish_endpoint(&self, uuid: &str) {
         let Some(url) = self
             .browsers
@@ -5537,15 +5548,15 @@ impl App {
         else {
             return;
         };
-        for id in self.home_groups(uuid) {
+        for id in self.endpoint_groups(uuid) {
             self.cdp_env_set(id, &url);
         }
     }
 
-    /// `Effect::UnpublishEndpoint`: out of every home group's sessions;
+    /// `Effect::UnpublishEndpoint`: out of every local home group's sessions;
     /// idempotent.
     fn exec_unpublish_endpoint(&self, uuid: &str) {
-        for id in self.home_groups(uuid) {
+        for id in self.endpoint_groups(uuid) {
             self.cdp_env_unset(id);
         }
     }
