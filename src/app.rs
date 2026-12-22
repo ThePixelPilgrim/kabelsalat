@@ -5148,26 +5148,24 @@ impl App {
 
     /// `browser_event` from `queue`, after running `effects` first (a new
     /// browser's, from `BrowserModel::create`).
-    fn browser_run(&mut self, uuid: &str, mut queue: VecDeque<Event>, mut effects: Vec<Effect>) {
-        loop {
-            for effect in std::mem::take(&mut effects) {
-                self.run_effect(uuid, effect, &mut queue);
-            }
-            let Some(event) = queue.pop_front() else {
-                break;
-            };
-            let Some(model) = self.browsers.remove(uuid) else {
-                break;
-            };
-            let before = model.clone();
-            let (next, step_effects) = model.step(event, &mut self.tokens);
-            effects = match next {
-                Some(next) => {
-                    self.commit_browser(uuid, Some(before), next, step_effects, &mut queue)
-                }
-                None => step_effects,
-            };
-        }
+    fn browser_run(&mut self, uuid: &str, queue: VecDeque<Event>, effects: Vec<Effect>) {
+        browsers::drain(
+            self,
+            queue,
+            effects,
+            &mut |app: &mut App, effect, queue: &mut VecDeque<Event>| {
+                app.run_effect(uuid, effect, queue);
+            },
+            &mut |app: &mut App, event, queue: &mut VecDeque<Event>| {
+                let model = app.browsers.remove(uuid)?;
+                let before = model.clone();
+                let (next, effects) = model.step(event, &mut app.tokens);
+                Some(match next {
+                    Some(next) => app.commit_browser(uuid, Some(before), next, effects, queue),
+                    None => effects,
+                })
+            },
+        );
         self.retry_meta(uuid);
         if self.browsers.get(uuid).is_none_or(BrowserModel::doomed) {
             // Nobody's home any more: each home group's sessions lose the

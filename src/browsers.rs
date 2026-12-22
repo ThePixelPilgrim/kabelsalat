@@ -1842,6 +1842,36 @@ pub enum Commit {
     Refused { model: BrowserModel, error: String },
 }
 
+/// Runs one browser's events to the end, as the app's executor does:
+/// `effects` first, then the events of `queue` in order, each `step`ped and
+/// its effects `run` before the next event; a synchronous effect pushes its
+/// result event onto `queue`. One queue and a loop, never recursion, so a
+/// long chain of events costs no stack. `step` returns `None` when the
+/// browser has no model any more, which ends the run. `ctx` is the caller
+/// (the app), handed to both. Pure: the closures are the only effects.
+pub fn drain<C>(
+    ctx: &mut C,
+    queue: std::collections::VecDeque<Event>,
+    effects: Vec<Effect>,
+    run: &mut impl FnMut(&mut C, Effect, &mut std::collections::VecDeque<Event>),
+    step: &mut impl FnMut(&mut C, Event, &mut std::collections::VecDeque<Event>) -> Option<Vec<Effect>>,
+) {
+    let mut queue = queue;
+    let mut effects = effects;
+    loop {
+        for effect in std::mem::take(&mut effects) {
+            run(ctx, effect, &mut queue);
+        }
+        let Some(event) = queue.pop_front() else {
+            return;
+        };
+        let Some(next) = step(ctx, event, &mut queue) else {
+            return;
+        };
+        effects = next;
+    }
+}
+
 /// Commit `next` and its `effects`, coming from `before` (`None`: a browser
 /// [`BrowserModel::create`] just made). Where the meta must be on disk
 /// first — a new browser, or [`meta_first`] — `write` writes `next`'s meta
@@ -2733,6 +2763,7 @@ pub(crate) fn lifecycle_violations(src: &str) -> Result<(), Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use std::fs;
 
     // --- phase 3: source check ----------------------------------------------
@@ -2745,6 +2776,68 @@ mod tests {
     }
 
     // sdlint: proves the_lifecycle_fence
+    #[test]
+    fn drain_runs_effects_before_the_next_event_and_queues_their_results() {
+        let mut log: Vec<String> = Vec::new();
+        drain(
+            &mut log,
+            VecDeque::from([Event::Start]),
+            vec![Effect::WriteMeta],
+            &mut |log: &mut Vec<String>, effect, queue: &mut VecDeque<Event>| {
+                log.push(format!("run {effect:?}"));
+                if effect == Effect::WriteMeta {
+                    queue.push_back(Event::Close);
+                }
+            },
+            &mut |log: &mut Vec<String>, event, _: &mut VecDeque<Event>| {
+                log.push(format!("step {event:?}"));
+                let start = event == Event::Start;
+                Some(start.then_some(Effect::RemoveDir).into_iter().collect())
+            },
+        );
+        assert_eq!(
+            log,
+            ["run WriteMeta", "step Start", "run RemoveDir", "step Close"]
+        );
+        // A browser without a model ends the run: the rest is not stepped.
+        let mut steps = 0;
+        drain(
+            &mut steps,
+            VecDeque::from([Event::Start, Event::Close]),
+            Vec::new(),
+            &mut |_: &mut usize, _, _: &mut VecDeque<Event>| {},
+            &mut |steps: &mut usize, _, _: &mut VecDeque<Event>| {
+                *steps += 1;
+                None
+            },
+        );
+        assert_eq!(steps, 1);
+    }
+
+    #[test]
+    fn drain_takes_a_long_chain_of_events_without_recursion() {
+        // Each step's effect queues the next event: a recursive executor
+        // would need a stack frame per event and overflow long before the
+        // end; the loop needs none.
+        const CHAIN: usize = 1_000_000;
+        let mut steps = 0usize;
+        drain(
+            &mut steps,
+            VecDeque::from([Event::Start]),
+            Vec::new(),
+            &mut |steps: &mut usize, _, queue: &mut VecDeque<Event>| {
+                if *steps < CHAIN {
+                    queue.push_back(Event::Start);
+                }
+            },
+            &mut |steps: &mut usize, _, _: &mut VecDeque<Event>| {
+                *steps += 1;
+                Some(vec![Effect::WriteMeta])
+            },
+        );
+        assert_eq!(steps, CHAIN);
+    }
+
     #[test]
     fn this_file_keeps_the_lifecycle_rules() {
         assert_eq!(lifecycle_violations(include_str!("browsers.rs")), Ok(()));
