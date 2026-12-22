@@ -1,5 +1,16 @@
 # Design of the browser subsystem
 
+Check it from the repository root, with exactly this command:
+
+```
+sdlint check design --source . --deny-warnings
+```
+
+The paths in the design are relative to the repository root, so `--source`
+must be that root. A bare `sdlint check` reads the root itself as the model
+directory, and running it from inside `design/` resolves the paths against
+the wrong directory; both report errors that are not the design's.
+
 These files describe the browser subsystem of kabelsalat at the level of its
 components. That covers:
 
@@ -29,21 +40,18 @@ names the spec section that holds its cases.
 The files are checked with a design linter that is not part of this
 repository and is not needed to build or test kabelsalat. `places.lock` holds
 a fingerprint of the code at each place as of the last review.
-`findings.lock` holds the findings accepted as known: promises no test proves
-yet, mostly GTK wiring in `src/app.rs`.
+`findings.lock` holds the findings accepted as known; it is empty, and the
+gate below keeps it so: every promise is proven by a test, and what no test
+can fail on (GTK widget wiring) is listed as `unsaid`, not promised.
 
 A maintainer who has the tool runs, from the repository root:
 
 ```
-sdlint check design --source . --known
+sdlint check design --source . --deny-warnings
 sdlint record design --source . --label "$(git rev-parse --short HEAD)"
-sdlint known design --source .
 ```
 
-- The first command is the gate. It reports only findings that are new or
-  gone against `findings.lock`, and places whose code changed since they
-  were recorded.
-- After reading a changed place against its promise again, the second
-  command records the new fingerprints.
-- After deciding that the remaining findings are accepted, the third command
-  writes them as known.
+- The first command is the gate. It fails on any finding, including a place
+  whose code changed since it was recorded.
+- After reading each changed place against its promise again, the second
+  command records the new fingerprints, and the gate passes again.
