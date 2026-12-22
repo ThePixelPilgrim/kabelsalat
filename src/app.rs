@@ -17,8 +17,8 @@ use crate::android::{self, Android};
 use crate::autostart;
 use crate::browser::{self, Browser, BrowserParts, CapturedFrame, LivePids};
 use crate::browsers::{
-    self, BrowserModel, Effect, Event, HomeChoice, MenuEntry, RunState, SpawnGate, Token,
-    TokenSource, UserAction,
+    self, BrowserModel, Effect, Event, HomeChoice, HomeStartStep, MenuEntry, RunState, SpawnGate,
+    Token, TokenSource, UserAction,
 };
 use crate::claude;
 use crate::cli::{ANDROID_ENV_KEYS, CDP_ENV_KEYS};
@@ -4767,22 +4767,20 @@ impl App {
         let Some(group) = self.groups.iter().find(|g| g.id == id) else {
             return;
         };
-        let linked = group
-            .browser_uuid
-            .clone()
-            .filter(|uuid| self.browsers.contains_key(uuid));
-        let uuid = match linked {
-            Some(uuid) => uuid,
-            None => {
+        let choice = browsers::home_start(
+            group.browser_uuid.as_deref(),
+            |uuid| self.browsers.contains_key(uuid),
+            || {
                 let candidates = browsers::home_candidates(&self.browsers);
                 let reserved = state::queued_names(&self.pending_browser_restore);
-                match browsers::home_choice(&group.name, &candidates, &reserved) {
-                    HomeChoice::Adopt(uuid) => uuid,
-                    HomeChoice::Create(name) => {
-                        self.create_home(id, name, interactive);
-                        return;
-                    }
-                }
+                browsers::home_choice(&group.name, &candidates, &reserved)
+            },
+        );
+        let uuid = match choice {
+            HomeChoice::Adopt(uuid) => uuid,
+            HomeChoice::Create(name) => {
+                self.create_home(id, name, interactive);
+                return;
             }
         };
         if let Some(group) = self.groups.iter_mut().find(|g| g.id == id) {
@@ -4794,18 +4792,16 @@ impl App {
         let Some(model) = self.browsers.get(&uuid) else {
             return;
         };
-        match model.run_state() {
-            RunState::Stopped => self.browser_event(&uuid, Event::Start),
-            // Adopted while ready: no `PublishEndpoint` comes for this group.
-            RunState::Ready(endpoint) => {
+        match browsers::home_start_step(model.run_state()) {
+            HomeStartStep::Start => self.browser_event(&uuid, Event::Start),
+            HomeStartStep::SetEndpoint(endpoint) => {
                 self.cdp_env_set(id, &endpoint.url());
                 self.refresh_browser_ui();
             }
-            // Its `PublishEndpoint` reaches the group as a home group.
-            RunState::Coming => self.refresh_browser_ui(),
+            HomeStartStep::AwaitEndpoint => self.refresh_browser_ui(),
             // `home_choice` adopts no doomed browser, and a doomed one is
-            // nobody's home (`browser_run`).
-            RunState::Going => {}
+            // nobody's home (`browsers::homes_lost`).
+            HomeStartStep::Nothing => {}
         }
     }
 
@@ -5167,21 +5163,20 @@ impl App {
             },
         );
         self.retry_meta(uuid);
-        if self.browsers.get(uuid).is_none_or(BrowserModel::doomed) {
-            // Nobody's home any more: each home group's sessions lose the
-            // endpoint (idempotent after the model's `UnpublishEndpoint`).
-            let cleared: Vec<usize> = self
-                .groups
-                .iter_mut()
-                .filter(|g| g.browser_uuid.as_deref() == Some(uuid))
-                .map(|g| {
-                    g.browser_uuid = None;
-                    g.id
-                })
-                .collect();
-            for id in cleared {
-                self.cdp_env_unset(id);
-            }
+        // Gone or doomed: nobody's home any more, and each home group's
+        // sessions lose the endpoint (idempotent after the model's
+        // `UnpublishEndpoint`).
+        let homes: Vec<(usize, Option<&str>)> = self
+            .groups
+            .iter()
+            .map(|g| (g.id, g.browser_uuid.as_deref()))
+            .collect();
+        let lost = browsers::homes_lost(self.browsers.get(uuid), &homes, uuid);
+        for group in self.groups.iter_mut().filter(|g| lost.contains(&g.id)) {
+            group.browser_uuid = None;
+        }
+        for id in lost {
+            self.cdp_env_unset(id);
         }
         // A browser that will not come back by itself (gone, doomed, or a
         // save's or reset's restart failed and left it stopped) gives up its

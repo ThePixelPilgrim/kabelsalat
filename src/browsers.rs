@@ -2503,6 +2503,67 @@ pub fn home_choice(group_name: &str, browsers: &[HomeCandidate], reserved: &[&st
     }
 }
 
+/// The home a group's own home start brings up: its linked browser while
+/// that still has a model (`has_model`), else what `choose` ([`home_choice`])
+/// adopts or creates. Adoption does not ask whether the browser already is
+/// another group's home: several groups may share one. Pure.
+pub fn home_start(
+    linked: Option<&str>,
+    has_model: impl Fn(&str) -> bool,
+    choose: impl FnOnce() -> HomeChoice,
+) -> HomeChoice {
+    match linked.filter(|uuid| has_model(uuid)) {
+        Some(uuid) => HomeChoice::Adopt(uuid.to_string()),
+        None => choose(),
+    }
+}
+
+/// What a group's home start does with the browser that is now its home,
+/// by that browser's [`RunState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HomeStartStep {
+    /// Stopped: `Event::Start`; its `PublishEndpoint` reaches the group as a
+    /// home group once it is ready.
+    Start,
+    /// Ready: its endpoint goes into the group's sessions at once (no
+    /// `PublishEndpoint` comes for a group that adopts a ready browser).
+    SetEndpoint(CdpEndpoint),
+    /// Coming: its `PublishEndpoint` reaches the group when it is ready.
+    AwaitEndpoint,
+    /// Going: nothing (a doomed browser is nobody's home).
+    Nothing,
+}
+
+/// [`HomeStartStep`] for a home in `state`. Pure.
+pub fn home_start_step(state: RunState) -> HomeStartStep {
+    match state {
+        RunState::Stopped => HomeStartStep::Start,
+        RunState::Ready(endpoint) => HomeStartStep::SetEndpoint(endpoint),
+        RunState::Coming => HomeStartStep::AwaitEndpoint,
+        RunState::Going => HomeStartStep::Nothing,
+    }
+}
+
+/// The groups (by id, of `homes`: id and home) that lose browser `uuid` as
+/// their home after its events: all of its home groups once it is gone
+/// (`model` is `None`) or doomed, none while it lives on — a stopped
+/// persistent home stays a home. The app clears their link and takes the
+/// endpoint out of their sessions. Pure.
+pub fn homes_lost(
+    model: Option<&BrowserModel>,
+    homes: &[(usize, Option<&str>)],
+    uuid: &str,
+) -> Vec<usize> {
+    match model.is_none_or(BrowserModel::doomed) {
+        true => homes
+            .iter()
+            .filter(|(_, home)| *home == Some(uuid))
+            .map(|(id, _)| *id)
+            .collect(),
+        false => Vec::new(),
+    }
+}
+
 /// The candidates [`home_choice`] looks at: every browser with a model,
 /// sorted by uuid so the choice is deterministic. Pure.
 pub fn home_candidates<'a>(
@@ -7504,6 +7565,58 @@ mod tests {
             home_choice("web", &[], &["web"]),
             HomeChoice::Create("web 2".into())
         );
+    }
+
+    #[test]
+    fn a_home_start_keeps_a_linked_browser_with_a_model_else_chooses() {
+        let has_model = |uuid: &str| uuid == "h";
+        let choose = || HomeChoice::Create("web".into());
+        assert_eq!(
+            home_start(Some("h"), has_model, choose),
+            HomeChoice::Adopt("h".into())
+        );
+        // A link to a browser without a model is no home.
+        assert_eq!(
+            home_start(Some("gone"), has_model, choose),
+            HomeChoice::Create("web".into())
+        );
+        assert_eq!(
+            home_start(None, has_model, choose),
+            HomeChoice::Create("web".into())
+        );
+        // The choice may adopt a browser that is another group's home.
+        let shared = || HomeChoice::Adopt("h".into());
+        assert_eq!(
+            home_start(None, has_model, shared),
+            HomeChoice::Adopt("h".into())
+        );
+    }
+
+    #[test]
+    fn a_home_start_starts_a_stopped_home_and_publishes_a_ready_one_at_once() {
+        assert_eq!(home_start_step(RunState::Stopped), HomeStartStep::Start);
+        assert_eq!(
+            home_start_step(RunState::Ready(endpoint(9222))),
+            HomeStartStep::SetEndpoint(endpoint(9222))
+        );
+        assert_eq!(
+            home_start_step(RunState::Coming),
+            HomeStartStep::AwaitEndpoint
+        );
+        assert_eq!(home_start_step(RunState::Going), HomeStartStep::Nothing);
+    }
+
+    #[test]
+    fn a_home_is_lost_when_its_browser_is_gone_or_doomed_and_kept_while_stopped() {
+        let homes = [(1, Some("u1")), (2, Some("x")), (3, Some("u1")), (4, None)];
+        let stopped = p_model(identity(), Baseline::Saved, PersistentLife::Stopped);
+        let doomed = p_model(identity(), Baseline::Saved, stopping(AfterStop::Delete));
+        let ready = e_model(identity(), e_ready());
+        assert_eq!(homes_lost(None, &homes, "u1"), vec![1, 3]);
+        assert_eq!(homes_lost(Some(&doomed), &homes, "u1"), vec![1, 3]);
+        assert!(homes_lost(Some(&stopped), &homes, "u1").is_empty());
+        assert!(homes_lost(Some(&ready), &homes, "u1").is_empty());
+        assert!(homes_lost(None, &homes, "nobody").is_empty());
     }
 
     #[test]
