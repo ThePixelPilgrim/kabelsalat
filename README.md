@@ -351,8 +351,8 @@ it is when the button is clicked and need not be for `kabelsalat restart` —
 its column and its row in a shared column. niri reports widths in pixels only, so a preset proportion comes back
 as a fixed width, and whether a column was tabbed is not restored. The window
 first appears where the compositor opens it and is then moved. The sidebar
-width and which pane was in front (browser or Android) are kept across every
-start, not only this one.
+width and each group's selected pane (a browser or Android) are kept across
+every start, not only this one; see [Shared browsers](#shared-browsers).
 
 Each tab runs the shell from `$SHELL`, falling back to `/bin/bash`. When a
 shell exits with a non-zero status the tab is marked with the exit code
@@ -379,9 +379,11 @@ deletes its profile (see "Persistent browser profiles").
 
 Browsers are not tied to a group. Every running browser (and Android, once
 it runs) is a tab in one pane strip that every group shows, with one split
-width for the whole window. While the app runs, each group remembers which
-tab it shows and whether its pane area is visible; a group that has not
-picked a tab shows its home browser.
+width for the whole window. Each group remembers which tab it shows and
+whether its pane area is visible; a group that has not picked a tab shows its
+home browser. The tab it shows is kept across a restart when that tab comes
+back with it (a browser that is started again, or Android in the group that
+owns it); otherwise the group shows its home again.
 
 - **Home browser.** A group's home is the browser its terminals get as
   `KABELSALAT_CDP`. In the active group its tab reads `<name> · home`, with a

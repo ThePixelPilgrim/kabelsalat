@@ -68,11 +68,19 @@ pub struct SavedGroup {
     /// mode.
     #[serde(default)]
     pub overview_mode: bool,
-    /// Whether the Android pane, not the browser, was in front of this
-    /// group's pane area. `serde(default)` so older state files load with
-    /// the browser in front.
-    #[serde(default)]
+    /// Written by 0.9.0 only: whether the Android pane, not the browser, was
+    /// in front of this group's pane area. Still read (`true` means Android
+    /// was selected, see [`SavedGroup::saved_selection`]), never written.
+    /// `serde(default)` so other state files load with `false`.
+    #[serde(default, skip_serializing)]
     pub android_front: bool,
+    /// The page of the shared pane host this group had selected at the save:
+    /// Android or a browser by uuid. `None` = no explicit choice (the
+    /// restore resolves to the home). Applied at start-up only when that
+    /// page comes back (see [`restored_selection`]). `serde(default)` so
+    /// older state files load with none.
+    #[serde(default)]
+    pub selected: Option<PaneKind>,
     /// The uuid of the browser this group shows, a directory under
     /// `<state_dir>/browser-profiles/`. `None` = no browser linked yet.
     /// `serde(default)` so older state files load unlinked.
@@ -99,8 +107,17 @@ impl SavedGroup {
             overview_root: None,
             overview_mode: false,
             android_front: false,
+            selected: None,
             browser: None,
         }
+    }
+
+    /// What this group had selected at the save: `selected`, else Android
+    /// when a 0.9.0 file says Android was in front. Pure.
+    pub fn saved_selection(&self) -> Option<PaneKind> {
+        self.selected
+            .clone()
+            .or_else(|| self.android_front.then_some(PaneKind::Android))
     }
 }
 
@@ -727,7 +744,8 @@ pub fn android_owner_desired(live: Option<&str>, pending: Option<&str>) -> Optio
 
 /// A page of the global pane host: a running browser, by its uuid (a
 /// directory under `browser-profiles/`), or the Android pane.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PaneKind {
     Browser(String),
     Android,
@@ -1045,6 +1063,35 @@ pub fn restore_starts(saved: &SavedState, has_model: impl Fn(&str) -> bool) -> V
     starts
 }
 
+/// The selection group `group` (of `saved`) starts with: what it had
+/// selected at the save ([`SavedGroup::saved_selection`]) when that page
+/// comes back — a browser `starts` brings up, by uuid or as the home (with a
+/// model) of a `Home` start's group, or Android when `android_target` (see
+/// [`android_restore_target`]) is this group — else `None`, which resolves
+/// to the home as before. Never a reason to start anything. Pure.
+pub fn restored_selection(
+    saved: &SavedState,
+    group: &SavedGroup,
+    starts: &[RestoreStart],
+    has_model: impl Fn(&str) -> bool,
+    android_target: Option<usize>,
+) -> Option<PaneKind> {
+    let comes_back = |kind: &PaneKind| match kind {
+        PaneKind::Android => android_target == Some(group.id),
+        PaneKind::Browser(uuid) => starts.iter().any(|start| match start {
+            RestoreStart::Browser(started) => started == uuid,
+            RestoreStart::Home(home_group) => {
+                has_model(uuid)
+                    && saved
+                        .groups
+                        .iter()
+                        .any(|g| g.uuid == *home_group && g.browser.as_deref() == Some(uuid))
+            }
+        }),
+    };
+    group.saved_selection().filter(comes_back)
+}
+
 /// A browser start waiting for start-up maintenance: the start-up restore's
 /// and those asked for before maintenance was done.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1232,6 +1279,7 @@ mod tests {
                     overview_root: None,
                     overview_mode: false,
                     android_front: false,
+                    selected: None,
                     browser: None,
                 },
                 SavedGroup {
@@ -1245,7 +1293,8 @@ mod tests {
                     host: None,
                     overview_root: None,
                     overview_mode: false,
-                    android_front: true,
+                    android_front: false,
+                    selected: Some(PaneKind::Android),
                     browser: None,
                 },
             ],
@@ -2187,6 +2236,7 @@ mod tests {
             overview_root: None,
             overview_mode: false,
             android_front: false,
+            selected: None,
             browser: None,
         });
         // aaa/bbb/ccc are plain shells. Add a resumable claude, a claude that
@@ -2507,20 +2557,148 @@ mod tests {
         }"#;
         let state: SavedState = serde_json::from_str(json).unwrap();
         assert!(!state.groups[0].android_front);
+        assert_eq!(state.groups[0].selected, None);
+        assert_eq!(state.groups[0].saved_selection(), None);
         assert_eq!(state.sidebar_width, None);
     }
 
     #[test]
-    fn the_front_pane_and_the_sidebar_width_round_trip() {
+    fn the_selection_and_the_sidebar_width_round_trip() {
         let mut state = SavedState::default();
-        let mut group = SavedGroup::new(1, String::new(), 0);
-        group.android_front = true;
-        state.groups.push(group);
+        for (id, selected) in [
+            (1, Some(PaneKind::Android)),
+            (2, Some(PaneKind::Browser("b1".into()))),
+            (3, None),
+        ] {
+            let mut group = SavedGroup::new(id, String::new(), 0);
+            group.selected = selected;
+            state.groups.push(group);
+        }
         state.sidebar_width = Some(310);
         let back: SavedState =
             serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
-        assert!(back.groups[0].android_front);
+        assert_eq!(back, state);
+        assert_eq!(back.groups[0].saved_selection(), Some(PaneKind::Android));
+        assert_eq!(
+            back.groups[1].saved_selection(),
+            Some(PaneKind::Browser("b1".into()))
+        );
+        assert_eq!(back.groups[2].saved_selection(), None);
         assert_eq!(back.sidebar_width, Some(310));
+    }
+
+    #[test]
+    fn a_0_9_0_android_front_is_read_as_android_selected_and_never_written() {
+        let json = r#"{
+            "groups": [{"id": 1, "name": "", "palette": 0, "android_front": true}],
+            "tabs": [], "active": null, "sidebar_visible": true
+        }"#;
+        let state: SavedState = serde_json::from_str(json).unwrap();
+        assert_eq!(state.groups[0].saved_selection(), Some(PaneKind::Android));
+        let written = serde_json::to_string(&state).unwrap();
+        assert!(!written.contains("android_front"), "{written}");
+        // An explicit selection wins over the old flag.
+        let mut group = state.groups[0].clone();
+        group.selected = Some(PaneKind::Browser("b1".into()));
+        assert_eq!(
+            group.saved_selection(),
+            Some(PaneKind::Browser("b1".into()))
+        );
+    }
+
+    /// Groups 1..=4 for the restore tests: 1 and 2 share home "h" (with a
+    /// model), 3 has the ephemeral home "gone" (no model), 4 is remote.
+    fn selection_state(selections: [Option<PaneKind>; 4]) -> SavedState {
+        let mut saved = SavedState::default();
+        for (index, selected) in selections.into_iter().enumerate() {
+            let id = index + 1;
+            let mut group = SavedGroup::new(id, String::new(), 0);
+            group.uuid = format!("g{id}");
+            group.browser = match id {
+                1 | 2 => Some("h".into()),
+                3 => Some("gone".into()),
+                _ => None,
+            };
+            group.host = (id == 4).then(|| "me@box".into());
+            group.selected = selected;
+            saved.groups.push(group);
+        }
+        saved
+    }
+
+    #[test]
+    fn a_saved_browser_selection_applies_when_the_restore_starts_that_browser() {
+        let browser = |uuid: &str| Some(PaneKind::Browser(uuid.into()));
+        let saved = selection_state([browser("x"), browser("h"), browser("y"), None]);
+        let has_model = |uuid: &str| ["h", "x", "y"].contains(&uuid);
+        // "x" listed, "h" started as group 2's home; "y" not started.
+        let starts = [
+            RestoreStart::Browser("x".into()),
+            RestoreStart::Home("g2".into()),
+        ];
+        let restored = |index: usize| {
+            restored_selection(&saved, &saved.groups[index], &starts, has_model, None)
+        };
+        assert_eq!(restored(0), browser("x"));
+        assert_eq!(restored(1), browser("h"));
+        // Not coming back: the group resolves as before.
+        assert_eq!(restored(2), None);
+        // Group 1's home "h" comes through group 2's `Home` start too.
+        let saved = selection_state([browser("h"), None, None, None]);
+        assert_eq!(
+            restored_selection(&saved, &saved.groups[0], &starts, has_model, None),
+            browser("h")
+        );
+    }
+
+    #[test]
+    fn a_home_start_without_a_model_brings_back_no_saved_selection() {
+        // Group 3's ephemeral home "gone" ended with the exit: its `Home`
+        // start creates a new browser, which is not the one selected.
+        let gone = Some(PaneKind::Browser("gone".into()));
+        let saved = selection_state([None, None, gone, None]);
+        let starts = [RestoreStart::Home("g3".into())];
+        let has_model = |uuid: &str| uuid == "h";
+        assert_eq!(
+            restored_selection(&saved, &saved.groups[2], &starts, has_model, None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_saved_android_selection_applies_only_to_the_group_android_comes_back_in() {
+        let android = Some(PaneKind::Android);
+        let saved = selection_state([android.clone(), android.clone(), None, None]);
+        let has_model = |_: &str| true;
+        let restored = |index: usize, target| {
+            restored_selection(&saved, &saved.groups[index], &[], has_model, target)
+        };
+        assert_eq!(restored(0, Some(1)), android);
+        // Android comes back elsewhere, or not at all.
+        assert_eq!(restored(1, Some(1)), None);
+        assert_eq!(restored(0, None), None);
+        // A 0.9.0 file's `android_front` counts as Android selected.
+        let mut saved = selection_state([None, None, None, None]);
+        saved.groups[0].android_front = true;
+        assert_eq!(
+            restored_selection(&saved, &saved.groups[0], &[], has_model, Some(1)),
+            android
+        );
+    }
+
+    #[test]
+    fn a_group_without_a_saved_selection_restores_with_none() {
+        let saved = selection_state([None, None, None, None]);
+        let starts = [
+            RestoreStart::Browser("h".into()),
+            RestoreStart::Home("g1".into()),
+        ];
+        for group in &saved.groups {
+            assert_eq!(
+                restored_selection(&saved, group, &starts, |_| true, Some(group.id)),
+                None
+            );
+        }
     }
 
     #[test]

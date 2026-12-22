@@ -496,8 +496,8 @@ pub struct Group {
     panes_visible: bool,
     /// The page of the global host this group shows (`None`: no explicit
     /// choice, which resolves to the home, else the first page; see
-    /// `state::resolve_selection`). Runtime only: a restart resolves it to
-    /// the home.
+    /// `state::resolve_selection`). Persisted as `SavedGroup::selected` and
+    /// restored only when its page comes back (`state::restored_selection`).
     selected: Option<PaneKind>,
     /// Where a freshly launched browser for this group starts, already
     /// normalized. `None` = whatever Chromium opens on its own. Editing it never
@@ -2561,8 +2561,8 @@ impl SimpleComponent for App {
                 }
                 return;
             }
-            // Runtime only, like the CDP messages: the selection is not
-            // persisted, so this skips the save at the bottom.
+            // Like the CDP messages this skips the save at the bottom: the
+            // selection rides the next regular save.
             Msg::PaneSelected(kind) => {
                 let active = self.active_group();
                 if let Some(group) = self.groups.iter_mut().find(|g| Some(g.id) == active) {
@@ -3393,6 +3393,21 @@ impl App {
         // RestoreBrowser save. The links are checked (`plan_links` above),
         // so a home without a model is no home here.
         let starts = state::restore_starts(&saved, |uuid| self.browsers.contains_key(uuid));
+        // Each group's saved selection, where its page comes back with this
+        // restore; after the prune above, so its decisions stay those of the
+        // groups' homes alone. Starts nothing: `starts` is already decided.
+        for group in &mut self.groups {
+            let Some(saved_group) = saved.groups.iter().find(|g| g.uuid == group.uuid) else {
+                continue;
+            };
+            group.selected = state::restored_selection(
+                &saved,
+                saved_group,
+                &starts,
+                |uuid| self.browsers.contains_key(uuid),
+                self.pending_android_restore,
+            );
+        }
         // The prune above may have hidden a restored area (its browsers'
         // `OriginRemoved` settles every area while the queue is still
         // empty); the maintenance shows it again from the saved flag.
@@ -3465,7 +3480,9 @@ impl App {
                 host: g.host.clone(),
                 overview_root: g.overview_root.clone(),
                 overview_mode: g.overview_mode,
-                android_front: g.selected == Some(PaneKind::Android),
+                // Read from 0.9.0 files, never written: `selected` says it.
+                android_front: false,
+                selected: g.selected.clone(),
                 browser: g.browser_uuid.clone(),
             })
             .collect();

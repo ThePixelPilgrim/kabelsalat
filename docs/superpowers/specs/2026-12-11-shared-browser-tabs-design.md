@@ -25,7 +25,8 @@ numbers are only a guide.
 - **A browser is global, and a group only points at browsers.** A group keeps
   three things about browsers:
   - its *home* browser, `SavedGroup.browser`, which is what its agents get;
-  - its *selection*, the tab it shows (runtime only);
+  - its *selection*, the tab it shows (saved, restored only when that tab
+    comes back; decision 9 as amended 2026-12-22);
   - whether its pane area is visible (`Alt-2`).
 
   No group owns a browser's runtime.
@@ -85,8 +86,9 @@ numbers are only a guide.
   - A home may be stopped (persistent).
   - A home is cleared when its browser is gone or doomed (as today in
     `browser_run`).
-- **Selection.** `Group.selected: Option<PaneKind>`, runtime only. It replaces
-  `front_pane`. `None` means "no explicit choice".
+- **Selection.** `Group.selected: Option<PaneKind>`. It replaces
+  `front_pane`. `None` means "no explicit choice". Saved as
+  `SavedGroup.selected` since 2026-12-22 (decision 9).
 - **Area.** `Group.panes_visible`, as today.
 
 #### `PaneKind`
@@ -947,8 +949,11 @@ existing arms), then `resolve_browser`, `Named`, `List`, then `control.rs` and
    running browser and in the `+` menu's per-browser submenu for a stopped
    persistent one (amended 2026-12-11 by the coordinating session: no
    start-before-delete detour).
-9. **Selection is runtime only.** It is not saved, and restarts resolve it to
-   the home.
+9. **Selection survives a restart when its page does.** (Amended 2026-12-22,
+   from "runtime only", when main's 0.9.0 promise that the front pane
+   survives a restart was merged in.) It is saved as `SavedGroup.selected`
+   and applied at start-up only when that page comes back with the restore;
+   otherwise, and for a file without it, restarts resolve it to the home.
 10. **Restore** starts the persistent browsers that ran at exit (in tab order)
     and the homes of groups whose home ran. Non-home ephemeral browsers are not
     recreated.
@@ -1157,3 +1162,33 @@ by name.
     anything else in single quotes, each `'` written `'\''`, so the hint's
     command runs as shown: `kabelsalat browser "web 2"` hints `run
     "kabelsalat browser 'web 2'" again for its endpoint`.
+
+## Implementation notes (2026-12-22)
+
+Merge of `main` (0.9.0: restart in place, `kabelsalat restart`, the sidebar
+width and the front pane kept in `state.json`).
+
+31. **The selection is persisted (decision 9 amended).** main kept each
+    group's front pane (`SavedGroup::android_front`) across every start;
+    under the shared host that is the group's selection. `SavedGroup` gains
+    `selected: Option<PaneKind>` (serde: `"android"` or
+    `{"browser": "<uuid>"}`), written from `Group.selected`.
+    `android_front` is still read (`true` = Android selected, through
+    `SavedGroup::saved_selection`) and never written
+    (`skip_serializing`); a file with neither field loads with no
+    selection, as before.
+32. **A saved selection applies only when its page comes back.**
+    `state::restored_selection` keeps it when the restore starts that
+    browser — listed in `RestoreStart::Browser`, or the home (with a model)
+    of a `RestoreStart::Home` group — or, for Android, when
+    `android_restore_target` names this group; otherwise the group starts
+    with `None` and resolves to the home as before. `restore_or_fresh`
+    sets it after the start-up prune and after `restore_starts` decided
+    what starts, so it starts nothing and changes no prune decision, the
+    active group or focus. Until the page arrives, `resolve_selection` shows
+    the home (or first page); quiet opens keep the selection
+    (`selection_after_open`), so the page is shown when it comes. A browser
+    whose start fails drops the selection through `restart_given_up`, as
+    for a save's restart. main's `front_after_open(…, wanted)`,
+    `android_front_to_save` and `front_wanted` are not carried over: the
+    pending selection itself plays their part.
