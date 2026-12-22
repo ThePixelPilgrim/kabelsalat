@@ -1217,5 +1217,8 @@ width and the front pane kept in `state.json`).
     `open_browsers` (no meta; a restore does not recreate a non-home
     ephemeral browser). It runs with the `+` menu's plan
     (`QueuedStart::Menu`). Its origin is its group while that group still
-    exists, else none. The menus stay insensitive before maintenance, as
+    exists. When that group is removed while it waits, it is cancelled
+    unless a remaining group has selected it (`state::cancelled_by_prune`,
+    the rule `origin_removals` applies to a browser with a model); one kept
+    that way is created without an origin. The menus stay insensitive before maintenance, as
     for Start.

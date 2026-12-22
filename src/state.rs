@@ -1127,6 +1127,31 @@ pub enum PendingStart {
     },
 }
 
+/// Whether a prune cancels queued start `start`: a pruned group's home
+/// (`dropped`, by id: ids are reused), or a new browser whose origin is a
+/// `pruned` group (by uuid) and that no `remaining` group (home, selection)
+/// has selected: like a browser of a pruned origin that no one uses, it
+/// would otherwise come up shown by no group. A new browser is no group's
+/// home, so only the selections count. Pure.
+pub fn cancelled_by_prune(
+    start: &PendingStart,
+    dropped: &[usize],
+    pruned: &[&str],
+    remaining: &[(Option<&str>, Option<&PaneKind>)],
+) -> bool {
+    match start {
+        PendingStart::Home(id) => dropped.contains(id),
+        PendingStart::Browser(_) => false,
+        PendingStart::New { uuid, origin, .. } => {
+            let kind = PaneKind::Browser(uuid.clone());
+            pruned.contains(&origin.as_str())
+                && !remaining
+                    .iter()
+                    .any(|(_, selected)| *selected == Some(&kind))
+        }
+    }
+}
+
 /// The names the queued new browsers (`PendingStart::New`) will have, in
 /// queue order: taken like the names of existing browsers. Pure.
 pub fn queued_names(pending: &[PendingStart]) -> Vec<&str> {
@@ -2851,6 +2876,46 @@ mod tests {
 
     // sdlint: proves no_group_owns_a_browser
     // sdlint: proves BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"
+    #[test]
+    fn a_prune_cancels_the_queued_new_browser_of_a_pruned_group_unless_another_selected_it() {
+        let new = |origin: &str| PendingStart::New {
+            uuid: "n".into(),
+            name: "web".into(),
+            origin: origin.into(),
+        };
+        let selected = PaneKind::Browser("n".into());
+        let others = PaneKind::Browser("x".into());
+        let nobody: [(Option<&str>, Option<&PaneKind>); 1] = [(Some("n"), Some(&others))];
+        assert!(cancelled_by_prune(&new("g1"), &[], &["g1"], &nobody));
+        assert!(!cancelled_by_prune(
+            &new("g1"),
+            &[],
+            &["g1"],
+            &[(None, Some(&selected))]
+        ));
+        assert!(!cancelled_by_prune(&new("g2"), &[], &["g1"], &nobody));
+        // A pruned group's home goes by id; a browser with a model is its
+        // model's to keep or drop (`origin_removals`).
+        assert!(cancelled_by_prune(
+            &PendingStart::Home(3),
+            &[3],
+            &["g1"],
+            &[]
+        ));
+        assert!(!cancelled_by_prune(
+            &PendingStart::Home(4),
+            &[3],
+            &["g1"],
+            &[]
+        ));
+        assert!(!cancelled_by_prune(
+            &PendingStart::Browser("b".into()),
+            &[3],
+            &["g1"],
+            &[]
+        ));
+    }
+
     #[test]
     fn a_prune_tells_every_browser_of_a_pruned_origin_whether_it_is_kept() {
         let b = browser("sel");

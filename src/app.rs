@@ -7173,20 +7173,26 @@ impl App {
             .map(|g| (g.browser_uuid.as_deref(), g.selected.as_ref()))
             .collect();
         let removals = state::origin_removals(&pruned, &origins, &remaining);
-        for (uuid, keep) in removals {
-            self.browser_event(&uuid, Event::OriginRemoved { keep });
-        }
-        // Group ids are reused: a pruned group's queued spawn must not come
-        // up in the next group that gets its id.
+        // Group ids are reused: a pruned group's queued home start must not
+        // come up in the next group that gets its id. A queued new browser
+        // of a pruned origin that no remaining group selected goes too
+        // (`state::cancelled_by_prune`).
         let dropped: Vec<usize> = self
             .groups
             .iter()
             .filter(|g| !live.contains(&g.id))
             .map(|g| g.id)
             .collect();
-        for id in &dropped {
-            self.cancel_queued(|start| *start == PendingStart::Home(*id));
+        let cancelled: Vec<PendingStart> = self
+            .pending_browser_restore
+            .iter()
+            .filter(|start| state::cancelled_by_prune(start, &dropped, &pruned, &remaining))
+            .cloned()
+            .collect();
+        for (uuid, keep) in removals {
+            self.browser_event(&uuid, Event::OriginRemoved { keep });
         }
+        self.cancel_queued(|start| cancelled.contains(start));
         // Nor its Android restore.
         if self
             .pending_android_restore
