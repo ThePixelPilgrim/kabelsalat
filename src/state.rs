@@ -2775,7 +2775,6 @@ mod tests {
     }
 
     // sdlint: proves PaneSelection "Alt-2 hides a visible area that shows a page or waits for a queued start of its home or its selected page, or shows the area with the home selected, starting or creating the home when it has no page"
-    // sdlint: proves PaneSelection "Alt-2 hides a visible area that shows a page or waits for a queued start of its home or its selected page, or shows the area with the home selected, starting or creating the home when it has no page"
     #[test]
     fn alt_2_hides_a_visible_empty_area_whose_selected_page_is_queued() {
         // The group selected a queued "New browser…" (or a stopped browser
@@ -2799,6 +2798,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves PaneSelection "Alt-2 hides a visible area that shows a page or waits for a queued start of its home or its selected page, or shows the area with the home selected, starting or creating the home when it has no page"
     #[test]
     fn alt_2_otherwise_shows_the_home_by_what_the_home_is() {
         // Hidden area, and a visible but empty one with nothing queued: never
@@ -3176,7 +3176,6 @@ mod tests {
         assert_eq!(sidebar_width_to_save(true, 0, Some(310)), Some(310));
     }
 
-    // sdlint: proves a_cli_start_steals_nothing
     // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus"
     // sdlint: proves a_cli_start_steals_nothing
     #[test]
@@ -3209,6 +3208,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves a_cli_start_steals_nothing
     #[test]
     fn a_quiet_open_shows_the_area_only_for_the_active_groups_first_pane() {
         assert!(quiet_open_visible(false, true, false));
@@ -3286,10 +3286,8 @@ mod tests {
         assert!(!in_use_elsewhere("b", &[(None, Some(&PaneKind::Android))]));
     }
 
-    // sdlint: proves no_group_owns_a_browser
     // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it, is not listed among the open browsers, and is cancelled when its origin group is removed and no remaining group selected it"
     // sdlint: proves no_group_owns_a_browser
-    // sdlint: proves BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"
     #[test]
     fn a_prune_cancels_the_queued_new_browser_of_a_pruned_group_unless_another_selected_it() {
         let new = |origin: &str| PendingStart::New {
@@ -3330,6 +3328,8 @@ mod tests {
         ));
     }
 
+    // sdlint: proves no_group_owns_a_browser
+    // sdlint: proves BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"
     #[test]
     fn a_prune_tells_every_browser_of_a_pruned_origin_whether_it_is_kept() {
         let b = browser("sel");
