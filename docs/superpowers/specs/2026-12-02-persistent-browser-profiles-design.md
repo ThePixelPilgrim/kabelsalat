@@ -458,7 +458,9 @@ are unavailable until start-up maintenance is done.
   (decided 2026-12-04).
 - **App exit is bounded** by `EXIT_BUDGET = 5 s` in total, the stop grace
   included: after the processes have exited, every directory to remove is
-  renamed to `.trash-*` (cheap, the browser is gone from its path), then
+  renamed to `.trash-*` (cheap, the browser is gone from its path), with the
+  old directory a browser still owes its migration rename right after its
+  own (as for `RemoveDir`; amended 2026-12-22), then
   deleted on worker threads; `shutdown` waits for them on a channel
   (`recv_timeout`; `JoinHandle` has no timed join) until the budget is used
   up. Whatever is left is removed by the next start's sweep.
@@ -1053,7 +1055,8 @@ above:
 17. Migration failure: a rename that fails for good (`EXDEV`) leaves the
     browser unstarted, and the notice tells the user to move the directory by
     hand. "Delete completely" on such a browser also removes the owed old
-    directory. `migrated_from` read from a meta is used as a path only if it
+    directory, also when the deletion completes at app exit
+    (`browser::ExitRemoval`, amended 2026-12-22). `migrated_from` read from a meta is used as a path only if it
     is one plain directory name (`valid_old_name`).
 18. Lifetime table (phase 2): "a failed spawn removes the directory and the
     link" holds for ephemeral browsers only.

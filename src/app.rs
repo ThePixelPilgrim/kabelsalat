@@ -5412,6 +5412,25 @@ impl App {
         }
     }
 
+    /// The old directory, under the state directory, still owed its
+    /// migration rename by the browser in `dir` with meta `meta`
+    /// (`browsers::owed_old_dir`): removed along with `dir`, now
+    /// (`exec_remove_dir`) or at exit (`exit_browsers`).
+    fn owed_old(&self, dir: &Path, meta: &browsers::MetaRead) -> Option<PathBuf> {
+        browsers::owed_old_dir(
+            meta,
+            browsers::profile_path(dir).symlink_metadata().is_ok(),
+            |old| {
+                self.state_dir
+                    .join(browsers::OLD_ROOT)
+                    .join(old)
+                    .symlink_metadata()
+                    .is_ok()
+            },
+        )
+        .map(|rel| self.state_dir.join(rel))
+    }
+
     /// `Effect::RemoveDir`: the whole browser directory, renamed to trash
     /// now and deleted on a thread. If it cannot be moved aside it stays,
     /// and a persistent browser, which would come back at the next start,
@@ -5422,17 +5441,7 @@ impl App {
     fn exec_remove_dir(&self, uuid: &str) {
         let dir = browsers::browser_dir(&self.state_dir, uuid);
         let meta = browsers::read_meta(&dir);
-        let owed = browsers::owed_old_dir(
-            &meta,
-            browsers::profile_path(&dir).symlink_metadata().is_ok(),
-            |old| {
-                self.state_dir
-                    .join(browsers::OLD_ROOT)
-                    .join(old)
-                    .symlink_metadata()
-                    .is_ok()
-            },
-        );
+        let owed = self.owed_old(&dir, &meta);
         match browser::remove_dir_in_background(&dir) {
             browser::Removal::Started | browser::Removal::Missing => {}
             browser::Removal::Failed(err) => {
@@ -5442,7 +5451,7 @@ impl App {
                 return;
             }
         }
-        let Some(old) = owed.map(|rel| self.state_dir.join(rel)) else {
+        let Some(old) = owed else {
             return;
         };
         match browser::remove_dir_in_background(&old) {
@@ -5552,16 +5561,22 @@ impl App {
     /// App exit (`shutdown`, after the save): which browsers go is decided
     /// first (`BrowserModel::quit`), then every Chromium is stopped — those
     /// a stop worker holds included — and the panes closed, then the
-    /// directories owed removal are renamed to trash and deleted within
+    /// directories owed removal (each with its owed old migration directory,
+    /// as `Effect::RemoveDir`) are renamed to trash and deleted within
     /// `browser::EXIT_BUDGET`, counted from the start of the stop. Running
     /// copies are abandoned: they only ever replace by rename, and the
     /// browser is persistent by then.
     fn exit_browsers(&mut self) {
-        let remove: Vec<PathBuf> = self
+        let remove: Vec<browser::ExitRemoval> = self
             .browsers
             .iter()
             .filter(|(_, model)| model.quit() == browsers::QuitAction::Remove)
-            .map(|(uuid, _)| browsers::browser_dir(&self.state_dir, uuid))
+            .map(|(uuid, _)| {
+                let dir = browsers::browser_dir(&self.state_dir, uuid);
+                // Read now, while the directory is still where it was.
+                let owed_old = self.owed_old(&dir, &browsers::read_meta(&dir));
+                browser::ExitRemoval { dir, owed_old }
+            })
             .collect();
         let deadline = Instant::now() + browser::EXIT_BUDGET;
         let (children, panes): (Vec<_>, Vec<_>) = self

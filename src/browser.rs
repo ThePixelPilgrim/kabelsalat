@@ -1542,19 +1542,42 @@ fn debugging_port_arg(port: Option<u16>) -> String {
 /// the directories owed removal. What is left is the next start's sweep.
 pub const EXIT_BUDGET: Duration = Duration::from_secs(5);
 
+/// One browser removal owed at exit: its directory, and the old directory
+/// still owed its migration rename (`browsers::owed_old_dir`, already joined
+/// to the state directory), which goes with it as in `Effect::RemoveDir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExitRemoval {
+    pub dir: PathBuf,
+    pub owed_old: Option<PathBuf>,
+}
+
 /// Rename every directory in `dirs` to a `.trash-*` sibling and return the
 /// trash paths. A directory that cannot be moved is left alone and not
-/// returned: it is never deleted under its own name.
-fn rename_all_to_trash(dirs: &[PathBuf]) -> Vec<PathBuf> {
-    dirs.iter()
-        .filter_map(|dir| move_profile_aside(dir))
-        .collect()
+/// returned: it is never deleted under its own name. An owed old directory
+/// follows its browser directory once that is moved aside or was not there,
+/// and stays with it when it cannot be moved (as `Effect::RemoveDir`).
+fn rename_all_to_trash(dirs: &[ExitRemoval]) -> Vec<PathBuf> {
+    let mut trash = Vec::new();
+    for removal in dirs {
+        match move_aside(&removal.dir) {
+            Ok(moved) => {
+                trash.extend(moved);
+                trash.extend(removal.owed_old.as_deref().and_then(move_profile_aside));
+            }
+            Err(err) => eprintln!(
+                "kabelsalat: could not move browser directory {} aside ({err}); \
+                 leaving it in place",
+                removal.dir.display()
+            ),
+        }
+    }
+    trash
 }
 
 /// Remove `dirs` within `deadline`: first rename them all to trash (cheap),
 /// then delete the trash on worker threads, waiting for them until `deadline`.
 /// What the deadline cuts off stays as `.trash-*` for the next start's sweep.
-pub fn remove_all_at_exit(dirs: Vec<PathBuf>, deadline: Instant) {
+pub fn remove_all_at_exit(dirs: Vec<ExitRemoval>, deadline: Instant) {
     remove_all_by(&dirs, deadline, |trash| {
         if let Err(err) = remove_profile(trash) {
             eprintln!("kabelsalat: could not remove {}: {err}", trash.display());
@@ -1564,7 +1587,7 @@ pub fn remove_all_at_exit(dirs: Vec<PathBuf>, deadline: Instant) {
 
 /// [`remove_all_at_exit`] with the deletion of one trash path injected, so a
 /// test can watch what is on disk when deleting starts, or make it slow.
-fn remove_all_by<F>(dirs: &[PathBuf], deadline: Instant, remove: F)
+fn remove_all_by<F>(dirs: &[ExitRemoval], deadline: Instant, remove: F)
 where
     F: Fn(&Path) + Send + Sync + 'static,
 {
@@ -3272,6 +3295,80 @@ mod tests {
         found
     }
 
+    /// An exit removal of `dir` with no owed old directory.
+    fn bare(dir: &Path) -> ExitRemoval {
+        ExitRemoval {
+            dir: dir.to_path_buf(),
+            owed_old: None,
+        }
+    }
+
+    #[test]
+    fn remove_all_at_exit_also_removes_the_owed_old_directory() {
+        let dir = tmp_dir("exit-owed-old");
+        let browser = dir.join("browser-profiles/b1");
+        let old = dir.join("browsers/g");
+        std::fs::create_dir_all(&browser).unwrap();
+        std::fs::write(browser.join("meta.json"), b"{}").unwrap();
+        std::fs::create_dir_all(old.join("Default")).unwrap();
+        let removal = ExitRemoval {
+            dir: browser.clone(),
+            owed_old: Some(old.clone()),
+        };
+        remove_all_at_exit(vec![removal], Instant::now() + EXIT_BUDGET);
+        assert!(!browser.exists());
+        assert!(!old.exists(), "the owed old directory was left behind");
+        assert!(trash_entries(&dir.join("browsers")).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remove_all_at_exit_removes_the_owed_old_directory_of_a_browser_already_gone() {
+        // As `Effect::RemoveDir`: a browser directory that is not there
+        // (`Removal::Missing`) still takes its owed old directory along.
+        let dir = tmp_dir("exit-owed-old-missing");
+        let old = dir.join("browsers/g");
+        std::fs::create_dir_all(&old).unwrap();
+        let removal = ExitRemoval {
+            dir: dir.join("browser-profiles/b1"),
+            owed_old: Some(old.clone()),
+        };
+        remove_all_at_exit(vec![removal], Instant::now() + EXIT_BUDGET);
+        assert!(!old.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_all_at_exit_keeps_the_owed_old_directory_while_the_browser_directory_stays() {
+        use std::os::unix::fs::PermissionsExt as _;
+        // The browser directory cannot be moved aside (its parent is
+        // read-only): it stays, and so must the profile it is owed.
+        let dir = tmp_dir("exit-owed-old-stuck");
+        let parent = dir.join("browser-profiles");
+        let browser = parent.join("b1");
+        let old = dir.join("browsers/g");
+        std::fs::create_dir_all(&browser).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let stuck = std::fs::rename(&browser, parent.join("probe")).is_err();
+        let removal = ExitRemoval {
+            dir: browser.clone(),
+            owed_old: Some(old.clone()),
+        };
+        remove_all_at_exit(vec![removal], Instant::now() + EXIT_BUDGET);
+        std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Running as root moves anyway; nothing to check then.
+        if stuck {
+            assert!(browser.exists());
+            assert!(
+                old.exists(),
+                "the owed old directory went without its browser"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn remove_all_at_exit_renames_everything_away_and_deletes_it() {
         let dir = tmp_dir("exit-removes");
@@ -3281,7 +3378,7 @@ mod tests {
             std::fs::create_dir_all(d.join("profile")).unwrap();
             std::fs::write(d.join("profile/f"), b"x").unwrap();
         }
-        remove_all_at_exit(vec![a.clone(), b.clone()], Instant::now() + EXIT_BUDGET);
+        remove_all_at_exit(vec![bare(&a), bare(&b)], Instant::now() + EXIT_BUDGET);
         assert!(!a.exists() && !b.exists());
         assert!(trash_entries(&dir).is_empty(), "trash left after the wait");
         let _ = std::fs::remove_dir_all(&dir);
@@ -3304,7 +3401,7 @@ mod tests {
         let budget = Duration::from_secs(1);
         let started = Instant::now();
         remove_all_by(
-            &[fast.clone(), slow.clone()],
+            &[bare(&fast), bare(&slow)],
             started + budget,
             move |trash| {
                 let name = trash.file_name().unwrap().to_string_lossy().into_owned();
@@ -3342,7 +3439,7 @@ mod tests {
         let b = dir.join("b");
         std::fs::create_dir_all(&b).unwrap();
         let started = Instant::now();
-        remove_all_at_exit(vec![b.clone()], Instant::now());
+        remove_all_at_exit(vec![bare(&b)], Instant::now());
         assert!(started.elapsed() < HANG / 2);
         assert!(!b.exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -3360,14 +3457,19 @@ mod tests {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let record = Arc::clone(&seen);
         let (originals, root) = (dirs.clone(), dir.clone());
-        remove_all_by(&dirs, Instant::now() + Duration::from_secs(30), move |_| {
-            let originals_gone = originals.iter().all(|d| !d.exists());
-            let trash = trash_entries(&root).len();
-            record
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push((originals_gone, trash));
-        });
+        let removals: Vec<ExitRemoval> = dirs.iter().map(|d| bare(d)).collect();
+        remove_all_by(
+            &removals,
+            Instant::now() + Duration::from_secs(30),
+            move |_| {
+                let originals_gone = originals.iter().all(|d| !d.exists());
+                let trash = trash_entries(&root).len();
+                record
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push((originals_gone, trash));
+            },
+        );
         let seen = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(seen, vec![(true, 3); 3]);
         let _ = std::fs::remove_dir_all(&dir);
