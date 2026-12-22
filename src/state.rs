@@ -2829,19 +2829,28 @@ mod tests {
     // sdlint: proves PaneHost "the host is the split's end child exactly while it has a page and the active area is visible"
     #[test]
     fn the_host_is_attached_exactly_while_it_has_a_page_and_the_active_area_is_visible() {
-        for attached in [false, true] {
-            for has_page in [false, true] {
-                for active_visible in [None, Some(false), Some(true)] {
-                    let want = has_page && active_visible == Some(true);
-                    let step = host_step(attached, has_page, active_visible);
-                    let expected = match (attached, want) {
-                        (false, true) => HostStep::Attach,
-                        (true, false) => HostStep::Detach,
-                        _ => HostStep::Keep,
-                    };
-                    assert_eq!(step, expected, "{attached} {has_page} {active_visible:?}");
-                }
-            }
+        use HostStep::{Attach, Detach, Keep};
+        // (attached, has_page, active area visible) → step; every case.
+        let table = [
+            (false, false, None, Keep),
+            (false, false, Some(false), Keep),
+            (false, false, Some(true), Keep),
+            (false, true, None, Keep),
+            (false, true, Some(false), Keep),
+            (false, true, Some(true), Attach),
+            (true, false, None, Detach),
+            (true, false, Some(false), Detach),
+            (true, false, Some(true), Detach),
+            (true, true, None, Detach),
+            (true, true, Some(false), Detach),
+            (true, true, Some(true), Keep),
+        ];
+        for (attached, has_page, active_visible, step) in table {
+            assert_eq!(
+                host_step(attached, has_page, active_visible),
+                step,
+                "{attached} {has_page} {active_visible:?}"
+            );
         }
     }
 
