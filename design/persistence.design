@@ -27,6 +27,9 @@ component StateFile
   promises "each group's selected pane is written as Android or a browser uuid; android_front is read from older files and no longer written"
     see SBT-D9
     at "src/state.rs#SavedGroup::selected", "src/state.rs#SavedGroup::android_front"
+  promises "each group's area visibility is written apart from whether its home should run; a file without it reads whether the home ran"
+    see SBT-D9
+    at "src/state.rs#SavedGroup::area_visible", "src/state.rs#SavedGroup::area_was_visible", "src/app.rs#App::save_state"
   promises "the split is written globally and into every group, so an older version keeps the width"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#global-split"
     at "src/state.rs#saved_split"

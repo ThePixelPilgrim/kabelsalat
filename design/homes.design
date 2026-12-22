@@ -12,9 +12,9 @@ component HomeLinks
 
   owns     home_link  on browser_record, group_list, user_command, saved_state, stored_browsers, link_repairs
 
-  promises "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
+  promises "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name, never one a queued New browser waits for"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#home-browsers"
-    at "src/browsers.rs#home_choice"
+    at "src/browsers.rs#home_choice", "src/app.rs#App::start_home"
   promises "several groups may share a home; only the start of a group's own home makes a browser its home"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#home-browsers"
     at "src/app.rs#App::start_home"
@@ -73,8 +73,8 @@ component BrowserActions
   promises "pruning Android's owner stops Android; Alt-3 elsewhere selects its running page without taking ownership"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#android-in-the-shared-host"
     at "src/android.rs#key_step", "src/app.rs#App::toggle_android"
-  promises "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
+  promises "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it, is not listed among the open browsers, and is cancelled when its origin group is removed and no remaining group selected it"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#implementation-notes-2026-12-11"
-    at "src/state.rs#PendingStart", "src/state.rs#queued_names", "src/state.rs#start_serves", "src/app.rs#App::create_new_browser"
+    at "src/state.rs#PendingStart", "src/state.rs#queued_names", "src/state.rs#start_serves", "src/state.rs#cancelled_by_prune", "src/app.rs#App::create_new_browser", "src/app.rs#App::prune_empty_groups"
 
   unsaid   the order of the restore queue beyond the active group first, the one-per-idle pacing

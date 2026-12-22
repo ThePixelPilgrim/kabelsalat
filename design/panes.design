@@ -50,9 +50,9 @@ component PaneSelection
   promises "closing a page drops it from every group's selection, unless the page comes back for a save or reset restart"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#selection-and-visibility-rules-pure-srcstaters"
     at "src/state.rs#selection_after_close"
-  promises "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"
+  promises "Alt-2 hides a visible area that shows a page or waits for a queued start of its home or its selected page, or shows the area with the home selected, starting or creating the home when it has no page"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#alt-2"
-    at "src/state.rs#browser_key_step", "src/app.rs#App::toggle_browser"
+    at "src/state.rs#browser_key_step", "src/state.rs#BrowserKeyFacts::new", "src/app.rs#App::toggle_browser"
   promises "an area visible with nothing in the host stays so only while its home or selected browser wants to run or a start for it is queued; settling only ever hides"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#selection-and-visibility-rules-pure-srcstaters"
     at "src/app.rs#settled_area", "src/app.rs#area_wants_running"
@@ -62,6 +62,9 @@ component PaneSelection
   promises "a saved selection is applied at start-up only when its page comes back with the restore, otherwise the group resolves to its home; a saved android_front without a selection reads as Android selected"
     see SBT-D9
     at "src/state.rs#restored_selection", "src/state.rs#SavedGroup::saved_selection"
+  promises "at start-up the active group's area shows again when it was visible at the save and the page it showed comes back, and the start of that page runs first; every other group's area comes back hidden, and nothing starts that the restore would not start anyway"
+    see SBT-D9
+    at "src/state.rs#restore_for_active", "src/state.rs#RestoringGroup", "src/app.rs#App::start_browser_maintenance"
 
   unsaid   keyboard focus after Alt-2 and Alt-3, the syncing flag that keeps a programmatic selection from being read back as the person's
 

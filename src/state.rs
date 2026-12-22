@@ -2642,7 +2642,7 @@ mod tests {
         }
     }
 
-    // sdlint: proves PaneSelection "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"
+    // sdlint: proves PaneSelection "Alt-2 hides a visible area that shows a page or waits for a queued start of its home or its selected page, or shows the area with the home selected, starting or creating the home when it has no page"
     #[test]
     fn alt_2_hides_a_visible_area_that_shows_a_page_or_a_queued_start() {
         for home in [
@@ -2663,7 +2663,8 @@ mod tests {
         }
     }
 
-    // sdlint: proves PaneSelection "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"
+    // sdlint: proves PaneSelection "Alt-2 hides a visible area that shows a page or waits for a queued start of its home or its selected page, or shows the area with the home selected, starting or creating the home when it has no page"
+    // sdlint: proves PaneSelection "Alt-2 hides a visible area that shows a page or waits for a queued start of its home or its selected page, or shows the area with the home selected, starting or creating the home when it has no page"
     #[test]
     fn alt_2_hides_a_visible_empty_area_whose_selected_page_is_queued() {
         // The group selected a queued "New browser…" (or a stopped browser
@@ -2839,6 +2840,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StateFile "each group's area visibility is written apart from whether its home should run; a file without it reads whether the home ran"
     #[test]
     fn the_area_visibility_is_saved_and_an_older_file_reads_browser_open() {
         let mut group = SavedGroup::new(1, String::new(), 0);
@@ -2877,6 +2879,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves PaneSelection "at start-up the active group's area shows again when it was visible at the save and the page it showed comes back, and the start of that page runs first; every other group's area comes back hidden, and nothing starts that the restore would not start anyway"
     #[test]
     fn the_active_groups_selected_page_is_restored_first_and_shown() {
         // The group showed browser "x", not its home "h".
@@ -2922,6 +2925,7 @@ mod tests {
         assert_eq!(run(&other, None), (other.to_vec(), false));
     }
 
+    // sdlint: proves PaneSelection "at start-up the active group's area shows again when it was visible at the save and the page it showed comes back, and the start of that page runs first; every other group's area comes back hidden, and nothing starts that the restore would not start anyway"
     #[test]
     fn an_active_group_that_showed_android_shows_it_again() {
         let android = PaneKind::Android;
@@ -3071,6 +3075,8 @@ mod tests {
         assert!(!in_use_elsewhere("b", &[(None, Some(&PaneKind::Android))]));
     }
 
+    // sdlint: proves no_group_owns_a_browser
+    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it, is not listed among the open browsers, and is cancelled when its origin group is removed and no remaining group selected it"
     // sdlint: proves no_group_owns_a_browser
     // sdlint: proves BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"
     #[test]
@@ -3315,7 +3321,7 @@ mod tests {
         }
     }
 
-    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
+    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it, is not listed among the open browsers, and is cancelled when its origin group is removed and no remaining group selected it"
     #[test]
     fn a_queued_new_browser_serves_the_groups_that_selected_it() {
         let start = queued_new("n", "web");
@@ -3334,7 +3340,7 @@ mod tests {
         ));
     }
 
-    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
+    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it, is not listed among the open browsers, and is cancelled when its origin group is removed and no remaining group selected it"
     #[test]
     fn a_queued_new_browser_is_not_among_the_open_browsers() {
         // It has no meta yet, and a non-home ephemeral browser is never
@@ -3346,7 +3352,7 @@ mod tests {
         );
     }
 
-    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
+    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it, is not listed among the open browsers, and is cancelled when its origin group is removed and no remaining group selected it"
     #[test]
     fn the_names_of_queued_new_browsers_are_taken() {
         let pending = [

@@ -7347,7 +7347,7 @@ mod tests {
         );
     }
 
-    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name, never one a queued New browser waits for"
     #[test]
     fn home_choice_adopts_a_persistent_browser_of_the_exact_name() {
         // `HomeCandidate` does not say whether a browser runs: a stopped
@@ -7366,7 +7366,7 @@ mod tests {
         );
     }
 
-    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name, never one a queued New browser waits for"
     #[test]
     fn home_choice_ignores_an_ephemeral_browser_of_the_name() {
         let browsers = [candidate("a", "web", false, false)];
@@ -7385,7 +7385,7 @@ mod tests {
         );
     }
 
-    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name, never one a queued New browser waits for"
     #[test]
     fn home_choice_without_a_match_creates_an_auto_name() {
         let browsers = [candidate("a", "other", true, false)];
@@ -7399,6 +7399,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name, never one a queued New browser waits for"
     #[test]
     fn home_choice_leaves_the_name_of_a_queued_new_browser_free() {
         let browsers = [candidate("a", "web", false, false)];
@@ -7424,7 +7425,7 @@ mod tests {
         );
     }
 
-    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name, never one a queued New browser waits for"
     #[test]
     fn home_choice_for_an_unnamed_group_never_adopts() {
         // A new group has an empty name: adopting the persistent `browser`
