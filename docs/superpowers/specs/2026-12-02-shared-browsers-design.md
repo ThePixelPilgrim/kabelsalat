@@ -29,8 +29,11 @@ Supersedes the ownership and lifecycle parts of
 - **Unit.** One kabelsalat browser tab is one Chromium instance with its own
   profile (cookies, logins) and its own CDP endpoint. Chromium's page tabs stay
   inside Chromium.
-- **Ownership.** Browsers are global. Each has a unique name and an origin group
-  (the group it was created in). Any group and any group's agents may use any
+- **Ownership.** Browsers are global. Each has a name and an origin group
+  (the group it was created in). A name given or changed in the app is unique
+  (`check_name`); names of browsers from before sub-project 4 may be empty or
+  duplicated and are never rewritten (shared tabs spec, decision 6), so such a
+  browser is reached by its uuid. Any group and any group's agents may use any
   browser.
 - **Tab strip.** Identical in every group: one tab per running browser. Each
   group remembers its selected tab; a group switch shows that group's selection.

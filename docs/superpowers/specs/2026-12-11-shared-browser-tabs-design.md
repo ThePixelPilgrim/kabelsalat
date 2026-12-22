@@ -527,7 +527,10 @@ pub fn tab_title(name: &str, uuid: &str, home: bool) -> String;
   - The maintenance gate, the order (active group's home first) and the
     one-per-idle restore are kept.
 - At start-up, only the active group's area may be visible (its
-  `browser_open`), as today. Selections start empty and resolve to the home.
+  `browser_open`), as today. A group's saved selection (`SavedGroup.selected`,
+  decision 9) is applied at start-up only when its page comes back with the
+  restore (`state::restored_selection`); every other selection starts empty
+  and resolves to the home.
 
 #### Hidden browsers are not throttled
 
@@ -775,8 +778,10 @@ case-sensitive name. Several matching names give `Ambiguous(uuids)`.
 - **Starting browsers.** There is no wait in the CLI. The
   answer is a stderr line, exit 0 and an empty stdout, the same contract as
   `browser -g G` today. Agents poll until stdout is not empty (SKILL.md gives
-  the loop). An action is sent only for `Stopped`, so repeated polls never
-  send a second start (and `Start` on a starting browser is ignored anyway).
+  the loop). An action is sent only for `Stopped`. Once the start runs the
+  browser is `Coming`, so later polls send nothing; while the start waits for
+  start-up maintenance the browser stays `Stopped` and every poll sends
+  `StartBrowser` again, which `queue_browser_spawn` deduplicates (note 24).
 - `Action::StartBrowser { uuid }` → `control::request_start_browser(uuid)` →
   `Msg::OpenNamedBrowser { uuid }`. The app re-checks the model:
   - if it is `Stopped`, it sends `Event::Start` behind `spawn_gate`, queued as
