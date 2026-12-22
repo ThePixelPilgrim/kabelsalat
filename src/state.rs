@@ -944,6 +944,19 @@ pub fn browser_key_step(facts: BrowserKeyFacts) -> BrowserKeyStep {
     }
 }
 
+impl SavedState {
+    /// The state with the one split of the window written as `browser_split`
+    /// and into every group too, so a version that still reads a group's
+    /// split keeps the width. Pure.
+    pub fn with_split(mut self, split: f64) -> Self {
+        self.browser_split = Some(split);
+        for group in &mut self.groups {
+            group.browser_split = split;
+        }
+        self
+    }
+}
+
 /// The app's terminal/pane split at start-up: the saved global value, else
 /// (a file from before the split was global) the split of the saved active
 /// tab's group, else the default. Pure.
@@ -2750,6 +2763,22 @@ mod tests {
             ..key_facts()
         };
         assert_eq!(browser_key_step(queued), BrowserKeyStep::Start);
+    }
+
+    #[test]
+    fn the_split_is_written_globally_and_into_every_group() {
+        let saved = sample_state().with_split(512.0);
+        assert_eq!(saved.browser_split, Some(512.0));
+        assert!(!saved.groups.is_empty());
+        for group in &saved.groups {
+            assert_eq!(group.browser_split, 512.0, "group {}", group.id);
+        }
+        // An older reader takes the active group's split: the same width.
+        let older = SavedState {
+            browser_split: None,
+            ..saved
+        };
+        assert_eq!(saved_split(&older), 512.0);
     }
 
     #[test]

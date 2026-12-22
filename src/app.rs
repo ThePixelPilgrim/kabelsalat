@@ -3475,8 +3475,7 @@ impl App {
                 // still be written as open — otherwise any save inside the
                 // restore window silently forgets it.
                 browser_open: browser_open_desired(self.linked_model(g), self.home_queued(g)),
-                // The global split in every group too, so a downgrade to a
-                // per-group split keeps the width.
+                // Set with the global one below (`SavedState::with_split`).
                 browser_split: split,
                 default_url: g.default_url.clone(),
                 host: g.host.clone(),
@@ -3538,14 +3537,15 @@ impl App {
             sidebar_order: self.sidebar_order,
             pending_kills: self.pending_kills.clone(),
             android_owner: state::android_owner_desired(live_owner, pending_owner),
-            browser_split: Some(split),
+            browser_split: None,
             open_browsers: Some(self.open_browsers()),
             sidebar_width: state::sidebar_width_to_save(
                 self.sidebar_visible,
                 self.sidebar_paned.position(),
                 self.sidebar_width,
             ),
-        };
+        }
+        .with_split(split);
         self.persist(&state);
         // Same choke point as the save, so the CLI always sees what was last
         // written rather than a separately maintained copy.
