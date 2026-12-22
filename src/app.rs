@@ -35,8 +35,8 @@ use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
 use crate::restart;
 use crate::state::{
-    self, AgentKind, AgentSession, BrowserKeyStep, HostStep, PaneKind, PendingStart, RestoreStart,
-    SavedGroup, SavedState, SavedTab, ShutdownStep, SidebarOrder, StartAsker,
+    self, AgentKind, AgentSession, BrowserKeyStep, HostStep, PaneKind, PendingStart, QueuedStart,
+    RestoreStart, SavedGroup, SavedState, SavedTab, ShutdownStep, SidebarOrder, StartAsker,
 };
 use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl, TmuxError};
 
@@ -5091,22 +5091,24 @@ impl App {
         if !plan.start {
             return;
         }
-        if plan.show_in_active {
-            self.show_in_active(PaneKind::Browser(uuid.to_string()));
+        if let Some(group) = self
+            .active_group()
+            .and_then(|id| self.groups.iter_mut().find(|g| g.id == id))
+        {
+            if plan.select_in_active {
+                group.selected = Some(PaneKind::Browser(uuid.to_string()));
+            }
+            if plan.show_area {
+                group.panes_visible = true;
+            }
         }
         match browsers::spawn_gate(self.browser_maintenance_done) {
             SpawnGate::Now => self.browser_event(uuid, Event::Start),
             SpawnGate::Queue => {
                 let start = PendingStart::Browser(uuid.to_string());
                 queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
-                match asker {
-                    StartAsker::Menu => {
-                        self.queued_by_user.insert(start, QueuedStart::Menu);
-                    }
-                    StartAsker::Cli => {
-                        self.queued_by_user.entry(start).or_insert(QueuedStart::Cli);
-                    }
-                }
+                let by = state::queued_by_after(asker, self.queued_by_user.get(&start).copied());
+                self.queued_by_user.insert(start, by);
             }
         }
         self.sync_pane_host();
@@ -6359,7 +6361,11 @@ impl App {
             SpawnGate::Queue => {
                 let start = PendingStart::Home(id);
                 queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
-                self.queued_by_user.entry(start).or_insert(QueuedStart::Cli);
+                let by = state::queued_by_after(
+                    StartAsker::Cli,
+                    self.queued_by_user.get(&start).copied(),
+                );
+                self.queued_by_user.insert(start, by);
             }
         }
         let coming = self
@@ -8523,18 +8529,6 @@ fn start_failure_shown(in_restore: bool, shown: &mut bool) -> bool {
     !std::mem::replace(shown, true)
 }
 
-/// Who queued a browser start behind start-up maintenance, if not the
-/// start-up restore itself.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum QueuedStart {
-    /// Alt-2.
-    Key,
-    /// The `+` menu's Start of a stopped browser.
-    Menu,
-    /// `kabelsalat browser`.
-    Cli,
-}
-
 /// How a queued start runs once its turn comes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct QueuedPlan {
@@ -10688,7 +10682,7 @@ mod tests {
         }
     }
 
-    // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus"
+    // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus, overrides no queued start of the person"
     // sdlint: proves BrowserRunner "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"
     #[test]
     fn a_queued_start_the_user_asked_for_always_reports_its_failure() {

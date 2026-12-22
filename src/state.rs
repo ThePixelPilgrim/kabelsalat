@@ -1056,10 +1056,36 @@ pub enum StartAsker {
 pub struct StartPlan {
     /// Start it (`Event::Start`, or queued behind start-up maintenance).
     pub start: bool,
-    /// Select it in the active group and show that group's area.
-    pub show_in_active: bool,
+    /// Select it in the active group.
+    pub select_in_active: bool,
+    /// Show the active group's area.
+    pub show_area: bool,
     /// Focus follows (`focus_panes_or_terminal`).
     pub focus: bool,
+}
+
+/// Who queued a browser start behind start-up maintenance, if not the
+/// start-up restore itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueuedStart {
+    /// Alt-2.
+    Key,
+    /// The `+` menu's Start of a stopped browser.
+    Menu,
+    /// `kabelsalat browser`.
+    Cli,
+}
+
+/// Who a queued start is recorded as queued by, once `asker` queues it and
+/// `existing` had already: the person's Start replaces the record, so focus
+/// follows when it runs; a CLI start never overrides a start the person
+/// asked for (Alt-2 or the menu), and is recorded only where nobody was.
+/// Pure.
+pub fn queued_by_after(asker: StartAsker, existing: Option<QueuedStart>) -> QueuedStart {
+    match asker {
+        StartAsker::Menu => QueuedStart::Menu,
+        StartAsker::Cli => existing.unwrap_or(QueuedStart::Cli),
+    }
 }
 
 /// The plan of a start of browser `stopped` or not, asked by `asker`. Only
@@ -1074,7 +1100,8 @@ pub fn start_plan(asker: StartAsker, stopped: bool) -> StartPlan {
     };
     StartPlan {
         start: stopped,
-        show_in_active: stopped && interactive,
+        select_in_active: stopped && interactive,
+        show_area: stopped && interactive,
         focus: stopped && interactive,
     }
 }
@@ -3185,7 +3212,7 @@ mod tests {
         assert_eq!(sidebar_width_to_save(true, 0, Some(310)), Some(310));
     }
 
-    // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus"
+    // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus, overrides no queued start of the person"
     // sdlint: proves a_cli_start_steals_nothing
     #[test]
     fn a_named_start_acts_only_on_a_stopped_browser_and_the_cli_one_is_quiet() {
@@ -3194,7 +3221,8 @@ mod tests {
                 start_plan(asker, false),
                 StartPlan {
                     start: false,
-                    show_in_active: false,
+                    select_in_active: false,
+                    show_area: false,
                     focus: false
                 }
             );
@@ -3203,7 +3231,8 @@ mod tests {
             start_plan(StartAsker::Menu, true),
             StartPlan {
                 start: true,
-                show_in_active: true,
+                select_in_active: true,
+                show_area: true,
                 focus: true
             }
         );
@@ -3211,10 +3240,35 @@ mod tests {
             start_plan(StartAsker::Cli, true),
             StartPlan {
                 start: true,
-                show_in_active: false,
+                select_in_active: false,
+                show_area: false,
                 focus: false
             }
         );
+    }
+
+    // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus, overrides no queued start of the person"
+    #[test]
+    fn a_cli_start_never_overrides_a_start_the_person_queued() {
+        use QueuedStart::{Cli, Key, Menu};
+        // (asker, recorded before) → recorded after; every case.
+        let table = [
+            (StartAsker::Cli, None, Cli),
+            (StartAsker::Cli, Some(Key), Key),
+            (StartAsker::Cli, Some(Menu), Menu),
+            (StartAsker::Cli, Some(Cli), Cli),
+            (StartAsker::Menu, None, Menu),
+            (StartAsker::Menu, Some(Key), Menu),
+            (StartAsker::Menu, Some(Menu), Menu),
+            (StartAsker::Menu, Some(Cli), Menu),
+        ];
+        for (asker, before, after) in table {
+            assert_eq!(
+                queued_by_after(asker, before),
+                after,
+                "{asker:?} {before:?}"
+            );
+        }
     }
 
     // sdlint: proves a_cli_start_steals_nothing
