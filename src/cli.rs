@@ -1022,6 +1022,7 @@ fn shell_quote(word: &str) -> String {
     }
 }
 
+// sdlint: implements BrowserCli
 /// Decide what an invocation does, given the live snapshot and the calling
 /// process's working directory. Pure: the caller performs the printing and
 /// the spawning.
@@ -2090,6 +2091,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserCli "a name together with --group, and list followed by anything, are usage errors; list is always the subcommand"
     #[test]
     fn a_browser_name_and_a_group_exclude_each_other() {
         let clash = "a browser name and --group exclude each other";
@@ -2099,6 +2101,7 @@ mod tests {
         assert_eq!(parse(&args(&["browser", "-g", "x", "list"])), usage(clash));
     }
 
+    // sdlint: proves BrowserCli "a name together with --group, and list followed by anything, are usage errors; list is always the subcommand"
     #[test]
     fn browser_list_takes_no_arguments() {
         assert_eq!(
@@ -2165,6 +2168,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserCli "each of the three forms is forwarded to the running instance rebuilt whole, so a name is never dropped"
     #[test]
     fn browser_argv_round_trips_every_form() {
         for cmd in [
@@ -2358,6 +2362,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserCli "a selector matches an exact uuid first, then an exact, case-sensitive name; several names are ambiguous and list their uuids"
     #[test]
     fn a_browser_uuid_beats_a_name_equal_to_another_uuid() {
         let browsers = vec![
@@ -2370,6 +2375,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserCli "a selector matches an exact uuid first, then an exact, case-sensitive name; several names are ambiguous and list their uuids"
     #[test]
     fn a_browser_resolves_by_its_exact_name() {
         let snapshot = browser_snapshot();
@@ -2391,6 +2397,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserCli "a selector matches an exact uuid first, then an exact, case-sensitive name; several names are ambiguous and list their uuids"
     #[test]
     fn two_browsers_of_one_name_are_ambiguous() {
         let snapshot = browser_snapshot();
@@ -2403,6 +2410,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserCli "a ready browser prints its endpoint; a starting one prints a hint on stderr and exits 0 with empty stdout; a stopped one does the same and asks the GUI to start it; a doomed one exits 4; none or several exit 3"
     #[test]
     fn a_named_browser_that_does_not_exist_points_at_the_list() {
         let out = dispatch(&named("nope"), &browser_snapshot(), Path::new("/w"));
@@ -2427,12 +2435,14 @@ mod tests {
         assert!(out.action.is_none());
     }
 
+    // sdlint: proves BrowserCli "a ready browser prints its endpoint; a starting one prints a hint on stderr and exits 0 with empty stdout; a stopped one does the same and asks the GUI to start it; a doomed one exits 4; none or several exit 3"
     #[test]
     fn a_ready_browser_prints_its_endpoint() {
         let out = dispatch(&named("web"), &browser_snapshot(), Path::new("/w"));
         assert_eq!(out, Outcome::ok("http://127.0.0.1:41000\n".into()));
     }
 
+    // sdlint: proves BrowserCli "a ready browser prints its endpoint; a starting one prints a hint on stderr and exits 0 with empty stdout; a stopped one does the same and asks the GUI to start it; a doomed one exits 4; none or several exit 3"
     #[test]
     fn a_coming_browser_asks_for_a_poll_and_sends_nothing() {
         let out = dispatch(&named("docs"), &browser_snapshot(), Path::new("/w"));
@@ -2445,6 +2455,7 @@ mod tests {
         assert!(out.action.is_none());
     }
 
+    // sdlint: proves BrowserCli "a ready browser prints its endpoint; a starting one prints a hint on stderr and exits 0 with empty stdout; a stopped one does the same and asks the GUI to start it; a doomed one exits 4; none or several exit 3"
     #[test]
     fn a_stopped_browser_is_started_quietly() {
         let out = dispatch(&named("notes"), &browser_snapshot(), Path::new("/w"));
@@ -2497,6 +2508,7 @@ mod tests {
         assert_eq!(shell_quote("a_b.c/d:e,f+g@h%i=j"), "a_b.c/d:e,f+g@h%i=j");
     }
 
+    // sdlint: proves BrowserCli "the poll hint repeats the selector as typed, shell-quoted where needed"
     #[test]
     fn shell_quote_single_quotes_anything_else() {
         assert_eq!(shell_quote("web 2"), "'web 2'");
@@ -2507,6 +2519,7 @@ mod tests {
         assert_eq!(shell_quote(""), "''");
     }
 
+    // sdlint: proves BrowserCli "a ready browser prints its endpoint; a starting one prints a hint on stderr and exits 0 with empty stdout; a stopped one does the same and asks the GUI to start it; a doomed one exits 4; none or several exit 3"
     #[test]
     fn a_going_browser_explains_itself() {
         let out = dispatch(&named("old"), &browser_snapshot(), Path::new("/w"));
@@ -2516,6 +2529,7 @@ mod tests {
         assert!(out.action.is_none());
     }
 
+    // sdlint: proves BrowserCli "list prints one tab-separated line per browser: uuid, name, origin group or -, running or stopped, persistent or ephemeral, endpoint or -"
     #[test]
     fn browser_list_prints_six_tab_separated_columns() {
         let out = dispatch(
@@ -2548,6 +2562,7 @@ mod tests {
         assert_eq!(out, Outcome::ok(String::new()));
     }
 
+    // sdlint: proves BrowserCli "no command of the CLI saves, resets, deletes or renames a browser"
     #[test]
     fn no_browser_command_saves_resets_deletes_or_renames_a_browser() {
         // A lifecycle word after a browser is no subcommand: it is refused.

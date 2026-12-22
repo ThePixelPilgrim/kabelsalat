@@ -889,6 +889,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserActions "pruning Android's owner stops Android; Alt-3 elsewhere selects its running page without taking ownership"
     #[test]
     fn the_android_key_selects_a_running_android_in_any_group() {
         // Running in this group or another: select it, no ownership change.

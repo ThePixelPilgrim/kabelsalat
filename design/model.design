@@ -19,8 +19,10 @@ language 2
 #   rules.design        properties that bind several components
 #   uses.design         use cases
 #
-# No sources line: the code carries no claim comments yet, so every block
-# is held against its places only.
+# The claim comments in src/ say which file implements which component and
+# which test proves which promise or rule.
+
+sources "../src"
 
 source root
   requires "src/browsers.rs"

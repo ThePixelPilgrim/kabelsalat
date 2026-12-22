@@ -542,6 +542,7 @@ struct OverviewData {
     generation: u64,
 }
 
+// sdlint: implements PaneHost
 /// The app's one pane area: an `adw::TabBar` over an `adw::TabView`, one
 /// page per running browser plus Android, shared by every group (each group
 /// only picks the page it shows, `Group::selected`). Owns no pane: the
@@ -2996,6 +2997,7 @@ impl SimpleComponent for App {
         self.save_state();
     }
 
+    // sdlint: implements ShutdownPath
     /// On app exit, stop every hosted Chromium, keep every persistent
     /// browser and remove the rest within `browser::EXIT_BUDGET` (see
     /// `exit_browsers`). relm4 runs no `update()` on the way out, so this
@@ -4827,6 +4829,7 @@ impl App {
         self.browser_run(&uuid, queue, effects);
     }
 
+    // sdlint: implements BrowserActions
     /// A menu action on browser `uuid`: the confirmation `browsers::confirm`
     /// asks for, or the event at once.
     fn browser_action(&mut self, uuid: &str, action: UserAction) {
@@ -5111,6 +5114,7 @@ impl App {
         dialog.present(Some(&self.window));
     }
 
+    // sdlint: implements BrowserRunner
     /// Feed `event` to browser `uuid`'s model and carry out what follows:
     ///
     /// 1. The event goes on a local queue.
@@ -10222,6 +10226,7 @@ mod tests {
         assert_eq!(origin_rgb(Some("g2"), &groups), GROUP_PALETTE_RGB[5]);
     }
 
+    // sdlint: proves PaneHost "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"
     #[test]
     fn origin_rgb_is_grey_without_a_current_origin() {
         let groups = [("g1", "group-c2")];
@@ -10548,6 +10553,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves StateFile "whether a home should run is derived at save time from its model, so it stays true through a save or reset restart and a start still queued"
     #[test]
     fn a_browser_that_wants_to_run_is_persisted_as_open() {
         let mut tokens = TokenSource::new();
@@ -10570,6 +10576,7 @@ mod tests {
         assert!(!browser_open_desired(None, false));
     }
 
+    // sdlint: proves StateFile "whether a home should run is derived at save time from its model, so it stays true through a save or reset restart and a start still queued"
     #[test]
     fn group_queued_for_restore_is_persisted_as_open() {
         // The regression: a save inside the sequential restore window must
@@ -10589,6 +10596,7 @@ mod tests {
         assert!(start_failure_shown(false, &mut shown));
     }
 
+    // sdlint: proves BrowserRunner "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"
     #[test]
     fn a_restore_batch_shows_its_first_failed_start_only() {
         let mut shown = false;
@@ -10610,6 +10618,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserRunner "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"
     #[test]
     fn a_queued_start_the_user_asked_for_always_reports_its_failure() {
         // Alt-2: focus follows as on the direct path, if the group is still
@@ -10668,6 +10677,7 @@ mod tests {
         assert!(start_failure_shown(true, &mut shown));
     }
 
+    // sdlint: proves BrowserRunner "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"
     #[test]
     fn dialog_notices_of_a_restore_batch_are_held_for_one_dialog() {
         let mut held = Vec::new();
@@ -10682,6 +10692,8 @@ mod tests {
         assert_eq!(held_dialog(&mut held), None);
     }
 
+    // sdlint: proves the_lifecycle_fence
+    // sdlint: proves BrowserRunner "the executor decides nothing: one exhaustive match hands each effect to its exec helper"
     #[test]
     fn the_effect_executor_keeps_the_lifecycle_rules() {
         assert_eq!(
@@ -10705,12 +10717,14 @@ mod tests {
         assert!(!settled_area(false, false, false, true));
     }
 
+    // sdlint: proves PaneSelection "an area visible with nothing in the host stays so only while its home or selected browser wants to run or a start for it is queued; settling only ever hides"
     #[test]
     fn an_empty_area_without_a_page_coming_is_hidden() {
         // A failed start, or a close or a failed restart during a save.
         assert!(!settled_area(true, false, false, false));
     }
 
+    // sdlint: proves PaneSelection "an area visible with nothing in the host stays so only while its home or selected browser wants to run or a start for it is queued; settling only ever hides"
     #[test]
     fn a_group_waits_for_a_page_of_its_home_or_its_selected_browser() {
         let running = |uuid: &str| uuid == "up";
@@ -10728,6 +10742,7 @@ mod tests {
         assert!(!area_wants_running(None, None, running));
     }
 
+    // sdlint: proves PaneHost "a page removed while its browser still wants to run keeps its strip position and comes back there; the slot is given up when the browser is gone, doomed, or settles stopped"
     #[test]
     fn a_page_goes_back_to_its_restart_slot_within_the_strip() {
         // No slot: appended.
@@ -10753,6 +10768,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StartupMaintenance "orphans are reaped, the migration and the sweep run before any spawn; a start asked for earlier is queued until maintenance is done"
     #[test]
     fn a_spawn_before_maintenance_joins_the_restore_queue_at_the_end() {
         use PendingStart::*;
@@ -10778,6 +10794,7 @@ mod tests {
         assert_eq!(pending, vec![Home(3), Home(1)]);
     }
 
+    // sdlint: proves BrowserMenus "the tab menu acts on the clicked tab's browser, not on the active group's"
     #[test]
     fn browser_menu_entries_map_to_their_messages() {
         let msg = |entry| browser_menu_msg(entry, "u".to_string());
@@ -10821,6 +10838,7 @@ mod tests {
         assert_eq!(header_browser_parts(false, false), (false, false));
     }
 
+    // sdlint: proves BrowserActions "a start asked before start-up maintenance is queued once and runs when it is done; hiding the area cancels every queued start that serves the group"
     #[test]
     fn a_start_already_queued_is_not_queued_twice() {
         use PendingStart::*;
@@ -10926,6 +10944,7 @@ mod tests {
         assert_eq!(groups[1].browser.as_deref(), Some("b2"));
     }
 
+    // sdlint: proves BrowserActions "a start asked before start-up maintenance is queued once and runs when it is done; hiding the area cancels every queued start that serves the group"
     #[test]
     fn cancelling_queued_spawns_takes_the_matching_starts_out_of_the_queue() {
         use PendingStart::*;

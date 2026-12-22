@@ -23,6 +23,7 @@ component HomeLinks
     at "src/app.rs#App::browser_run"
   promises "a group rename renames no browser"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#naming-pure-srcbrowsersrs"
+    at "src/browsers.rs#BrowserModel::on_rename"
   promises restart_keeps(home_link)
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#disk-layout-and-metajson"
     at "src/state.rs#SavedGroup::browser"
@@ -33,19 +34,21 @@ component EndpointFanOut
   for      "an agent in any group finds its home browser's endpoint in KABELSALAT_CDP, and never a stale one"
   see      SB-AGENTS, SBT-D5
   needs    browser_record, home_link, group_list, effect_dispatch
-  at "src/app.rs#App::exec_publish_endpoint", "src/app.rs#App::exec_unpublish_endpoint", "src/state.rs#home_groups"
+  at "src/app.rs#App::exec_publish_endpoint", "src/app.rs#App::exec_unpublish_endpoint", "src/app.rs#App::endpoint_groups", "src/state.rs#endpoint_groups"
 
   decides  cdp_env  from browser_record, home_link, group_list, effect_dispatch
 
-  promises "a browser's endpoint is set in every group whose home it is when it is ready, and unset in all of them when it stops"
+  promises "a browser's endpoint is set in every local group whose home it is when it is ready, and unset in all of them when it stops"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#cdp-env-fan-out"
-    at "src/state.rs#home_groups", "src/app.rs#App::exec_publish_endpoint"
+    at "src/state.rs#endpoint_groups", "src/app.rs#App::exec_publish_endpoint", "src/app.rs#App::exec_unpublish_endpoint"
   promises "when a group's home changes, its environment is set from the new home's endpoint or unset"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#cdp-env-fan-out"
   promises "a remote group keeps a local home but never gets KABELSALAT_CDP"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#cdp-env-fan-out"
+    at "src/state.rs#endpoint_groups", "src/app.rs#App::cdp_env_set", "src/app.rs#App::session_env_refresh"
   promises "the endpoint stays the same across a save or reset restart within a session"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#stable-cdp-port"
+    at "src/browsers.rs#spawn_effect", "src/browsers.rs#BrowserModel::on_cdp_ready"
 
   unsaid   tmux set-environment reaching only processes started later, the WebSocket path that changes on every launch
 

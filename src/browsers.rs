@@ -312,6 +312,7 @@ pub fn leftover(name: &str) -> Option<Leftover> {
     })
 }
 
+// sdlint: implements StartupMaintenance
 /// The start-up sweep over `scan`. Every `.trash-*` entry of both roots is
 /// removed, an empty browser directory (or one holding nothing but a
 /// `write_meta` temp file) and the old root are `rmdir`ed. A browser whose
@@ -692,6 +693,7 @@ pub struct Identity {
     pub port: Option<u16>,
 }
 
+// sdlint: implements BrowserLifecycle
 /// The only owner of one browser's runtime state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BrowserModel {
@@ -2224,6 +2226,7 @@ fn copy_dirs(op: CopyOp) -> (&'static str, &'static str) {
     }
 }
 
+// sdlint: implements BrowserDirectory
 /// Save baseline / reset inside `browser_dir`, with Chromium stopped:
 /// [`copy_profile`] the source to `<target>.tmp` and sync it to disk, rename
 /// the old target to `<target>.old`, the `.tmp` to the target, sync the
@@ -2440,6 +2443,7 @@ pub enum HomeChoice {
     Create(String),
 }
 
+// sdlint: implements HomeLinks
 /// The home of group `group_name`: the first persistent, non-doomed browser
 /// of `browsers` named exactly [`name_base`]`(group_name)`, running or not;
 /// else a new browser named [`auto_name`] of that base among all names. An
@@ -2497,6 +2501,7 @@ pub struct StartSection {
     pub entries: Vec<StartEntry>,
 }
 
+// sdlint: implements BrowserMenus
 /// Stopped persistent browsers in sections by origin group, in sidebar
 /// order (`groups` = `(uuid, name)`), then "No group" (origin `None` or not
 /// a current group). A group is labelled by its name, "Unnamed group" if
@@ -2733,6 +2738,7 @@ mod tests {
         format!("fn outside() {{}}\n{BEGIN}\n{body}\n{END}\nfn after() {{}}\n")
     }
 
+    // sdlint: proves the_lifecycle_fence
     #[test]
     fn this_file_keeps_the_lifecycle_rules() {
         assert_eq!(lifecycle_violations(include_str!("browsers.rs")), Ok(()));
@@ -2895,6 +2901,7 @@ mod tests {
         assert_ne!(a, c);
     }
 
+    // sdlint: proves ProcessLayer "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"
     #[test]
     fn lock_owner_other_host() {
         let root = proc_with("dead2", 42, &["chromium", "--user-data-dir=/p/a"]);
@@ -2909,6 +2916,7 @@ mod tests {
         assert_eq!(lock_owner("me-42", "me", &root, &[p]), None);
     }
 
+    // sdlint: proves ProcessLayer "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"
     #[test]
     fn lock_owner_live_pid_other_profile() {
         let root = proc_with("other", 42, &["chromium", "--user-data-dir=/p/b"]);
@@ -2959,6 +2967,7 @@ mod tests {
         assert_eq!(spawn_gate(true), SpawnGate::Now);
     }
 
+    // sdlint: proves StartupMaintenance "orphans are reaped, the migration and the sweep run before any spawn; a start asked for earlier is queued until maintenance is done"
     #[test]
     fn spawn_gate_not_done_queues() {
         assert_eq!(spawn_gate(false), SpawnGate::Queue);
@@ -3010,6 +3019,7 @@ mod tests {
         assert_eq!(read_meta(&dir), MetaRead::Ok(m));
     }
 
+    // sdlint: proves BrowserDirectory "meta.json is written atomically, with the directory created 0700, before profile/ exists; unknown fields are ignored on read and a meta this version did not create is never rewritten"
     #[test]
     fn meta_with_unknown_field_is_accepted() {
         let dir = temp_dir("meta-unknown-field");
@@ -3141,6 +3151,7 @@ mod tests {
         assert!(matches!(read_meta(&dir), MetaRead::Unreadable(_)));
     }
 
+    // sdlint: proves BrowserDirectory "meta.json is written atomically, with the directory created 0700, before profile/ exists; unknown fields are ignored on read and a meta this version did not create is never rewritten"
     #[cfg(unix)]
     #[test]
     fn write_meta_creates_dir_0700_and_leaves_no_temp_file() {
@@ -3371,6 +3382,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves StartupMaintenance "the sweep reads each directory's meta, never state.json: it removes trash, copy temporaries and the directories of ephemeral browsers, puts a lone .old back, and leaves unknown and unreadable metas wholly alone"
     #[test]
     fn sweep_renames_an_old_target_back_and_the_old_version_wins() {
         assert_eq!(
@@ -3423,6 +3435,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StartupMaintenance "the sweep reads each directory's meta, never state.json: it removes trash, copy temporaries and the directories of ephemeral browsers, puts a lone .old back, and leaves unknown and unreadable metas wholly alone"
     #[test]
     fn sweep_removes_an_ephemeral_browser_instead_of_its_leftovers() {
         assert_eq!(
@@ -3437,6 +3450,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StartupMaintenance "the sweep reads each directory's meta, never state.json: it removes trash, copy temporaries and the directories of ephemeral browsers, puts a lone .old back, and leaves unknown and unreadable metas wholly alone"
     #[test]
     fn sweep_leaves_unknown_and_unreadable_metas_alone_even_with_tmp() {
         for meta in [
@@ -3601,6 +3615,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StartupMaintenance "the migration writes every meta first, then the links in one state write, then the renames; a crash or failure at any point is finished by the next start, and nothing is deleted"
     #[test]
     fn migration_replay_after_state_write_only_renames() {
         let groups = [group("g1", "work", Some("n0"))];
@@ -3709,6 +3724,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StartupMaintenance "a link to a missing, unreadable or model-less browser is cleared; links shared by several groups are kept; nothing is deleted for a link"
     #[test]
     fn links_to_a_missing_directory_are_cleared() {
         let groups = [group("g1", "a", Some("gone")), group("g2", "b", None)];
@@ -3786,6 +3802,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StartupMaintenance "a link to a missing, unreadable or model-less browser is cleared; links shared by several groups are kept; nothing is deleted for a link"
     #[test]
     fn a_browser_linked_by_two_groups_stays_linked_by_both() {
         // Several groups may share a home; only a link to a missing browser
@@ -3842,6 +3859,8 @@ mod tests {
         );
     }
 
+    // sdlint: proves meta_is_the_browsers_truth
+    // sdlint: proves StartupMaintenance "unknown persistence kinds and unreadable metas are reported together in one notice and get no model"
     #[test]
     fn startup_models_loads_exactly_the_browsers_links_may_keep() {
         let p = |uuid: &str, persistence| {
@@ -3988,6 +4007,7 @@ mod tests {
         })
     }
 
+    // sdlint: proves BrowserDirectory "Delete completely of a browser still owed its migration rename also removes the owed old directory, whether it finishes at once or at exit, and keeps it while the browser directory itself could not be moved aside"
     #[test]
     fn delete_completely_also_removes_an_old_directory_still_owed_its_rename() {
         let meta = migrated_meta("g", None);
@@ -4024,6 +4044,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserDirectory "a directory is removed by a rename to trash first and a delete on a worker thread; a persistent browser whose directory could not be moved aside is reported with its path"
     #[test]
     fn a_persistent_browser_that_could_not_be_deleted_is_reported_with_its_directory() {
         let dir = Path::new("/s/browser-profiles/b1");
@@ -4235,6 +4256,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserLifecycle "a browser without an endpoint 10 s after its start is stopped with a notice and forgets its port; otherwise every spawn carries the session's port and the pinned binary"
     #[test]
     fn start_on_a_stopped_browser_spawns_with_a_new_token_its_port_and_binary() {
         let model = p_model(pinned(), Baseline::Saved, PersistentLife::Stopped);
@@ -4425,6 +4447,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserLifecycle "a browser without an endpoint 10 s after its start is stopped with a notice and forgets its port; otherwise every spawn carries the session's port and the pinned binary"
     #[test]
     fn cdp_timeout_stops_the_browser_and_forgets_the_port() {
         let effects = vec![
@@ -4532,6 +4555,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserLifecycle "an ephemeral browser has no stopped state and never copies; stopping one ends it and removes its directory"
     #[test]
     fn an_ephemeral_browser_is_removed_once_stopped() {
         let model = e_model(identity(), EphemeralLife::Stopping { token: T });
@@ -4573,6 +4597,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves EndpointFanOut "the endpoint stays the same across a save or reset restart within a session"
     #[test]
     fn a_save_records_the_baseline_and_restarts() {
         let model = p_model(
@@ -4593,6 +4618,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserLifecycle "a copy runs only after a clean stop, never on an ephemeral browser, and never a reset without a saved baseline; the baseline changes only to saved, only by a successful save"
     #[test]
     fn a_failed_first_save_leaves_a_persistent_browser_without_baseline() {
         let notice = Effect::Notice(Notice::CopyFailed {
@@ -4657,6 +4683,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserLifecycle "an ephemeral browser has no stopped state and never copies; stopping one ends it and removes its directory"
     #[test]
     fn close_on_a_ready_ephemeral_browser_disposes_it() {
         let (model, effects) = run(e_model(pinned(), e_ready()), Event::Close);
@@ -4720,6 +4747,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserLifecycle "Save baseline turns an ephemeral browser persistent before its stop and copy, keeping uuid, port, binary and token, with the meta written first; a persistent browser never becomes ephemeral"
     #[test]
     fn save_baseline_makes_an_ephemeral_browser_persistent_before_the_copy() {
         let then = copy_then(CopyOp::SaveBaseline, AfterCopy::Restart);
@@ -4930,6 +4958,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserLifecycle "Rename changes only the name and writes the meta, and does nothing in a doomed state"
     #[test]
     fn rename_on_a_ready_browser_writes_the_meta() {
         assert_eq!(
@@ -4954,6 +4983,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserLifecycle "Rename changes only the name and writes the meta, and does nothing in a doomed state"
     #[test]
     fn rename_on_a_doomed_browser_is_ignored() {
         for model in [
@@ -4979,6 +5009,7 @@ mod tests {
         assert_eq!(run(model.clone(), event), (Some(model), vec![]));
     }
 
+    // sdlint: proves BrowserLifecycle "OriginRemoved with keep only clears the origin and writes the meta; without keep it closes a persistent browser and deletes an ephemeral one; afterwards the origin is none or the browser is gone or doomed"
     #[test]
     fn origin_removed_kept_leaves_a_ready_ephemeral_browser_running_without_origin() {
         assert_eq!(
@@ -5013,6 +5044,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserLifecycle "OriginRemoved with keep only clears the origin and writes the meta; without keep it closes a persistent browser and deletes an ephemeral one; afterwards the origin is none or the browser is gone or doomed"
     #[test]
     fn origin_removed_not_kept_is_phase_three() {
         // Phase 3's `OriginRemoved`: a running persistent browser is
@@ -6014,6 +6046,7 @@ mod tests {
             .collect()
     }
 
+    // sdlint: proves BrowserRunner "a failed meta write is a toast and is retried, except for a browser that is gone or doomed"
     #[test]
     fn a_failed_meta_write_is_retried_only_for_a_browser_that_stays() {
         assert_eq!(meta_to_retry(None), None);
@@ -6055,6 +6088,8 @@ mod tests {
         }
     }
 
+    // sdlint: proves no_automatic_deletion
+    // sdlint: proves ShutdownPath "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"
     #[test]
     fn quit_removes_every_ephemeral_and_every_doomed_browser() {
         for (model, split) in every_state() {
@@ -6143,6 +6178,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserMenus "Update baseline, Reset and Delete completely ask for a confirmation; a first Save baseline and Close do not, also for another group's home"
     #[test]
     fn confirm_for_each_action_and_save_entry() {
         for save in [SaveEntry::Save, SaveEntry::Update, SaveEntry::Unavailable] {
@@ -6186,6 +6222,13 @@ mod tests {
         assert!(!body(false).contains("baseline"));
     }
 
+    // sdlint: proves no_automatic_deletion
+    // sdlint: proves HomeLinks "a group rename renames no browser"
+    // sdlint: proves BrowserLifecycle "every pair of state and event is stepped by a test against transition tables encoded apart from the code"
+    // sdlint: proves BrowserLifecycle "the directory is removed exactly when the model is gone, and of a persistent browser only on Delete completely or from a doomed state"
+    // sdlint: proves BrowserLifecycle "a doomed browser only ends: no event leads out of the doomed set and none spawns it; wants_running and doomed are never both true"
+    // sdlint: proves BrowserLifecycle "an event that carries a token other than the current incarnation's changes nothing and emits nothing"
+    // sdlint: proves BrowserLifecycle "a copy runs only after a clean stop, never on an ephemeral browser, and never a reset without a saved baseline; the baseline changes only to saved, only by a successful save"
     #[test]
     fn step_follows_the_transition_tables_for_every_state_and_event() {
         let identities = [
@@ -6320,6 +6363,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves BrowserDirectory "the copy follows no symlink, skips Chromium's lock files and regenerable caches, keeps file modes and creates directories 0700"
     #[cfg(unix)]
     #[test]
     fn copy_profile_skips_locks_and_caches_keeps_modes_and_never_follows_links() {
@@ -6420,6 +6464,7 @@ mod tests {
         assert_eq!(read(&dir, "profile/f"), "p");
     }
 
+    // sdlint: proves BrowserDirectory "save and reset copy into a .tmp, sync it, rename the old target to .old, put the copy in place and only then delete .old; on failure the previous target is untouched"
     #[test]
     fn update_replaces_the_baseline() {
         let dir = browser_with("swap-update", "p", Some("b"));
@@ -6430,6 +6475,7 @@ mod tests {
         assert_eq!(read(&dir, "baseline/f"), "p");
     }
 
+    // sdlint: proves BrowserDirectory "save and reset copy into a .tmp, sync it, rename the old target to .old, put the copy in place and only then delete .old; on failure the previous target is untouched"
     #[test]
     fn reset_replaces_the_profile() {
         let dir = browser_with("swap-reset", "p", Some("b"));
@@ -6502,6 +6548,7 @@ mod tests {
         assert_eq!(read(&dir, "profile.old/f"), "the only real copy");
     }
 
+    // sdlint: proves BrowserDirectory "save and reset copy into a .tmp, sync it, rename the old target to .old, put the copy in place and only then delete .old; on failure the previous target is untouched"
     #[test]
     fn a_failing_swap_rename_puts_the_old_target_back() {
         let dir = browser_with("swap-rollback", "p", Some("b"));
@@ -6538,6 +6585,7 @@ mod tests {
         assert_eq!(read(&dir, "baseline.old/f"), "b");
     }
 
+    // sdlint: proves ShutdownPath "a copy running at exit is abandoned; its browser is persistent by then and kept, and either the old or the new version of its target is intact"
     /// A copy abandoned at exit (its worker thread dies with the process)
     /// stops between two of its steps. Whichever rename it stops before,
     /// the target holds the old or the new version, or is missing while
@@ -6844,6 +6892,7 @@ mod tests {
 
     // --- fix round 1: findings 9-12 ----------------------------------------
 
+    // sdlint: proves BrowserRunner "an ephemeral browser turning persistent has its meta on disk before the new model is installed, or the step is undone and the user told"
     #[test]
     fn turning_ephemeral_into_persistent_needs_its_meta_on_disk_first() {
         let ephemeral = persistent_meta("u1", Some(PersistenceMeta::Ephemeral));
@@ -6920,6 +6969,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserRunner "an ephemeral browser turning persistent has its meta on disk before the new model is installed, or the step is undone and the user told"
     #[test]
     fn a_browser_turning_persistent_is_put_back_when_its_meta_cannot_be_written() {
         let before = e_model(identity(), e_ready());
@@ -6995,6 +7045,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserMenus "Save, Reset and Delete, New browser and Start are held until start-up maintenance is done; Rename is not"
     #[test]
     fn save_reset_and_delete_wait_for_start_up_maintenance() {
         let full = Menu {
@@ -7142,6 +7193,7 @@ mod tests {
 
     // --- phase 4: naming, home choice, start menu --------------------------
 
+    // sdlint: proves BrowserMenus "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"
     #[test]
     fn check_name_accepts_a_valid_name_trimmed() {
         assert_eq!(check_name("  web  ", &[]), Ok("web".to_string()));
@@ -7154,18 +7206,21 @@ mod tests {
         assert_eq!(check_name(" \t ", &[]), Err(NameError::Empty));
     }
 
+    // sdlint: proves BrowserMenus "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"
     #[test]
     fn check_name_rejects_control_characters() {
         assert_eq!(check_name("a\tb", &[]), Err(NameError::ControlChar));
         assert_eq!(check_name("a\nb", &[]), Err(NameError::ControlChar));
     }
 
+    // sdlint: proves BrowserMenus "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"
     #[test]
     fn check_name_rejects_a_leading_dash() {
         assert_eq!(check_name("-web", &[]), Err(NameError::LeadingDash));
         assert_eq!(check_name("  --web", &[]), Err(NameError::LeadingDash));
     }
 
+    // sdlint: proves BrowserMenus "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"
     #[test]
     fn check_name_rejects_a_reserved_name() {
         assert_eq!(check_name("list", &[]), Err(NameError::Reserved));
@@ -7173,6 +7228,7 @@ mod tests {
         assert_eq!(RESERVED_NAMES, ["list"]);
     }
 
+    // sdlint: proves BrowserMenus "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"
     #[test]
     fn check_name_rejects_a_taken_name_exactly() {
         assert_eq!(check_name("web", &["web"]), Err(NameError::Taken));
@@ -7236,6 +7292,7 @@ mod tests {
         assert_eq!(display_name("", "abc"), "browser abc");
     }
 
+    // sdlint: proves PaneHost "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"
     #[test]
     fn tab_title_marks_the_home() {
         let uuid = "0123456789abcdef";
@@ -7284,6 +7341,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
     #[test]
     fn home_choice_adopts_a_persistent_browser_of_the_exact_name() {
         // `HomeCandidate` does not say whether a browser runs: a stopped
@@ -7299,6 +7357,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
     #[test]
     fn home_choice_ignores_an_ephemeral_browser_of_the_name() {
         let browsers = [candidate("a", "web", false, false)];
@@ -7317,6 +7376,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
     #[test]
     fn home_choice_without_a_match_creates_an_auto_name() {
         let browsers = [candidate("a", "other", true, false)];
@@ -7336,6 +7396,7 @@ mod tests {
         assert_eq!(home_choice("web", &browsers), HomeChoice::Adopt("z".into()));
     }
 
+    // sdlint: proves HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
     #[test]
     fn home_choice_for_an_unnamed_group_never_adopts() {
         // A new group has an empty name: adopting the persistent `browser`
@@ -7397,6 +7458,7 @@ mod tests {
             .collect()
     }
 
+    // sdlint: proves BrowserMenus "the start menu lists stopped persistent browsers by origin group in sidebar order, then No group, by name then uuid; New browser comes first; the header popover carries the same menu"
     #[test]
     fn start_menu_has_sections_in_group_order_then_no_group() {
         let groups = groups_of(&[("g2", "second"), ("g1", "first")]);
@@ -7425,6 +7487,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserMenus "the start menu lists stopped persistent browsers by origin group in sidebar order, then No group, by name then uuid; New browser comes first; the header popover carries the same menu"
     #[test]
     fn start_menu_sorts_a_section_by_name_then_uuid() {
         let groups = groups_of(&[("g1", "first")]);
@@ -7521,6 +7584,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserCli "the snapshot holds every browser with a model, doomed ones included, in strip order, then stopped ones in start-menu order, then the rest; it is republished after every browser change"
     #[test]
     fn cli_browsers_maps_each_run_state() {
         use crate::cli::BrowserRun;
@@ -7560,6 +7624,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserCli "the snapshot holds every browser with a model, doomed ones included, in strip order, then stopped ones in start-menu order, then the rest; it is republished after every browser change"
     #[test]
     fn cli_browsers_lists_the_strip_then_the_start_menu_then_the_rest() {
         let models = models_of(vec![

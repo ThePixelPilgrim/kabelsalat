@@ -238,6 +238,7 @@ pub fn normalize_default_url(input: &str) -> Result<Option<String>, DefaultUrlEr
     Ok(Some(format!("{scheme}://{rest}")))
 }
 
+// sdlint: implements ProcessLayer
 /// A live browser: the pane widget, the Chromium process, and its profile dir.
 ///
 /// The only way to stop one is [`Browser::into_parts`], whose parts go to
@@ -1847,6 +1848,7 @@ mod tests {
         assert_eq!(trash_path(Path::new("/")), None);
     }
 
+    // sdlint: proves BrowserDirectory "a directory is removed by a rename to trash first and a delete on a worker thread; a persistent browser whose directory could not be moved aside is reported with its path"
     #[test]
     fn background_removal_frees_the_path_immediately() {
         let dir = tmp_dir("bg-remove");
@@ -1873,6 +1875,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ProcessLayer "a stop sends SIGTERM to Chromium's process group, waits up to 3 s for the leader, then SIGKILLs the group"
     #[cfg(unix)]
     #[test]
     fn terminate_child_ends_a_well_behaved_child_gracefully() {
@@ -1896,6 +1899,7 @@ mod tests {
         assert!(child.try_wait().is_ok());
     }
 
+    // sdlint: proves ProcessLayer "a stop sends SIGTERM to Chromium's process group, waits up to 3 s for the leader, then SIGKILLs the group"
     #[cfg(unix)]
     #[test]
     fn terminate_child_escalates_when_sigterm_is_ignored() {
@@ -1960,6 +1964,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves BrowserDirectory "a directory is removed by a rename to trash first and a delete on a worker thread; a persistent browser whose directory could not be moved aside is reported with its path"
     #[cfg(unix)]
     #[test]
     fn a_profile_that_cannot_be_moved_aside_is_never_deleted() {
@@ -2329,6 +2334,7 @@ mod tests {
         )
     }
 
+    // sdlint: proves ProcessLayer "a pid leaves the registry only after its child was reaped, so a pid in it cannot have been reused"
     #[test]
     fn live_pids_insert_remove_snapshot() {
         let pids = LivePids::default();
@@ -2358,6 +2364,8 @@ mod tests {
         assert_eq!(pids.snapshot(), vec![3]);
     }
 
+    // sdlint: proves ProcessLayer "a pid leaves the registry only after its child was reaped, so a pid in it cannot have been reused"
+    // sdlint: proves ProcessLayer "a stop the user or a prune asks for runs on a worker thread; if no thread can be spawned the group is killed and reaped at once, never waited for"
     #[cfg(unix)]
     #[test]
     fn stop_in_background_reaps_a_well_behaved_child_and_calls_done() {
@@ -2403,6 +2411,7 @@ mod tests {
         assert!(pids.is_empty());
     }
 
+    // sdlint: proves ProcessLayer "a stop the user or a prune asks for runs on a worker thread; if no thread can be spawned the group is killed and reaped at once, never waited for"
     #[cfg(unix)]
     #[test]
     fn stop_without_thread_kills_reaps_and_calls_done_at_once() {
@@ -2425,6 +2434,7 @@ mod tests {
         assert!(!Path::new(&format!("/proc/{pid}")).exists(), "not reaped");
     }
 
+    // sdlint: proves ProcessLayer "a Browser dropped without being taken apart kills its group without waiting, deletes nothing and says so on stderr"
     #[cfg(unix)]
     #[test]
     fn kill_now_does_not_wait_on_a_stubborn_child_and_empties_the_registry() {
@@ -2521,6 +2531,7 @@ mod tests {
         assert!(pids.is_empty());
     }
 
+    // sdlint: proves ShutdownPath "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"
     #[cfg(unix)]
     #[test]
     fn stop_all_at_exit_shares_one_deadline_between_own_and_worker_held_children() {
@@ -2584,6 +2595,7 @@ mod tests {
         profile
     }
 
+    // sdlint: proves ProcessLayer "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"
     #[cfg(unix)]
     #[test]
     fn reap_orphans_ends_the_owner_of_a_profile() {
@@ -2627,6 +2639,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ProcessLayer "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"
     #[cfg(unix)]
     #[test]
     fn reap_orphans_leaves_a_process_with_another_profile_alone() {
@@ -3125,6 +3138,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves StartupMaintenance "an ephemeral directory is removed only after its executor re-read the meta and found it ephemeral and naming that directory"
     #[test]
     fn run_sweep_never_removes_a_browser_whose_meta_names_another_uuid() {
         let dir = tmp_dir("run-sweep-ephemeral-other-uuid");
@@ -3140,6 +3154,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves meta_is_the_browsers_truth
+    // sdlint: proves no_automatic_deletion
+    // sdlint: proves StartupMaintenance "an ephemeral directory is removed only after its executor re-read the meta and found it ephemeral and naming that directory"
     #[test]
     fn run_sweep_never_removes_a_browser_whose_meta_is_not_ephemeral() {
         let dir = tmp_dir("run-sweep-not-ephemeral");
@@ -3220,6 +3237,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves ProcessLayer "the pinned binary is used when it is on PATH, else the first candidate, and the name used is reported"
     #[cfg(unix)]
     #[test]
     fn resolve_pinned_uses_the_pinned_candidate_when_present() {
@@ -3234,6 +3252,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ProcessLayer "the pinned binary is used when it is on PATH, else the first candidate, and the name used is reported"
     #[cfg(unix)]
     #[test]
     fn resolve_pinned_falls_back_to_the_first_candidate_when_absent() {
@@ -3303,6 +3322,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserDirectory "Delete completely of a browser still owed its migration rename also removes the owed old directory, whether it finishes at once or at exit, and keeps it while the browser directory itself could not be moved aside"
     #[test]
     fn remove_all_at_exit_also_removes_the_owed_old_directory() {
         let dir = tmp_dir("exit-owed-old");
@@ -3338,6 +3358,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves BrowserDirectory "Delete completely of a browser still owed its migration rename also removes the owed old directory, whether it finishes at once or at exit, and keeps it while the browser directory itself could not be moved aside"
     #[cfg(unix)]
     #[test]
     fn remove_all_at_exit_keeps_the_owed_old_directory_while_the_browser_directory_stays() {
@@ -3384,6 +3405,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ShutdownPath "the exit takes at most 5 s in all, the stop grace included; what it could not delete is left as trash for the next start's sweep"
     #[test]
     fn remove_all_at_exit_stops_waiting_at_the_deadline_and_leaves_the_rest_as_trash() {
         let dir = tmp_dir("exit-deadline");
@@ -3445,6 +3467,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ShutdownPath "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"
     #[test]
     fn remove_all_at_exit_renames_every_directory_before_any_deletion() {
         let dir = tmp_dir("exit-order");
@@ -3527,6 +3550,7 @@ mod tests {
         ]
     }
 
+    // sdlint: proves StartupMaintenance "the migration writes every meta first, then the links in one state write, then the renames; a crash or failure at any point is finished by the next start, and nothing is deleted"
     #[test]
     fn run_migration_writes_metas_then_links_once_then_renames() {
         let dir = tmp_dir("migrate");
@@ -3555,6 +3579,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves StartupMaintenance "the migration writes every meta first, then the links in one state write, then the renames; a crash or failure at any point is finished by the next start, and nothing is deleted"
     #[test]
     fn run_migration_renames_nothing_when_the_state_write_fails() {
         let dir = tmp_dir("migrate-write-fails");
@@ -3712,6 +3737,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ProcessLayer "a start before the browser's profile is in place first puts a set-aside profile.old back, or retries an owed migration rename; if that fails the browser is not started and nothing is deleted"
     #[cfg(unix)]
     #[test]
     fn spawn_existing_does_not_spawn_when_the_owed_rename_fails() {
@@ -3741,6 +3767,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ProcessLayer "a start before the browser's profile is in place first puts a set-aside profile.old back, or retries an owed migration rename; if that fails the browser is not started and nothing is deleted"
     #[test]
     fn spawn_existing_renames_a_set_aside_profile_back_before_spawning() {
         let dir = tmp_dir("spawn-restore-old");
@@ -3784,6 +3811,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves ProcessLayer "a start before the browser's profile is in place first puts a set-aside profile.old back, or retries an owed migration rename; if that fails the browser is not started and nothing is deleted"
     #[test]
     fn spawn_existing_does_not_spawn_when_restoring_profile_old_fails() {
         let dir = tmp_dir("spawn-restore-old-fails");

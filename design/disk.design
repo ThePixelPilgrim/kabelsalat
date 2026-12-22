@@ -83,6 +83,7 @@ component ShutdownPath
     at "src/browser.rs#EXIT_BUDGET"
   promises "a copy running at exit is abandoned; its browser is persistent by then and kept, and either the old or the new version of its target is intact"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#exit-path-quit"
+    at "src/browsers.rs#swap_copy_by"
   promises "a restart for a new binary is the ordinary shutdown followed by an exec in place, so browsers come back as after any exit"
     see "../README.md#restart-after-an-update"
     at "src/restart.rs#exec_if_requested"

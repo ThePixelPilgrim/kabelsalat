@@ -268,6 +268,7 @@ pub struct PendingKill {
     pub uuid: String,
 }
 
+// sdlint: implements StateFile
 /// The whole persisted presentation model.
 ///
 /// `PartialEq` only, not `Eq`: `SavedGroup::browser_split` is a float.
@@ -773,6 +774,7 @@ impl PaneKind {
     }
 }
 
+// sdlint: implements PaneSelection
 /// The page a group shows: its selection if open, else its home if open,
 /// else the first page; `None` for an empty host. Pure.
 pub fn resolve_selection(
@@ -966,6 +968,7 @@ pub fn home_groups(homes: &[(usize, Option<&str>)], uuid: &str) -> Vec<usize> {
         .collect()
 }
 
+// sdlint: implements EndpointFanOut
 /// The groups, by id, whose terminals get browser `uuid`'s CDP endpoint:
 /// its home groups that are local. A remote group may keep a local home
 /// browser, but its sessions live on another host and never get
@@ -1636,6 +1639,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves StateFile "the state file is written atomically and a corrupt or missing one loads as defaults, which costs no browser"
     #[test]
     fn save_then_load_roundtrip() {
         let dir = tmp_dir("roundtrip");
@@ -1666,6 +1670,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    // sdlint: proves StateFile "the state file is written atomically and a corrupt or missing one loads as defaults, which costs no browser"
     #[test]
     fn load_corrupt_file_renames_aside_and_yields_default() {
         let dir = tmp_dir("corrupt");
@@ -2399,6 +2404,7 @@ mod tests {
         assert_eq!(PaneKind::from_widget_name("pane-android:x"), None);
     }
 
+    // sdlint: proves PaneSelection "a group shows its selection while that page is open, else its home's page, else the first page"
     #[test]
     fn a_group_shows_its_open_selection_else_its_open_home_else_the_first_page() {
         let pages = [PaneKind::Android, browser("a"), browser("h")];
@@ -2435,6 +2441,8 @@ mod tests {
         assert_eq!(resolve_selection(None, None, &[]), None);
     }
 
+    // sdlint: proves a_cli_start_steals_nothing
+    // sdlint: proves PaneSelection "an interactive open selects the page in the acting group; a quiet open sets the selection only of the browser's home groups, or Android's owner, that had none; no other group's selection or area changes"
     #[test]
     fn an_interactive_open_selects_the_page_and_a_quiet_one_keeps_the_selection() {
         let opened = browser("new");
@@ -2456,6 +2464,7 @@ mod tests {
         assert_eq!(selection_after_open(None, &opened, false), Some(opened));
     }
 
+    // sdlint: proves PaneSelection "closing a page drops it from every group's selection, unless the page comes back for a save or reset restart"
     #[test]
     fn a_closed_page_drops_its_selection_unless_it_comes_back() {
         // The selected page closed: dropped.
@@ -2527,6 +2536,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves PaneSelection "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"
     #[test]
     fn alt_2_hides_a_visible_area_that_shows_a_page_or_a_queued_start() {
         for home in [
@@ -2547,6 +2557,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves PaneSelection "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"
     #[test]
     fn alt_2_otherwise_shows_the_home_by_what_the_home_is() {
         // Hidden area, and a visible but empty one with nothing queued: never
@@ -2605,6 +2616,8 @@ mod tests {
         assert_eq!(state.sidebar_width, None);
     }
 
+    // sdlint: proves StateFile "each group's selected pane is written as Android or a browser uuid; android_front is read from older files and no longer written"
+    // sdlint: proves PaneSelection restart_keeps(selected_pane)
     #[test]
     fn the_selection_and_the_sidebar_width_round_trip() {
         let mut state = SavedState::default();
@@ -2630,6 +2643,8 @@ mod tests {
         assert_eq!(back.sidebar_width, Some(310));
     }
 
+    // sdlint: proves StateFile "each group's selected pane is written as Android or a browser uuid; android_front is read from older files and no longer written"
+    // sdlint: proves PaneSelection "a saved selection is applied at start-up only when its page comes back with the restore, otherwise the group resolves to its home; a saved android_front without a selection reads as Android selected"
     #[test]
     fn a_0_9_0_android_front_is_read_as_android_selected_and_never_written() {
         let json = r#"{
@@ -2669,6 +2684,7 @@ mod tests {
         saved
     }
 
+    // sdlint: proves PaneSelection "a saved selection is applied at start-up only when its page comes back with the restore, otherwise the group resolves to its home; a saved android_front without a selection reads as Android selected"
     #[test]
     fn a_saved_browser_selection_applies_when_the_restore_starts_that_browser() {
         let browser = |uuid: &str| Some(PaneKind::Browser(uuid.into()));
@@ -2708,6 +2724,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves PaneSelection "a saved selection is applied at start-up only when its page comes back with the restore, otherwise the group resolves to its home; a saved android_front without a selection reads as Android selected"
     #[test]
     fn a_saved_android_selection_applies_only_to_the_group_android_comes_back_in() {
         let android = Some(PaneKind::Android);
@@ -2754,6 +2771,7 @@ mod tests {
         assert_eq!(sidebar_width_to_save(true, 0, Some(310)), Some(310));
     }
 
+    // sdlint: proves a_cli_start_steals_nothing
     #[test]
     fn a_quiet_open_shows_the_area_only_for_the_active_groups_first_pane() {
         assert!(quiet_open_visible(false, true, false));
@@ -2769,6 +2787,7 @@ mod tests {
 
     // --- shared browsers ---
 
+    // sdlint: proves EndpointFanOut "a browser's endpoint is set in every local group whose home it is when it is ready, and unset in all of them when it stops"
     #[test]
     fn home_groups_are_the_groups_whose_home_is_the_browser() {
         assert_eq!(home_groups(&[], "b"), Vec::<usize>::new());
@@ -2783,6 +2802,8 @@ mod tests {
         );
     }
 
+    // sdlint: proves EndpointFanOut "a remote group keeps a local home but never gets KABELSALAT_CDP"
+    // sdlint: proves EndpointFanOut "a browser's endpoint is set in every local group whose home it is when it is ready, and unset in all of them when it stops"
     #[test]
     fn a_remote_group_never_gets_its_home_browsers_endpoint() {
         assert_eq!(endpoint_groups(&[], "b"), Vec::<usize>::new());
@@ -2808,6 +2829,8 @@ mod tests {
         );
     }
 
+    // sdlint: proves no_group_owns_a_browser
+    // sdlint: proves BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"
     #[test]
     fn a_browser_is_in_use_elsewhere_as_a_home_or_a_selection() {
         let b = browser("b");
@@ -2826,6 +2849,8 @@ mod tests {
         assert!(!in_use_elsewhere("b", &[(None, Some(&PaneKind::Android))]));
     }
 
+    // sdlint: proves no_group_owns_a_browser
+    // sdlint: proves BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"
     #[test]
     fn a_prune_tells_every_browser_of_a_pruned_origin_whether_it_is_kept() {
         let b = browser("sel");
@@ -2860,6 +2885,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves PaneHost "a page removed while its browser still wants to run keeps its strip position and comes back there; the slot is given up when the browser is gone, doomed, or settles stopped"
     #[test]
     fn a_restart_is_given_up_once_the_browser_no_longer_wants_to_run_without_a_page() {
         // A save's or reset's restart under way: its slot and selections stay.
@@ -2900,6 +2926,7 @@ mod tests {
         ["p", "s", "q", "r"].contains(&uuid)
     }
 
+    // sdlint: proves StateFile "the restore starts each listed browser that has a model, in order, then each group's home that ran and is not covered, a shared home once; a file without the list restores the homes only"
     #[test]
     fn an_old_state_file_restores_the_open_homes_only() {
         use RestoreStart::*;
@@ -2909,6 +2936,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StateFile "the restore starts each listed browser that has a model, in order, then each group's home that ran and is not covered, a shared home once; a file without the list restores the homes only"
     #[test]
     fn the_open_browsers_restore_in_order_then_the_homes_they_do_not_cover() {
         use RestoreStart::*;
@@ -2929,6 +2957,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves StateFile "the restore starts each listed browser that has a model, in order, then each group's home that ran and is not covered, a shared home once; a file without the list restores the homes only"
     #[test]
     fn two_groups_with_one_open_home_start_it_once() {
         use RestoreStart::*;
@@ -3024,6 +3053,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
     #[test]
     fn a_queued_new_browser_serves_the_groups_that_selected_it() {
         let start = queued_new("n", "web");
@@ -3042,6 +3072,7 @@ mod tests {
         ));
     }
 
+    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
     #[test]
     fn a_queued_new_browser_is_not_among_the_open_browsers() {
         // It has no meta yet, and a non-home ephemeral browser is never
@@ -3053,6 +3084,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
     #[test]
     fn the_names_of_queued_new_browsers_are_taken() {
         let pending = [
@@ -3097,6 +3129,8 @@ mod tests {
         );
     }
 
+    // sdlint: proves StateFile "state.json holds no browser list of its own: per group only the home's uuid and whether it wants to run, globally the browsers that want to run in strip order"
+    // sdlint: proves PaneHost restart_keeps(browser_split)
     #[test]
     fn the_global_split_and_the_open_browsers_survive_save_and_load() {
         let dir = tmp_dir("global-split");
@@ -3129,6 +3163,7 @@ mod tests {
         assert_eq!(SavedState::default().open_browsers, None);
     }
 
+    // sdlint: proves PaneHost "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"
     #[test]
     fn an_origin_dot_is_a_filled_circle_in_its_colour() {
         let rgb = [0x1c, 0x71, 0xd8];
@@ -3184,6 +3219,8 @@ mod tests {
 
     // --- browser link ---
 
+    // sdlint: proves StateFile "state.json holds no browser list of its own: per group only the home's uuid and whether it wants to run, globally the browsers that want to run in strip order"
+    // sdlint: proves HomeLinks restart_keeps(home_link)
     #[test]
     fn browser_link_survives_save_and_load() {
         let dir = tmp_dir("browser-link");

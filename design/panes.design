@@ -87,5 +87,6 @@ component BrowserMenus
     at "src/browsers.rs#start_menu", "src/browsers.rs#start_entries"
   promises "the tab menu acts on the clicked tab's browser, not on the active group's"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#tab-menu-and-markers"
+    at "src/app.rs#browser_menu_msg", "src/app.rs#PaneHost::new"
 
   unsaid   the widgets of the popovers and dialogs, the labels' wording

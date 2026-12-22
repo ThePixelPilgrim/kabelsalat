@@ -37,5 +37,6 @@ component BrowserCli
     at "src/cli.rs#shell_quote"
   promises "no command of the CLI saves, resets, deletes or renames a browser"
     see "../docs/superpowers/specs/2026-12-02-shared-browsers-design.md#decisions-agreed-with-the-user-2026-12-02"
+    at "src/cli.rs#parse_browser", "src/cli.rs#Action"
 
   unsaid   the help text, the exit code without a window, the wording of each message
