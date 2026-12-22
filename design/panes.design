@@ -13,12 +13,9 @@ component PaneHost
   owns     browser_split  on user_command, saved_state
   decides  tab_strip  from host_pages, browser_record, home_link, group_list
 
-  promises "a page joins the host when its process starts, even while the browser is still starting, and leaves it when its process stops; it never leaves the one tab view"
+  promises "the host is the split's end child exactly while it has a page and the active area is visible"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#the-global-host"
-    at "src/app.rs#App::exec_spawn", "src/app.rs#App::remove_browser_page"
-  promises "the host is the end child of the split exactly while the active group's area is visible and the host has a page, and is never put into another parent"
-    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#the-global-host"
-    at "src/app.rs#App::sync_pane_host"
+    at "src/state.rs#host_step", "src/app.rs#App::sync_pane_host"
   promises "a page removed while its browser still wants to run keeps its strip position and comes back there; the slot is given up when the browser is gone, doomed, or settles stopped"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#selection-and-visibility-rules-pure-srcstaters"
     at "src/state.rs#restart_given_up", "src/app.rs#App::remove_browser_page"
@@ -29,7 +26,7 @@ component PaneHost
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#global-split"
     at "src/state.rs#saved_split"
 
-  unsaid   frame callbacks of unmapped pages, the screenshot of the shown page, the tab bar's widgets
+  unsaid   frame callbacks of unmapped pages, the screenshot of the shown page, the tab bar's widgets, the moments a page joins the host (at its spawn, before its endpoint) and leaves it (when its stop begins or its process exits) in exec_spawn, exec_stop and browser_died, the host widget having no parent but the split
 
 component PaneSelection
   for      "each group shows the page it chose, or its home, and the area appears and disappears only when the person or the group's own browser asks"

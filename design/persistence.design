@@ -32,7 +32,7 @@ component StateFile
     at "src/state.rs#SavedGroup::area_visible", "src/state.rs#SavedGroup::area_was_visible", "src/app.rs#App::save_state"
   promises "the split is written globally and into every group, so an older version keeps the width"
     see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#global-split"
-    at "src/state.rs#saved_split"
+    at "src/state.rs#SavedState::with_split", "src/state.rs#saved_split", "src/app.rs#App::save_state"
 
   unsaid   the fields of state.json that are not about browsers, the serde defaults of each field
 

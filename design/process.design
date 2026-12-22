@@ -18,12 +18,6 @@ component ProcessLayer
   promises "a stop the user or a prune asks for runs on a worker thread; if no thread can be spawned the group is killed and reaped at once, never waited for"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
     at "src/browser.rs#stop_in_background", "src/browser.rs#stop_without_thread"
-  promises "a stop deletes nothing; a browser's directory is removed only by its model's RemoveDir"
-    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#implementation-notes-2026-12-11"
-    at "src/browser.rs#stop_in_background"
-  promises "the pane outlives its process: it is closed on the GTK thread only after the process has gone"
-    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
-    at "src/app.rs#App::exec_stop"
   promises "a pid leaves the registry only after its child was reaped, so a pid in it cannot have been reused"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
     at "src/browser.rs#LivePids", "src/browser.rs#reap_dead"
@@ -40,4 +34,4 @@ component ProcessLayer
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#migration-meta-first-idempotent-nothing-deleted"
     at "src/browsers.rs#start_step", "src/browser.rs#spawn_existing"
 
-  unsaid   the CDP poll's tries and interval, the profile seeding of a fresh profile, the Wayland pane's compositor thread, frame callbacks of unmapped pages
+  unsaid   the CDP poll's tries and interval, the profile seeding of a fresh profile, the Wayland pane's compositor thread, frame callbacks of unmapped pages, a stop deleting nothing because the stop functions get the process and the pid registry and never a path, the pane kept in stopping_panes until its process is gone and closed only then

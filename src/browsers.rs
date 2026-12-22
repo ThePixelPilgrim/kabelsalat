@@ -2836,6 +2836,7 @@ mod tests {
         format!("fn outside() {{}}\n{BEGIN}\n{body}\n{END}\nfn after() {{}}\n")
     }
 
+    // sdlint: proves BrowserRunner "events run from one queue in a loop, never by recursion; an effect's result event is queued"
     // sdlint: proves the_lifecycle_fence
     #[test]
     fn drain_runs_effects_before_the_next_event_and_queues_their_results() {
@@ -2875,6 +2876,7 @@ mod tests {
         assert_eq!(steps, 1);
     }
 
+    // sdlint: proves BrowserRunner "events run from one queue in a loop, never by recursion; an effect's result event is queued"
     #[test]
     fn drain_takes_a_long_chain_of_events_without_recursion() {
         // Each step's effect queues the next event: a recursive executor
@@ -7567,6 +7569,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves HomeLinks "a home start keeps a linked browser with a model, else adopts or creates one, even another group's home"
     #[test]
     fn a_home_start_keeps_a_linked_browser_with_a_model_else_chooses() {
         let has_model = |uuid: &str| uuid == "h";
@@ -7592,6 +7595,7 @@ mod tests {
         );
     }
 
+    // sdlint: proves EndpointFanOut "a home start sets a ready home's endpoint at once, else on its PublishEndpoint; a lost home's is unset"
     #[test]
     fn a_home_start_starts_a_stopped_home_and_publishes_a_ready_one_at_once() {
         assert_eq!(home_start_step(RunState::Stopped), HomeStartStep::Start);
@@ -7606,6 +7610,8 @@ mod tests {
         assert_eq!(home_start_step(RunState::Going), HomeStartStep::Nothing);
     }
 
+    // sdlint: proves EndpointFanOut "a home start sets a ready home's endpoint at once, else on its PublishEndpoint; a lost home's is unset"
+    // sdlint: proves HomeLinks "a home is lost when its browser is gone or doomed; a stopped persistent home is kept"
     #[test]
     fn a_home_is_lost_when_its_browser_is_gone_or_doomed_and_kept_while_stopped() {
         let homes = [(1, Some("u1")), (2, Some("x")), (3, Some("u1")), (4, None)];

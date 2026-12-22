@@ -2826,6 +2826,7 @@ mod tests {
         assert_eq!(browser_key_step(queued), BrowserKeyStep::Start);
     }
 
+    // sdlint: proves PaneHost "the host is the split's end child exactly while it has a page and the active area is visible"
     #[test]
     fn the_host_is_attached_exactly_while_it_has_a_page_and_the_active_area_is_visible() {
         for attached in [false, true] {
@@ -2844,6 +2845,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves ShutdownPath "the state file is written before any browser is stopped"
     #[test]
     fn the_shutdown_saves_the_state_before_any_browser_is_stopped() {
         let plan = shutdown_plan();
@@ -2875,6 +2877,7 @@ mod tests {
         at(ShutdownStep::EndRemoteMasters);
     }
 
+    // sdlint: proves StateFile "the split is written globally and into every group, so an older version keeps the width"
     #[test]
     fn the_split_is_written_globally_and_into_every_group() {
         let saved = sample_state().with_split(512.0);
@@ -3173,6 +3176,8 @@ mod tests {
         assert_eq!(sidebar_width_to_save(true, 0, Some(310)), Some(310));
     }
 
+    // sdlint: proves a_cli_start_steals_nothing
+    // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus"
     // sdlint: proves a_cli_start_steals_nothing
     #[test]
     fn a_named_start_acts_only_on_a_stopped_browser_and_the_cli_one_is_quiet() {

@@ -56,9 +56,9 @@ component BrowserRunner
   owns     effect_dispatch  derives from lifecycle_effect
   decides  browser_notice  from lifecycle_effect, browser_record
 
-  promises "events are taken from one queue in a loop, never by recursion, and a synchronous effect queues its result event"
+  promises "events run from one queue in a loop, never by recursion; an effect's result event is queued"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#wiring-in-srcapprs"
-    at "src/app.rs#App::browser_run"
+    at "src/browsers.rs#drain", "src/app.rs#App::browser_run"
   promises "the executor decides nothing: one exhaustive match hands each effect to its exec helper"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#enforcing-exhaustiveness"
     at "src/app.rs#App::run_effect"

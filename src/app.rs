@@ -10665,6 +10665,7 @@ mod tests {
         }
     }
 
+    // sdlint: proves BrowserActions "a named start acts only on a stopped browser; the CLI's selects nothing, shows no area, takes no focus"
     // sdlint: proves BrowserRunner "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"
     #[test]
     fn a_queued_start_the_user_asked_for_always_reports_its_failure() {

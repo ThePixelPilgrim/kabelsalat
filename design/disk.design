@@ -74,7 +74,7 @@ component ShutdownPath
 
   promises "the state file is written before any browser is stopped"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#exit-path-quit"
-    at "src/app.rs#App::shutdown"
+    at "src/state.rs#shutdown_plan", "src/app.rs#App::shutdown", "src/app.rs#App::shutdown_step"
   promises "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#exit-path-quit"
     at "src/browser.rs#stop_all_at_exit", "src/browser.rs#remove_all_at_exit", "src/browser.rs#ExitRemoval", "src/browsers.rs#BrowserModel::quit"
@@ -84,8 +84,5 @@ component ShutdownPath
   promises "a copy running at exit is abandoned; its browser is persistent by then and kept, and either the old or the new version of its target is intact"
     see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#exit-path-quit"
     at "src/browsers.rs#swap_copy_by"
-  promises "a restart for a new binary is the ordinary shutdown followed by an exec in place, so browsers come back as after any exit"
-    see "../README.md#restart-after-an-update"
-    at "src/restart.rs#exec_if_requested"
 
-  unsaid   relm4 running no update on the way out, the handoff of the window's place across a restart
+  unsaid   relm4 running no update on the way out, the handoff of the window's place across a restart, the restart for a new binary quitting the ordinary way so this shutdown runs before the exec in place (restart.rs, lib.rs)
