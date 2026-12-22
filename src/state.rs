@@ -865,7 +865,9 @@ impl PageFacts {
 pub struct BrowserKeyFacts {
     /// The active group's home browser.
     pub home: HomeFact,
-    /// A home start for the group waits for start-up maintenance.
+    /// A start for the group waits for start-up maintenance: its home's, or
+    /// one of the page it selected (a queued "New browser…" or a stopped
+    /// browser's Start), which the area shows as coming.
     pub queued: bool,
     pub panes_visible: bool,
     /// The global host has a page.
@@ -873,11 +875,17 @@ pub struct BrowserKeyFacts {
 }
 
 impl BrowserKeyFacts {
-    /// The facts of a group whose home page is as `page` says.
-    pub fn new(page: PageFacts, panes_visible: bool, has_panes: bool) -> Self {
+    /// The facts of a group whose home page is as `page` says;
+    /// `selection_queued`: a queued start brings up the page it selected.
+    pub fn new(
+        page: PageFacts,
+        selection_queued: bool,
+        panes_visible: bool,
+        has_panes: bool,
+    ) -> Self {
         BrowserKeyFacts {
             home: page.home(),
-            queued: page.queued,
+            queued: page.queued || selection_queued,
             panes_visible,
             has_panes,
         }
@@ -2526,9 +2534,11 @@ mod tests {
                     };
                     let want = has_page || linked_wants_running == Some(true) || queued;
                     assert_eq!(page.coming(), want, "{page:?}");
-                    let key = BrowserKeyFacts::new(page, true, false);
+                    let key = BrowserKeyFacts::new(page, false, true, false);
                     assert_eq!((key.home, key.queued), (page.home(), queued));
                     assert!(key.panes_visible && !key.has_panes);
+                    let key = BrowserKeyFacts::new(page, true, true, false);
+                    assert_eq!((key.home, key.queued), (page.home(), true));
                 }
             }
         }
@@ -2583,6 +2593,29 @@ mod tests {
     }
 
     // sdlint: proves PaneSelection "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"
+    #[test]
+    fn alt_2_hides_a_visible_empty_area_whose_selected_page_is_queued() {
+        // The group selected a queued "New browser…" (or a stopped browser
+        // queued by Start); its home is stopped or absent and the host is
+        // empty. The key hides the area, which cancels that start, instead
+        // of starting a home.
+        for home in [
+            PageFacts {
+                has_page: false,
+                linked_wants_running: Some(false),
+                queued: false,
+            },
+            PageFacts {
+                has_page: false,
+                linked_wants_running: None,
+                queued: false,
+            },
+        ] {
+            let facts = BrowserKeyFacts::new(home, true, true, false);
+            assert_eq!(browser_key_step(facts), BrowserKeyStep::Hide, "{facts:?}");
+        }
+    }
+
     #[test]
     fn alt_2_otherwise_shows_the_home_by_what_the_home_is() {
         // Hidden area, and a visible but empty one with nothing queued: never

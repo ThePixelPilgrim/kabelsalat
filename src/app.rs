@@ -4629,6 +4629,7 @@ impl App {
         };
         let facts = state::BrowserKeyFacts::new(
             self.page_facts(group),
+            self.start_queued_for(group),
             group.panes_visible,
             !self.panes.is_empty(),
         );

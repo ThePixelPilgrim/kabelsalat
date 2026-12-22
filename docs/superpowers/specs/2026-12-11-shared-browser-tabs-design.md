@@ -235,6 +235,12 @@ pub fn browser_key_step(facts: BrowserKeyFacts) -> BrowserKeyStep;
 | else `Stopped` | `Start` | `selected = home`, area visible, `Event::Start` (behind `spawn_gate`) |
 | else `None` | `Create` | `selected = home-to-be`, area visible, `home_choice` → adopt and `Start`, or `create` (behind `spawn_gate`) |
 
+`queued` is any start queued behind start-up maintenance that serves the
+group: its home's, or one of the page it selected (a queued "New browser…" or
+a `+` Start), so an empty area waiting for its selected page hides on `Alt-2`
+like one waiting for its home (`BrowserKeyFacts::new`, `selection_queued`;
+amended 2026-12-22).
+
 `Alt-2` always shows the area *with the home browser selected*, whatever was
 selected before. `focus_panes_or_terminal` follows, as today.
 
@@ -1040,8 +1046,11 @@ by name.
    queued `+` Start plans like Alt-2). `cancel_queued_spawn` became
    `cancel_queued_spawns(pending, predicate)`; Alt-2 `Hide` cancels every
    start that serves the group (home and selection), also one another
-   group waits for. Prune cancels the pruned groups' `Home` starts and a
-   pending Android restore of a pruned group. `restore_browser` first
+   group waits for; its `queued` fact counts the same starts (amended
+   2026-12-22: it counted the home's only). Prune cancels the pruned
+   groups' `Home` starts, a queued `New` of a pruned origin that no
+   remaining group selected (`cancelled_by_prune`, amended 2026-12-22) and
+   a pending Android restore of a pruned group. `restore_browser` first
    checks `take_queued_spawn`, so a start cancelled after its idle message
    was scheduled does not run. `browser_open_desired(linked, queued)`.
 10. **Before start-up maintenance** "New browser…" and Start are insensitive
