@@ -2837,7 +2837,6 @@ mod tests {
     }
 
     // sdlint: proves BrowserRunner "events run from one queue in a loop, never by recursion; an effect's result event is queued"
-    // sdlint: proves the_lifecycle_fence
     #[test]
     fn drain_runs_effects_before_the_next_event_and_queues_their_results() {
         let mut log: Vec<String> = Vec::new();
@@ -2901,6 +2900,7 @@ mod tests {
         assert_eq!(steps, CHAIN);
     }
 
+    // sdlint: proves the_lifecycle_fence
     #[test]
     fn this_file_keeps_the_lifecycle_rules() {
         assert_eq!(lifecycle_violations(include_str!("browsers.rs")), Ok(()));
