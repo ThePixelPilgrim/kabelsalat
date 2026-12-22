@@ -1,0 +1,90 @@
+language 2
+
+# The browser directory on disk, the start-up maintenance that reads it,
+# and the exit that leaves it for the next start.
+
+component BrowserDirectory
+  for      "a browser's identity, profile and baseline sit in one directory that names itself, and a profile or baseline is only ever replaced whole"
+  see      PBP-META-TRUTH, SB-SNAPSHOT, PBP-TAB-GONE
+  needs    effect_dispatch, browser_record, profile_contents
+  at "src/browsers.rs#BrowserMeta", "src/browsers.rs#write_meta", "src/browsers.rs#read_meta", "src/browsers.rs#copy_profile", "src/browsers.rs#swap_copy", "src/app.rs#App::exec_copy", "src/app.rs#App::exec_remove_dir", "src/browser.rs#remove_dir_in_background"
+
+  owns     browser_meta  copies browser_record  through effect_dispatch  derives from effect_dispatch
+  owns     baseline  derives from effect_dispatch, profile_contents
+  owns     copy_result  derives from effect_dispatch, profile_contents
+
+  promises "meta.json is written atomically, with the directory created 0700, before profile/ exists; unknown fields are ignored on read and a meta this version did not create is never rewritten"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#disk-layout-and-metajson"
+    at "src/browsers.rs#write_meta", "src/browsers.rs#read_meta"
+  promises "save and reset copy into a .tmp, sync it, rename the old target to .old, put the copy in place and only then delete .old; on failure the previous target is untouched"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#save-baseline--reset"
+    at "src/browsers.rs#swap_copy", "src/browsers.rs#swap_copy_by"
+  promises "the copy follows no symlink, skips Chromium's lock files and regenerable caches, keeps file modes and creates directories 0700"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#save-baseline--reset"
+    at "src/browsers.rs#copy_profile", "src/browsers.rs#CACHE_DIRS"
+  promises "a directory is removed by a rename to trash first and a delete on a worker thread; a persistent browser whose directory could not be moved aside is reported with its path"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#wiring-in-srcapprs"
+    at "src/browser.rs#remove_dir_in_background", "src/browsers.rs#delete_failure_notice"
+  promises "Delete completely of a browser still owed its migration rename also removes the owed old directory, whether it finishes at once or at exit, and keeps it while the browser directory itself could not be moved aside"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#implementation-notes-2026-12-11"
+    at "src/browsers.rs#owed_old_dir", "src/app.rs#App::owed_old", "src/browser.rs#ExitRemoval"
+
+  unsaid   the list of cache directories, the sync of a copied tree, the trash names
+
+component StartupMaintenance
+  for      "a start finds every browser the disk holds, finishes interrupted work, and lets no browser start before the disk is in order"
+  see      PBP-ORPHANS, PBP-MIGRATION, PBP-UNKNOWN-META, PBP-NO-AUTO-DELETE
+  needs    browser_meta, baseline, profile_contents, orphan_lock, exit_removals, saved_state, process_report
+  at "src/browsers.rs#scan", "src/browsers.rs#plan_migration", "src/browsers.rs#plan_links", "src/browsers.rs#plan_sweep", "src/browsers.rs#startup_models", "src/browser.rs#run_migration", "src/browser.rs#run_sweep", "src/app.rs#App::restore_or_fresh", "src/app.rs#App::start_browser_maintenance"
+
+  owns     disk_scan  derives from browser_meta, baseline, profile_contents, exit_removals
+  owns     stored_browsers  derives from disk_scan
+  owns     disk_cleanup  derives from disk_scan, orphan_lock  on saved_state
+  owns     link_repairs  derives from disk_scan  on saved_state
+  owns     maintenance_done  derives from disk_cleanup, process_report
+
+  promises "the sweep reads each directory's meta, never state.json: it removes trash, copy temporaries and the directories of ephemeral browsers, puts a lone .old back, and leaves unknown and unreadable metas wholly alone"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#sweep"
+    at "src/browsers.rs#plan_sweep", "src/browser.rs#run_sweep"
+  promises "an ephemeral directory is removed only after its executor re-read the meta and found it ephemeral and naming that directory"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#implementation-notes-2026-12-11"
+    at "src/browser.rs#run_sweep"
+  promises "the migration writes every meta first, then the links in one state write, then the renames; a crash or failure at any point is finished by the next start, and nothing is deleted"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#migration-meta-first-idempotent-nothing-deleted"
+    at "src/browsers.rs#plan_migration", "src/browser.rs#run_migration"
+  promises "a link to a missing, unreadable or model-less browser is cleared; links shared by several groups are kept; nothing is deleted for a link"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#links"
+    at "src/browsers.rs#plan_links", "src/browsers.rs#effective_links"
+  promises "orphans are reaped, the migration and the sweep run before any spawn; a start asked for earlier is queued until maintenance is done"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
+    at "src/browsers.rs#spawn_gate", "src/app.rs#App::start_browser_maintenance"
+  promises "unknown persistence kinds and unreadable metas are reported together in one notice and get no model"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#persistence-on-disk"
+    at "src/browsers.rs#startup_models"
+
+  unsaid   the order of the scan, the thread the maintenance runs on, EXDEV and other rename failures beyond the notice
+
+component ShutdownPath
+  for      "quitting or restarting the app saves the state first, stops every Chromium cleanly and keeps every persistent profile, within a bound the person can wait for"
+  see      PBP-EXIT-BUDGET, PBP-CLEAN-STOP, PBP-NO-AUTO-DELETE
+  needs    browser_record, live_pids
+  at "src/app.rs#App::shutdown", "src/browser.rs#stop_all_at_exit", "src/browser.rs#remove_all_at_exit", "src/browsers.rs#BrowserModel::quit"
+
+  owns     exit_removals  derives from browser_record, live_pids
+
+  promises "the state file is written before any browser is stopped"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#exit-path-quit"
+    at "src/app.rs#App::shutdown"
+  promises "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#exit-path-quit"
+    at "src/browser.rs#stop_all_at_exit", "src/browser.rs#remove_all_at_exit", "src/browser.rs#ExitRemoval", "src/browsers.rs#BrowserModel::quit"
+  promises "the exit takes at most 5 s in all, the stop grace included; what it could not delete is left as trash for the next start's sweep"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#user-visible-behaviour"
+    at "src/browser.rs#EXIT_BUDGET"
+  promises "a copy running at exit is abandoned; its browser is persistent by then and kept, and either the old or the new version of its target is intact"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#exit-path-quit"
+  promises "a restart for a new binary is the ordinary shutdown followed by an exec in place, so browsers come back as after any exit"
+    see "../README.md#restart-after-an-update"
+    at "src/restart.rs#exec_if_requested"
+
+  unsaid   relm4 running no update on the way out, the handoff of the window's place across a restart

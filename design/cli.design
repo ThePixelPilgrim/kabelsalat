@@ -1,0 +1,41 @@
+language 2
+
+# kabelsalat browser [-g G], browser <name|uuid>, browser list: the pure
+# parse and dispatch in src/cli.rs, the snapshot and control path in
+# src/control.rs, the forwarding in src/lib.rs.
+
+component BrowserCli
+  for      "an agent can find any browser's endpoint by its home group, its name or its uuid, start a stopped one, and list them all, without ever changing what the person sees"
+  see      SB-AGENTS, SBT-D14, SBT-D15, SBT-NO-FOCUS
+  needs    cli_request, browser_record, home_link, host_pages, group_list
+  at "src/cli.rs#BrowserCmd", "src/cli.rs#parse_browser", "src/cli.rs#resolve_browser", "src/cli.rs#dispatch", "src/cli.rs#browser_argv", "src/cli.rs#Snapshot", "src/control.rs#publish", "src/control.rs#snapshot", "src/control.rs#request_start_browser", "src/app.rs#App::publish_snapshot", "src/browsers.rs#cli_browsers"
+
+  owns     browser_snapshot  derives from browser_record, home_link, host_pages, group_list
+  owns     start_request  derives from cli_request, browser_snapshot
+  decides  cli_answer  from cli_request, browser_snapshot
+
+  promises "a selector matches an exact uuid first, then an exact, case-sensitive name; several names are ambiguous and list their uuids"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#resolution"
+    at "src/cli.rs#resolve_browser"
+  promises "a ready browser prints its endpoint; a starting one prints a hint on stderr and exits 0 with empty stdout; a stopped one does the same and asks the GUI to start it; a doomed one exits 4; none or several exit 3"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#dispatch"
+    at "src/cli.rs#dispatch"
+  promises "a name together with --group, and list followed by anything, are usage errors; list is always the subcommand"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#grammar"
+    at "src/cli.rs#parse_browser"
+  promises "list prints one tab-separated line per browser: uuid, name, origin group or -, running or stopped, persistent or ephemeral, endpoint or -"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#dispatch"
+    at "src/cli.rs#dispatch"
+  promises "the snapshot holds every browser with a model, doomed ones included, in strip order, then stopped ones in start-menu order, then the rest; it is republished after every browser change"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#implementation-notes-2026-12-11"
+    at "src/browsers.rs#cli_browsers", "src/app.rs#App::publish_snapshot"
+  promises "each of the three forms is forwarded to the running instance rebuilt whole, so a name is never dropped"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#forwarding-srclibrs"
+    at "src/cli.rs#browser_argv"
+  promises "the poll hint repeats the selector as typed, shell-quoted where needed"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#implementation-notes-2026-12-11"
+    at "src/cli.rs#shell_quote"
+  promises "no command of the CLI saves, resets, deletes or renames a browser"
+    see "../docs/superpowers/specs/2026-12-02-shared-browsers-design.md#decisions-agreed-with-the-user-2026-12-02"
+
+  unsaid   the help text, the exit code without a window, the wording of each message

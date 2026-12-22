@@ -1,0 +1,75 @@
+language 2
+
+# The per-browser lifecycle: the pure model in src/browsers.rs, fenced by
+# lifecycle markers, and the loop in src/app.rs that feeds it events and
+# hands its effects out.
+
+component BrowserLifecycle
+  for      "each browser has one model that alone says what it is and what happens to it next, and no event can lead it into a state the specs rule out"
+  see      SB-EPHEMERAL, PBP-EXHAUSTIVE, PBP-SAVE-PERSISTS, PBP-CDP-TIMEOUT, PBP-STABLE-PORT, PBP-BINARY-PIN, SBT-D6
+  needs    browser_event, stored_browsers
+  at "src/browsers.rs#BrowserModel", "src/browsers.rs#BrowserModel::step", "src/browsers.rs#BrowserModel::create", "src/browsers.rs#BrowserModel::load", "src/browsers.rs#Identity", "src/browsers.rs#EphemeralLife", "src/browsers.rs#PersistentLife"
+
+  owns     browser_record  on browser_event, stored_browsers
+  owns     lifecycle_effect  derives from browser_record
+
+  promises "an ephemeral browser has no stopped state and never copies; stopping one ends it and removes its directory"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#runtime-model"
+    at "src/browsers.rs#EphemeralLife", "src/browsers.rs#stop_ephemeral"
+  promises "Save baseline turns an ephemeral browser persistent before its stop and copy, keeping uuid, port, binary and token, with the meta written first; a persistent browser never becomes ephemeral"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#transition-table"
+    at "src/browsers.rs#BrowserModel::on_save_baseline"
+  promises "a copy runs only after a clean stop, never on an ephemeral browser, and never a reset without a saved baseline; the baseline changes only to saved, only by a successful save"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#transition-table"
+    at "src/browsers.rs#BrowserModel::on_copy_done", "src/browsers.rs#BrowserModel::on_reset_to_baseline"
+  promises "an event that carries a token other than the current incarnation's changes nothing and emits nothing"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#transition-table"
+    at "src/browsers.rs#BrowserModel::step", "src/browsers.rs#Token", "src/browsers.rs#TokenSource::next"
+  promises "a doomed browser only ends: no event leads out of the doomed set and none spawns it; wants_running and doomed are never both true"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#transition-table"
+    at "src/browsers.rs#BrowserModel::doomed", "src/browsers.rs#BrowserModel::wants_running"
+  promises "the directory is removed exactly when the model is gone, and of a persistent browser only on Delete completely or from a doomed state"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#transition-table"
+    at "src/browsers.rs#BrowserModel::on_delete", "src/browsers.rs#gone"
+  promises "a browser without an endpoint 10 s after its start is stopped with a notice and forgets its port; otherwise every spawn carries the session's port and the pinned binary"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#stable-cdp-port"
+    at "src/browsers.rs#BrowserModel::on_cdp_timeout", "src/browsers.rs#spawn_effect"
+  promises "OriginRemoved with keep only clears the origin and writes the meta; without keep it closes a persistent browser and deletes an ephemeral one; afterwards the origin is none or the browser is gone or doomed"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#pruning-re-homes-instead-of-killing"
+    at "src/browsers.rs#BrowserModel::on_origin_removed", "src/browsers.rs#BrowserModel::on_origin_kept"
+  promises "Rename changes only the name and writes the meta, and does nothing in a doomed state"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#lifecycle-additions-srcbrowsersrs-inside-the-fence"
+    at "src/browsers.rs#BrowserModel::on_rename"
+  promises "every pair of state and event is stepped by a test against transition tables encoded apart from the code"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#enforcing-exhaustiveness"
+    at "src/browsers.rs#tests"
+
+  unsaid   the coverage test's sample shapes, the Menu, RunState and QuitAction derived from a model, the Commit that decides whether a meta must be on disk first
+
+component BrowserRunner
+  for      "every change to a browser goes through its model, one event at a time, and every effect the model asks for is carried out in order by the part that owns it"
+  see      PBP-EXHAUSTIVE, PBP-TAB-GONE
+  needs    lifecycle_effect, browser_command, process_report, copy_result, browser_record
+  at "src/app.rs#App::browser_event", "src/app.rs#App::browser_run", "src/app.rs#App::run_effect", "src/app.rs#App::commit_browser"
+
+  owns     browser_event  derives from browser_command, process_report, copy_result
+  owns     effect_dispatch  derives from lifecycle_effect
+  decides  browser_notice  from lifecycle_effect, browser_record
+
+  promises "events are taken from one queue in a loop, never by recursion, and a synchronous effect queues its result event"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#wiring-in-srcapprs"
+    at "src/app.rs#App::browser_run"
+  promises "the executor decides nothing: one exhaustive match hands each effect to its exec helper"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#enforcing-exhaustiveness"
+    at "src/app.rs#App::run_effect"
+  promises "an ephemeral browser turning persistent has its meta on disk before the new model is installed, or the step is undone and the user told"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#implementation-notes-2026-12-11"
+    at "src/app.rs#App::commit_browser", "src/browsers.rs#commit", "src/browsers.rs#meta_first"
+  promises "a failed meta write is a toast and is retried, except for a browser that is gone or doomed"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#wiring-in-srcapprs"
+    at "src/app.rs#App::exec_write_meta", "src/browsers.rs#meta_to_retry"
+  promises "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#wiring-in-srcapprs"
+    at "src/app.rs#App::exec_notice", "src/browsers.rs#notice_show"
+
+  unsaid   the order in which tab icons, menus and the snapshot are refreshed after a run

@@ -1,0 +1,31 @@
+language 2
+
+use UC-BR-01 confirmed "the person logs in once in a browser, saves a baseline, and is still logged in after quitting and starting the app"
+  by user
+  see SB-EPHEMERAL
+  ends tab_strip
+
+use UC-BR-02 confirmed "an agent in a group's terminal drives that group's home browser through KABELSALAT_CDP"
+  by agent
+  see SB-AGENTS
+  ends cdp_env
+
+use UC-BR-03 confirmed "an agent reaches any browser by name or uuid, starting it if it is stopped, and lists every browser"
+  by agent
+  see SB-AGENTS, SBT-D14
+  ends cli_answer
+
+use UC-BR-04 confirmed "the person switches between groups and each shows the same tabs, its own chosen page and the same split, also after a restart"
+  by user
+  see SB-STRIP, SBT-D9
+  ends shown_page
+
+use UC-BR-05 guessed "the person starts, renames, resets or deletes a stopped persistent browser of any group from the start menu"
+  by user
+  see SBT-D8
+  ends browser_menus
+
+use UC-BR-06 guessed "the person learns why a browser did not start, lost its endpoint or could not be copied or deleted"
+  by user
+  see PBP-CDP-TIMEOUT
+  ends browser_notice

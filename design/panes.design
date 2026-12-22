@@ -1,0 +1,91 @@
+language 2
+
+# The shared pane area: one host for every group, each group's selection
+# and visibility, the split, and the menus and names on the tabs.
+
+component PaneHost
+  for      "every group shows the same strip of running browsers and Android, each page held once, in one place that never moves"
+  see      SB-STRIP, SB-AREA, SBT-ONE-HOST, SBT-D7, SBT-D12, PBP-TAB-GONE
+  needs    effect_dispatch, android_page, browser_record, home_link, group_list, user_command, saved_state
+  at "src/app.rs#PaneHost", "src/app.rs#PaneHost::add", "src/app.rs#PaneHost::remove", "src/app.rs#App::sync_pane_host", "src/app.rs#App::remove_browser_page", "src/app.rs#PaneHost::set_page_markers", "src/state.rs#PaneKind"
+
+  owns     host_pages  derives from effect_dispatch, android_page
+  owns     browser_split  on user_command, saved_state
+  decides  tab_strip  from host_pages, browser_record, home_link, group_list
+
+  promises "a page joins the host when its process starts, even while the browser is still starting, and leaves it when its process stops; it never leaves the one tab view"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#the-global-host"
+    at "src/app.rs#App::exec_spawn", "src/app.rs#App::remove_browser_page"
+  promises "the host is the end child of the split exactly while the active group's area is visible and the host has a page, and is never put into another parent"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#the-global-host"
+    at "src/app.rs#App::sync_pane_host"
+  promises "a page removed while its browser still wants to run keeps its strip position and comes back there; the slot is given up when the browser is gone, doomed, or settles stopped"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#selection-and-visibility-rules-pure-srcstaters"
+    at "src/state.rs#restart_given_up", "src/app.rs#App::remove_browser_page"
+  promises "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#tab-menu-and-markers"
+    at "src/browsers.rs#tab_title", "src/browsers.rs#display_name", "src/state.rs#dot_rgba", "src/app.rs#App::mark_pages"
+  promises restart_keeps(browser_split)
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#global-split"
+    at "src/state.rs#saved_split"
+
+  unsaid   frame callbacks of unmapped pages, the screenshot of the shown page, the tab bar's widgets
+
+component PaneSelection
+  for      "each group shows the page it chose, or its home, and the area appears and disappears only when the person or the group's own browser asks"
+  see      SB-AREA, SBT-D9, SBT-D11, SBT-D12, SBT-NO-FOCUS
+  needs    user_command, host_pages, home_link, saved_state, browser_record, start_queue, group_list, browser_split
+  at "src/state.rs#resolve_selection", "src/state.rs#selection_after_open", "src/state.rs#selection_after_close", "src/state.rs#quiet_open_visible", "src/app.rs#settled_area", "src/app.rs#area_wants_running", "src/app.rs#App::open_selections", "src/app.rs#App::settle_areas", "src/app.rs#Group::selected"
+
+  owns     selected_pane  on user_command, host_pages, saved_state
+  owns     area_visible  on user_command, host_pages, saved_state, start_queue
+  decides  shown_page  from selected_pane, area_visible, host_pages, home_link, browser_split
+
+  promises "a group shows its selection while that page is open, else its home's page, else the first page"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#selection-and-visibility-rules-pure-srcstaters"
+    at "src/state.rs#resolve_selection"
+  promises "an interactive open selects the page in the acting group; a quiet open sets the selection only of the browser's home groups, or Android's owner, that had none; no other group's selection or area changes"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#implementation-notes-2026-12-11"
+    at "src/state.rs#selection_after_open", "src/app.rs#App::open_selections", "src/app.rs#App::show_in_active"
+  promises "closing a page drops it from every group's selection, unless the page comes back for a save or reset restart"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#selection-and-visibility-rules-pure-srcstaters"
+    at "src/state.rs#selection_after_close"
+  promises "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#alt-2"
+    at "src/state.rs#browser_key_step", "src/app.rs#App::toggle_browser"
+  promises "an area visible with nothing in the host stays so only while its home or selected browser wants to run or a start for it is queued; settling only ever hides"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#selection-and-visibility-rules-pure-srcstaters"
+    at "src/app.rs#settled_area", "src/app.rs#area_wants_running"
+  promises restart_keeps(selected_pane)
+    see SBT-D9
+    at "src/state.rs#SavedGroup::selected"
+  promises "a saved selection is applied at start-up only when its page comes back with the restore, otherwise the group resolves to its home; a saved android_front without a selection reads as Android selected"
+    see SBT-D9
+    at "src/state.rs#restored_selection", "src/state.rs#SavedGroup::saved_selection"
+
+  unsaid   keyboard focus after Alt-2 and Alt-3, the syncing flag that keeps a programmatic selection from being read back as the person's
+
+component BrowserMenus
+  for      "the person can start, create, rename, save, reset, delete and close any browser from its tab or the start menus, with only the actions its state allows and a confirmation where something is lost"
+  see      SB-STRIP, SB-EPHEMERAL, SBT-D6, SBT-D8, SBT-D5
+  needs    browser_record, maintenance_done, group_list, home_link
+  at "src/browsers.rs#Menu", "src/browsers.rs#confirm", "src/browsers.rs#start_menu", "src/browsers.rs#submenu_entries", "src/browsers.rs#check_name", "src/browsers.rs#auto_name", "src/browsers.rs#name_base"
+
+  decides  browser_menus  from browser_record, maintenance_done, group_list, home_link
+
+  promises "Update baseline, Reset and Delete completely ask for a confirmation; a first Save baseline and Close do not, also for another group's home"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#transition-table"
+    at "src/browsers.rs#confirm"
+  promises "Save, Reset and Delete, New browser and Start are held until start-up maintenance is done; Rename is not"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#implementation-notes-2026-12-11"
+    at "src/browsers.rs#Menu::gated", "src/browsers.rs#action_allowed"
+  promises "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#naming-pure-srcbrowsersrs"
+    at "src/browsers.rs#check_name", "src/browsers.rs#display_name"
+  promises "the start menu lists stopped persistent browsers by origin group in sidebar order, then No group, by name then uuid; New browser comes first; the header popover carries the same menu"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#the--menu"
+    at "src/browsers.rs#start_menu", "src/browsers.rs#start_entries"
+  promises "the tab menu acts on the clicked tab's browser, not on the active group's"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#tab-menu-and-markers"
+
+  unsaid   the widgets of the popovers and dialogs, the labels' wording

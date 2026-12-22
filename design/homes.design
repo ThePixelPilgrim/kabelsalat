@@ -1,0 +1,77 @@
+language 2
+
+# Home browsers, the CDP endpoint each group's terminals get, and the one
+# place where what people, agents, the restore and the prune ask of a
+# browser becomes a command to its model.
+
+component HomeLinks
+  for      "every group has at most one home browser, which its agents use, chosen so that no unnamed group inherits another's logins"
+  see      SB-AGENTS, SBT-D2, SBT-D3, SBT-D4
+  needs    browser_record, group_list, user_command, saved_state, stored_browsers, link_repairs
+  at "src/browsers.rs#home_choice", "src/browsers.rs#home_candidates", "src/app.rs#App::start_home", "src/app.rs#App::create_home", "src/app.rs#Group::browser_uuid"
+
+  owns     home_link  on browser_record, group_list, user_command, saved_state, stored_browsers, link_repairs
+
+  promises "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#home-browsers"
+    at "src/browsers.rs#home_choice"
+  promises "several groups may share a home; only the start of a group's own home makes a browser its home"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#home-browsers"
+    at "src/app.rs#App::start_home"
+  promises "a home is cleared when its browser is gone or doomed; a stopped persistent home is kept"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#stopping-another-groups-home"
+    at "src/app.rs#App::browser_run"
+  promises "a group rename renames no browser"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#naming-pure-srcbrowsersrs"
+  promises restart_keeps(home_link)
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#disk-layout-and-metajson"
+    at "src/state.rs#SavedGroup::browser"
+
+  unsaid   the order of candidates, the default URL a new home starts on
+
+component EndpointFanOut
+  for      "an agent in any group finds its home browser's endpoint in KABELSALAT_CDP, and never a stale one"
+  see      SB-AGENTS, SBT-D5
+  needs    browser_record, home_link, group_list, effect_dispatch
+  at "src/app.rs#App::exec_publish_endpoint", "src/app.rs#App::exec_unpublish_endpoint", "src/state.rs#home_groups"
+
+  decides  cdp_env  from browser_record, home_link, group_list, effect_dispatch
+
+  promises "a browser's endpoint is set in every group whose home it is when it is ready, and unset in all of them when it stops"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#cdp-env-fan-out"
+    at "src/state.rs#home_groups", "src/app.rs#App::exec_publish_endpoint"
+  promises "when a group's home changes, its environment is set from the new home's endpoint or unset"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#cdp-env-fan-out"
+  promises "a remote group keeps a local home but never gets KABELSALAT_CDP"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#cdp-env-fan-out"
+  promises "the endpoint stays the same across a save or reset restart within a session"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#stable-cdp-port"
+
+  unsaid   tmux set-environment reaching only processes started later, the WebSocket path that changes on every launch
+
+component BrowserActions
+  for      "whatever asks for a browser, a key, a menu, the CLI, the restore or the prune, reaches its model as one command, and a start waits for start-up maintenance"
+  see      SB-OWNERSHIP, SBT-D1, SBT-D10, SBT-D11, SBT-D12, SBT-NO-FOCUS
+  needs    user_command, start_request, restore_plan, home_link, selected_pane, group_list, browser_record, maintenance_done
+  at "src/app.rs#App::browser_action", "src/app.rs#App::toggle_browser", "src/app.rs#App::open_browser", "src/app.rs#App::open_named_browser", "src/app.rs#App::restore_browser", "src/app.rs#App::prune_empty_groups", "src/state.rs#PendingStart", "src/app.rs#queue_browser_spawn"
+
+  owns     browser_command  derives from user_command, start_request, restore_plan, home_link, selected_pane, group_list, browser_record
+  owns     start_queue  derives from user_command, start_request, restore_plan, maintenance_done
+
+  promises "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#pruning-re-homes-instead-of-killing"
+    at "src/state.rs#in_use_elsewhere", "src/state.rs#origin_removals", "src/app.rs#App::prune_empty_groups"
+  promises "a start asked before start-up maintenance is queued once and runs when it is done; hiding the area cancels every queued start that serves the group"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#restore"
+    at "src/app.rs#queue_browser_spawn", "src/app.rs#cancel_queued_spawns", "src/state.rs#start_serves"
+  promises "a named start from the CLI acts only on a stopped browser, quietly: no focus, no raise, no group switch and no area shown"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#dispatch"
+    at "src/app.rs#App::open_named_browser"
+  promises "pruning Android's owner stops Android; Alt-3 elsewhere selects its running page without taking ownership"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#android-in-the-shared-host"
+    at "src/android.rs#key_step", "src/app.rs#App::toggle_android"
+  promises "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#implementation-notes-2026-12-11"
+    at "src/state.rs#PendingStart", "src/state.rs#queued_names", "src/state.rs#start_serves", "src/app.rs#App::create_new_browser"
+
+  unsaid   the order of the restore queue beyond the active group first, the one-per-idle pacing

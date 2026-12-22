@@ -1,0 +1,38 @@
+language 2
+
+# state.json: what the groups say about browsers across an exit or a
+# restart. A browser's own identity is not here; it is in its meta.json.
+
+component StateFile
+  for      "after an exit or a restart each group has its home, its selection, its area and the browsers that ran, as far as their directories still allow"
+  see      PBP-META-TRUTH, SBT-D2, SBT-D9, SBT-D10
+  needs    home_link, selected_pane, area_visible, browser_split, browser_record, start_queue, host_pages, stored_browsers
+  at "src/state.rs#SavedState", "src/state.rs#SavedGroup", "src/state.rs#save", "src/state.rs#load", "src/state.rs#restore_starts", "src/state.rs#open_browsers", "src/app.rs#App::save_state", "src/app.rs#browser_open_desired"
+
+  owns     saved_state  derives from home_link, selected_pane, area_visible, browser_split, browser_record, start_queue, host_pages
+  owns     restore_plan  derives from stored_browsers  on saved_state
+
+  promises "the state file is written atomically and a corrupt or missing one loads as defaults, which costs no browser"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#principles"
+    at "src/state.rs#save", "src/state.rs#load"
+  promises "state.json holds no browser list of its own: per group only the home's uuid and whether it wants to run, globally the browsers that want to run in strip order"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#restore"
+    at "src/state.rs#SavedGroup::browser", "src/state.rs#SavedState::open_browsers"
+  promises "whether a home should run is derived at save time from its model, so it stays true through a save or reset restart and a start still queued"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#persistence-on-disk"
+    at "src/app.rs#browser_open_desired"
+  promises "the restore starts each listed browser that has a model, in order, then each group's home that ran and is not covered, a shared home once; a file without the list restores the homes only"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#restore"
+    at "src/state.rs#restore_starts"
+  promises "each group's selected pane is written as Android or a browser uuid; android_front is read from older files and no longer written"
+    see SBT-D9
+    at "src/state.rs#SavedGroup::selected", "src/state.rs#SavedGroup::android_front"
+  promises "the split is written globally and into every group, so an older version keeps the width"
+    see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#global-split"
+    at "src/state.rs#saved_split"
+
+  unsaid   the fields of state.json that are not about browsers, the serde defaults of each field
+
+retire front_pane_record "a group's front pane kept as one boolean (android_front, written) and the front pane wanted back at restore, beside the selection"
+  see SBT-D9
+  at "src/state.rs#front_after_open", "src/app.rs#Group::front_pane", "src/app.rs#Group::front_wanted"

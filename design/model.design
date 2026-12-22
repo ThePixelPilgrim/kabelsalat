@@ -1,0 +1,32 @@
+language 2
+
+# The browser subsystem of kabelsalat as the specs define its end state:
+# global, named Chromium browsers with ephemeral or persistent profiles, one
+# shared pane host, per-group home and selection, the CLI's browser commands,
+# and what survives an exit or a restart.
+#
+# Files:
+#   glossary.design     subjects, facts, outcomes
+#   actors.design       the person, the agent, Chromium
+#   decisions.design    the numbered and dated decisions of the three specs
+#   lifecycle.design    the pure lifecycle model and the effect executor
+#   process.design      processes, signals, stop and orphan reaping
+#   disk.design         the browser directory, start-up maintenance, exit
+#   panes.design        the shared host, selection, menus and names
+#   homes.design        home browsers, the endpoint fan-out, browser commands
+#   persistence.design  state.json and what it restores
+#   cli.design          kabelsalat browser, browser <name>, browser list
+#   rules.design        properties that bind several components
+#   uses.design         use cases
+#
+# No sources line: the code carries no claim comments yet, so every block
+# is held against its places only.
+
+source root
+  requires "src/browsers.rs"
+  requires "src/browser.rs"
+  requires "src/state.rs"
+  requires "src/app.rs"
+  requires "src/cli.rs"
+  requires "src/control.rs"
+  requires "Cargo.toml"

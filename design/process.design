@@ -1,0 +1,43 @@
+language 2
+
+# Processes and signals: src/browser.rs. Nothing here decides a browser's
+# life; it starts, stops and reaps what the lifecycle asks for.
+
+component ProcessLayer
+  for      "a Chromium is started, stopped and reaped without ever freezing the window, and no Chromium of this or an earlier session is left holding a profile"
+  see      SB-UNIT, PBP-CLEAN-STOP, PBP-ORPHANS, PBP-BINARY-PIN, SBT-D13
+  needs    effect_dispatch, chromium_signal, orphan_lock
+  at "src/browser.rs#Browser", "src/browser.rs#Browser::spawn", "src/browser.rs#Browser::into_parts", "src/browser.rs#LivePids", "src/app.rs#App::exec_spawn", "src/app.rs#App::exec_stop"
+
+  owns     process_report  derives from effect_dispatch, chromium_signal
+  owns     live_pids  derives from effect_dispatch, chromium_signal
+
+  promises "a stop sends SIGTERM to Chromium's process group, waits up to 3 s for the leader, then SIGKILLs the group"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
+    at "src/browser.rs#BROWSER_STOP_GRACE", "src/browser.rs#terminate_child"
+  promises "a stop the user or a prune asks for runs on a worker thread; if no thread can be spawned the group is killed and reaped at once, never waited for"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
+    at "src/browser.rs#stop_in_background", "src/browser.rs#stop_without_thread"
+  promises "a stop deletes nothing; a browser's directory is removed only by its model's RemoveDir"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#implementation-notes-2026-12-11"
+    at "src/browser.rs#stop_in_background"
+  promises "the pane outlives its process: it is closed on the GTK thread only after the process has gone"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
+    at "src/app.rs#App::exec_stop"
+  promises "a pid leaves the registry only after its child was reaped, so a pid in it cannot have been reused"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
+    at "src/browser.rs#LivePids", "src/browser.rs#reap_dead"
+  promises "a Browser dropped without being taken apart kills its group without waiting, deletes nothing and says so on stderr"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
+    at "src/browser.rs#Browser::drop", "src/browser.rs#kill_now"
+  promises "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#phase-1--clean-stop"
+    at "src/browsers.rs#lock_owner", "src/browser.rs#reap_orphans", "src/browser.rs#orphan_candidates"
+  promises "the pinned binary is used when it is on PATH, else the first candidate, and the name used is reported"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#save-baseline--reset"
+    at "src/browser.rs#resolve_pinned_in"
+  promises "a start before the browser's profile is in place first puts a set-aside profile.old back, or retries an owed migration rename; if that fails the browser is not started and nothing is deleted"
+    see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#migration-meta-first-idempotent-nothing-deleted"
+    at "src/browsers.rs#start_step", "src/browser.rs#spawn_existing"
+
+  unsaid   the CDP poll's tries and interval, the profile seeding of a fresh profile, the Wayland pane's compositor thread, frame callbacks of unmapped pages

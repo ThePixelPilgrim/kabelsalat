@@ -1,0 +1,36 @@
+language 2
+
+rule no_automatic_deletion
+  "nothing automatic deletes a persistent profile: not a close, a death, a CDP timeout, a prune, an exit, the sweep or a lost state file; only the person's Delete completely does"
+  binds BrowserLifecycle, BrowserDirectory, StartupMaintenance, ShutdownPath, BrowserActions
+  see PBP-NO-AUTO-DELETE
+  see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#principles"
+  at "src/browsers.rs#BrowserModel::on_delete", "src/browsers.rs#plan_sweep", "src/browsers.rs#BrowserModel::quit"
+
+rule meta_is_the_browsers_truth
+  "a browser's identity and persistence are read from its meta.json; state.json only points groups at browsers, so what state.json says or lacks never removes, starts or changes a browser's kind"
+  binds BrowserDirectory, StartupMaintenance, StateFile, BrowserLifecycle
+  see PBP-META-TRUTH
+  see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#principles"
+  at "src/browsers.rs#plan_sweep", "src/browsers.rs#startup_models"
+
+rule the_lifecycle_fence
+  "inside the lifecycle markers only match decides, one enum per match and no catch-all arm, in the model and in the effect executor, held by clippy lints and a source test"
+  binds BrowserLifecycle, BrowserRunner
+  see PBP-EXHAUSTIVE
+  see "../docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md#enforcing-exhaustiveness"
+  at "src/browsers.rs#lifecycle_violations"
+
+rule a_cli_start_steals_nothing
+  "a browser started from the CLI takes no focus, raises no window, switches no group, shows no area that was hidden, and selects a page only in a group without a selection"
+  binds BrowserCli, BrowserActions, PaneSelection
+  see SBT-NO-FOCUS
+  see "../CLAUDE.md#architecture-invariants"
+  at "src/app.rs#App::open_named_browser", "src/app.rs#App::open_browser", "src/state.rs#quiet_open_visible"
+
+rule no_group_owns_a_browser
+  "a group only points at browsers, by its home and its selection; no group's removal, switch or rename ends, moves or renames a browser that another group uses"
+  binds HomeLinks, PaneSelection, BrowserActions, PaneHost
+  see SB-OWNERSHIP
+  at "src/state.rs#in_use_elsewhere", "src/state.rs#home_groups", "src/state.rs#origin_removals"
+  see "../docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md#principles"

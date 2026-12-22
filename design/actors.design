@@ -1,0 +1,16 @@
+language 2
+
+actor user
+  "the person at the kabelsalat window"
+  owns     user_command
+
+actor agent
+  "a program in a group's terminal, an AI agent or a script, that asks kabelsalat for an endpoint and drives Chromium over CDP"
+  owns     cli_request
+
+actor chromium
+  "a Chromium process kabelsalat launched on a browser's profile, or one left over from an earlier instance"
+  owns     chromium_signal
+  owns     profile_contents
+  owns     orphan_lock
+  needs    effect_dispatch

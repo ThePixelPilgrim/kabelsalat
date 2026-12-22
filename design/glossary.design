@@ -1,0 +1,116 @@
+language 2
+glossary
+
+# ------------------------------------------------------------ subjects
+
+subject  browser      "one kabelsalat browser: one Chromium instance with its own profile and CDP endpoint, global to the app, with a uuid, a name and an origin group"
+subject  group        "a sidebar group of terminals; it points at browsers (its home, its selection) and owns none"
+subject  pane_area    "the one pane host of the app: a tab strip over a tab view that holds every running browser's page and the Android page"
+subject  profile_dir  "a browser's directory below browser-profiles/: meta.json, profile/ (Chromium's user data) and baseline/"
+subject  session      "one run of the app, from its start to its exit or its restart in place"
+subject  cli          "the kabelsalat command line as an agent or a person calls it from a terminal"
+
+# ------------------------------------------------------------ what the actors bring
+
+fact     user_command  about pane_area
+           "what the person does to browsers and panes: Alt-2, Alt-3, a tab click or close button, the + and start menus, the tab menu's Rename, Save or Update baseline, Reset, Delete completely and Close, a confirmation, the split's divider"
+fact     cli_request  about cli
+           "a call of kabelsalat browser: the home form with an optional group, a name or uuid, or list"
+fact     chromium_signal  about browser  per browser
+           "what a Chromium process shows of itself: that it was spawned with a binary, its DevToolsActivePort file, its exit"
+fact     profile_contents  about profile_dir  per browser
+           "what Chromium keeps in profile/: cookies and logins in Chromium's encrypted form, IndexedDB, local storage, history, open pages"
+fact     orphan_lock  about profile_dir  per browser
+           "the SingletonLock a Chromium of an earlier app instance still holds on a profile: host name and pid, and the pid's command line"
+
+# ------------------------------------------------------------ outside this design
+
+fact     group_list  about group  outside
+           "the groups of the sidebar: uuid, name, order, palette colour, whether remote, which is active, and which are pruned for having no terminal left"
+fact     android_page  about pane_area  outside
+           "whether the Android pane runs, its widget and the one group that owns it"
+
+# ------------------------------------------------------------ a browser's identity and life
+
+fact     browser_record  about browser  per browser
+           "one browser's model: identity (uuid, name, origin group, migrated_from, pinned binary, this session's CDP port), ephemeral or persistent, baseline none or saved, and its life: starting, ready with an endpoint, stopping with what follows, copying, stopped"
+fact     lifecycle_effect  about browser  per browser
+           "the effects one step of a browser's model asks for, in order: spawn with token, port and binary; stop a token; copy; remove the directory; write the meta; publish or unpublish the endpoint; a notice"
+fact     browser_event  about browser  per browser
+           "the events a browser's model steps on, queued one at a time: start, close, save, reset, delete, rename, origin removed with keep, and the token-carrying reports of its process and copies"
+fact     effect_dispatch  about browser  per browser
+           "the effects of one step handed out in order to the part that carries each out, a synchronous effect's result queued back as an event"
+fact     browser_command  about browser  per browser
+           "what people, agents, the restore and the prune ask of one browser: start, create, close, save, reset, delete, rename, origin removed with whether a remaining group still uses it"
+fact     start_queue  about session
+           "the starts held until start-up maintenance is done, home starts of groups and starts of named browsers, with what queued them"
+
+# ------------------------------------------------------------ processes
+
+fact     process_report  about browser  per browser
+           "what the process layer reports of one launch, by its incarnation token: spawned with a binary or failed, a CDP endpoint or none within the timeout, died, stopped after a requested stop"
+fact     live_pids  about session
+           "the process groups of every Chromium this session started that has not been reaped, whoever holds its child"
+
+# ------------------------------------------------------------ the directory on disk
+
+fact     browser_meta  about profile_dir  per browser
+           "meta.json: the browser's identity and persistence on disk, written atomically before profile/ exists; the browser's source of truth across sessions"
+fact     baseline  about profile_dir  per browser
+           "baseline/: a copy of profile/ taken while Chromium was cleanly stopped, without caches and lock files"
+fact     copy_result  about browser  per browser
+           "the outcome of one save or reset copy: done, or failed with the previous target untouched"
+fact     disk_scan  about profile_dir
+           "what start-up finds below browser-profiles/ and the old root browsers/: each directory with its meta read or not, its children, trash entries, copy leftovers"
+fact     stored_browsers  about browser
+           "the browsers start-up loads a model for: a readable meta naming its own directory whose persistence loads; unknown and unreadable metas are listed for a notice"
+fact     disk_cleanup  about profile_dir
+           "what start-up maintenance did on disk: orphans ended, the migration of old profiles, the sweep of trash, copy leftovers and ephemeral directories"
+fact     link_repairs  about group  per group
+           "the home links start-up writes or clears: the migration's link of a group to its migrated browser, and plan_links clearing links to missing, unreadable or model-less browsers"
+fact     maintenance_done  about session
+           "whether start-up maintenance has finished, which gates every spawn and the save, reset and delete actions"
+fact     exit_removals  about session
+           "the directories an exit renames to trash and deletes within its budget: those of ephemeral and doomed browsers"
+
+# ------------------------------------------------------------ groups and the pane area
+
+fact     home_link  about group  per group
+           "a group's home browser by uuid (SavedGroup.browser): what its terminals' KABELSALAT_CDP points to; several groups may share one, and it may be stopped"
+fact     host_pages  about pane_area
+           "the pages of the shared host in strip order: one per running browser and one for Android, each added when its process starts and closed when it stops, a page that is restarting kept at its slot"
+fact     browser_split  about pane_area
+           "the width of the split between terminals and the pane area, one value for every group"
+fact     selected_pane  about group  per group
+           "the page a group has chosen to show: Android or a browser by uuid, or no explicit choice"
+fact     area_visible  about group  per group
+           "whether a group shows the pane area or hides it"
+
+# ------------------------------------------------------------ state.json
+
+fact     saved_state  about session
+           "state.json: per group the home link, whether its home wants to run, its selected pane and the legacy android_front read but no longer written, its area's visibility; the global split; the browsers that wanted to run in strip order"
+fact     restore_plan  about session
+           "the starts a new session makes from the saved state: each listed browser that has a model, in order, then the home of each group whose home ran and is not covered"
+
+# ------------------------------------------------------------ the CLI
+
+fact     browser_snapshot  about cli
+           "what the GUI publishes for the CLI: the groups with their home endpoint, and every browser with uuid, name, origin, persistence and run state ready, coming, stopped or going, in strip order then start-menu order"
+fact     start_request  about cli
+           "a CLI's request to start a stopped named browser, sent to the GUI over the control path"
+
+# ------------------------------------------------------------ outcomes
+
+outcome  tab_strip  about pane_area  shown_to user
+           "the tabs every group sees: one per running browser and Android, each titled by name, the home marked in the active group, a lock on a persistent one and its origin group's dot"
+outcome  shown_page  about group  shown_to user
+           "the page and area the active group shows, and the split it shows them at"
+outcome  browser_menus  about browser  shown_to user
+           "the + menu and the header's start menu, the tab menu and its confirmations and name dialogs, with what is enabled"
+outcome  browser_notice  about session  shown_to user
+           "the notices and toasts about browsers: a failed spawn, a CDP timeout, a failed copy, a changed binary, a failed migration, unknown metas, a directory that could not be deleted"
+outcome  cdp_env  about group  shown_to agent
+           "KABELSALAT_CDP in the tmux environment of a group's terminals: its home's endpoint, or unset; never set for a remote group"
+outcome  cli_answer  about cli  shown_to agent
+           "what a call of kabelsalat browser prints and exits with: an endpoint, a hint to poll again, the list, or an error"
