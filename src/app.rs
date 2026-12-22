@@ -33,6 +33,7 @@ use crate::overview::model::{
 use crate::overview::tagger::{self, ENV_LINKS, ENV_TAG_MARK, NodeSummary, Tags, Watermark};
 use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
+use crate::restart;
 use crate::state::{
     self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, PendingStart, RestoreStart,
     SavedGroup, SavedState, SavedTab, SidebarOrder,
@@ -186,6 +187,10 @@ const MODE_OVERVIEW: &str = "overview";
 /// granularity, so a 30 s tick shows a stale "now" for at most 89 s.
 const AGE_TICK_SECS: u32 = 30;
 
+/// How often the binary on disk is compared with the one that is running.
+/// A replacement is offered once it looked the same at two ticks in a row.
+const BINARY_TICK_SECS: u32 = 5;
+
 /// How often the tabs are matched against the claude processes running in
 /// them. Cheap (a few small files, one `list-panes`), so often enough that a
 /// crash shortly after a claude starts still knows what to resume.
@@ -203,6 +208,12 @@ const REMOTE_CLAUDE_SECS: u64 = 15;
 /// echo of the switch must never reorder an Activity-sorted sidebar. See
 /// `ActivityArm`.
 const ACTIVITY_SETTLE_MS: u64 = 750;
+
+/// How many rows at the bottom of a terminal never count as output
+/// activity. Agents keep a status line there (model, context, clock) that
+/// repaints on a timer whether or not anything happened, which would keep
+/// every such tab at "now". See `watched_rows`.
+const ACTIVITY_STATUS_ROWS: i64 = 4;
 
 /// How long after an activity stamp the sidebar re-sorts. The stamps are
 /// written by VTE callbacks outside the message loop (per output chunk), so
@@ -1001,6 +1012,17 @@ pub struct App {
     /// page of that browser goes back there. Dropped once the browser is
     /// gone or doomed.
     restart_slots: HashMap<String, u32>,
+    /// The split between the sidebar and everything else; its position is
+    /// the sidebar's width, persisted as `SavedState::sidebar_width`.
+    sidebar_paned: gtk::Paned,
+    /// The sidebar width the state file held, kept for saves made while the
+    /// sidebar is hidden and its divider says nothing.
+    sidebar_width: Option<i32>,
+    /// Watches the binary on disk; see `restart::BinaryWatch`.
+    binary_watch: restart::BinaryWatch,
+    /// Whether the binary was replaced since start-up: shows the header-bar
+    /// restart button.
+    restart_offered: bool,
     /// Wraps the window content; carries the transient failure notices that do
     /// not deserve a dialog.
     toast_overlay: adw::ToastOverlay,
@@ -1179,6 +1201,10 @@ pub enum Msg {
     TitleChanged(usize, String),
     /// Periodic recomputation of the tab age prefixes.
     AgeTick,
+    /// Periodic look at the binary on disk.
+    BinaryTick,
+    /// Restart into the binary on disk, keeping the window where it is.
+    Restart,
     /// Periodic check for disconnected hosts due for a background retry.
     RetryTick,
     /// Periodic discovery of the claude session running in each tab.
@@ -1678,8 +1704,32 @@ impl SimpleComponent for App {
                                     set_halign: gtk::Align::Start,
                                 },
                             },
+
+                            gtk::Button {
+                                add_css_class: "flat",
+                                connect_clicked[sender, primary_menu] => move |_| {
+                                    primary_menu.popdown();
+                                    sender.input(Msg::Restart);
+                                },
+
+                                #[wrap(Some)]
+                                set_child = &gtk::Label {
+                                    #[watch]
+                                    set_label: restart::menu_label(model.restart_offered),
+                                    set_halign: gtk::Align::Start,
+                                },
+                            },
                         },
                     },
+                },
+
+                pack_end = &gtk::Button {
+                    set_label: "Restart",
+                    add_css_class: "suggested-action",
+                    set_tooltip_text: Some(restart::BUTTON_TOOLTIP),
+                    #[watch]
+                    set_visible: model.restart_offered,
+                    connect_clicked => Msg::Restart,
                 },
 
                 pack_end = &gtk::Button {
@@ -1754,8 +1804,7 @@ impl SimpleComponent for App {
             #[local_ref]
             toast_overlay -> adw::ToastOverlay {
                 #[wrap(Some)]
-                set_child = &gtk::Paned {
-                    set_orientation: gtk::Orientation::Horizontal,
+                set_child = &sidebar_paned.clone() {
                     set_position: 220,
                     set_resize_start_child: false,
                     set_shrink_start_child: false,
@@ -2029,6 +2078,10 @@ impl SimpleComponent for App {
             tab_scroller: gtk::ScrolledWindow::new(),
             stack: gtk::Stack::new(),
             browser_paned: gtk::Paned::new(gtk::Orientation::Horizontal),
+            sidebar_paned: gtk::Paned::new(gtk::Orientation::Horizontal),
+            sidebar_width: None,
+            binary_watch: restart::watch(),
+            restart_offered: false,
             toast_overlay: adw::ToastOverlay::new(),
             browser_menu: gtk::PopoverMenu::from_model(None::<&gio::MenuModel>),
             cdp_shown: Rc::new(Cell::new(false)),
@@ -2101,6 +2154,7 @@ impl SimpleComponent for App {
         let tab_scroller = model.tab_scroller.clone();
         let stack = model.stack.clone();
         let browser_paned = model.browser_paned.clone();
+        let sidebar_paned = model.sidebar_paned.clone();
         let toast_overlay = model.toast_overlay.clone();
         let browser_menu = model.browser_menu.clone();
         let primary_menu = model.primary_menu.clone();
@@ -2214,6 +2268,37 @@ impl SimpleComponent for App {
         // `pending_browser_restore` not yet filled), and a crash inside that
         // window would lose every browser flag.
         model.restore_or_fresh(&sender);
+        // A restart handed its window over: same size and state, and under
+        // niri the same workspace, column and width. niri only knows the
+        // window once it is mapped, so that part waits on a worker thread.
+        if let Some(handoff) = restart::handoff_file()
+            .and_then(|path| restart::take_handoff(&path, std::process::id()))
+        {
+            if handoff.width > 0 && handoff.height > 0 {
+                root.set_default_size(handoff.width, handoff.height);
+            }
+            if handoff.maximized {
+                root.maximize();
+            }
+            if handoff.fullscreen {
+                root.fullscreen();
+            }
+            if let (Some(place), Some(socket)) = (handoff.niri, restart::niri_socket()) {
+                std::thread::spawn(move || {
+                    let pid = std::process::id();
+                    if let Err(error) = restart::niri_restore(&socket, &place, pid, crate::APP_ID) {
+                        eprintln!("kabelsalat: window not put back: {error}");
+                    }
+                });
+            }
+        }
+        let input = sender.input_sender().clone();
+        gtk::glib::timeout_add_seconds_local(BINARY_TICK_SECS, move || {
+            match input.send(Msg::BinaryTick) {
+                Ok(()) => gtk::glib::ControlFlow::Continue,
+                Err(_) => gtk::glib::ControlFlow::Break,
+            }
+        });
         // Always on, unlike the browser poll: every tab has an age.
         let input = sender.input_sender().clone();
         gtk::glib::timeout_add_seconds_local(AGE_TICK_SECS, move || {
@@ -2275,7 +2360,7 @@ impl SimpleComponent for App {
                     }
                     // Already the active tab, but its group just switched to
                     // Terminals: activate() skipped the funnel, so sync here.
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
             }
             Msg::CloseTab(id) => self.close_tab(id),
@@ -2577,6 +2662,15 @@ impl SimpleComponent for App {
                 self.refresh_overview_tabs();
                 return;
             }
+            // One stat; writes nothing.
+            Msg::BinaryTick => {
+                self.restart_offered = self.binary_watch.observe(restart::current_fingerprint());
+                return;
+            }
+            Msg::Restart => {
+                self.restart();
+                return;
+            }
             // Like the age tick: starting a retry writes nothing; its result
             // arrives as Msg::Remote, which persists as usual.
             Msg::RetryTick => {
@@ -2760,7 +2854,7 @@ impl SimpleComponent for App {
                 // mode change: the user flips the header toggle themselves.
                 self.load_overview(group_id);
                 if self.active_group() == Some(group_id) {
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
                 // save_state() at the bottom of update() persists the root
                 // and republishes the snapshot (issues included) the CLI reads.
@@ -2779,7 +2873,7 @@ impl SimpleComponent for App {
                     return; // the #[watch] echo of a switch: nothing changed
                 }
                 group.overview_mode = on;
-                self.sync_overview();
+                self.sync_overview(OverviewSync::Activated);
                 // The mode is persisted per group: fall through to the save.
             }
             Msg::ShowTab(uuid) => {
@@ -2789,7 +2883,7 @@ impl SimpleComponent for App {
                 self.leave_overview_for(id);
                 if !self.activate(id) {
                     // Already active: activate() skipped the funnel.
-                    self.sync_overview();
+                    self.sync_overview(OverviewSync::Activated);
                 }
             }
             Msg::ResolveIssue(index) => {
@@ -3081,6 +3175,10 @@ impl App {
         let broken = browsers::plan_links(&group_refs(&saved.groups), &scan);
         unlink_groups(&mut saved.groups, &broken);
         self.sidebar_visible = saved.sidebar_visible;
+        self.sidebar_width = saved.sidebar_width;
+        if let Some(width) = saved.sidebar_width {
+            self.sidebar_paned.set_position(width);
+        }
         self.sidebar_order = saved.sidebar_order;
         self.browser_split = state::saved_split(&saved);
         // Kept whether or not any tab comes back: a queued kill belongs to a
@@ -3367,6 +3465,7 @@ impl App {
                 host: g.host.clone(),
                 overview_root: g.overview_root.clone(),
                 overview_mode: g.overview_mode,
+                android_front: g.selected == Some(PaneKind::Android),
                 browser: g.browser_uuid.clone(),
             })
             .collect();
@@ -3419,6 +3518,11 @@ impl App {
             android_owner: state::android_owner_desired(live_owner, pending_owner),
             browser_split: Some(split),
             open_browsers: Some(self.open_browsers()),
+            sidebar_width: state::sidebar_width_to_save(
+                self.sidebar_visible,
+                self.sidebar_paned.position(),
+                self.sidebar_width,
+            ),
         };
         self.persist(&state);
         // Same choke point as the save, so the CLI always sees what was last
@@ -4368,7 +4472,7 @@ impl App {
         self.mark_pages();
         // Every switch path funnels through here, so this is where the new
         // active group's overview mode is restored.
-        self.sync_overview();
+        self.sync_overview(OverviewSync::Activated);
     }
 
     /// Mark every browser tab (`PaneHost::set_page_markers`): its name as
@@ -6775,10 +6879,13 @@ impl App {
         let last_activity = Rc::new(Cell::new(SystemTime::now()));
         // Capture phase and non-consuming: VTE still sees every key exactly
         // as before, byte-identical. Only Esc and Enter stamp — see
-        // `is_activity_key`.
+        // `is_activity_key`. A scroll key reopens the settle window of the
+        // output source instead, like the wheel below — see `is_scroll_key`.
+        let armed = Rc::new(ActivityArm::new());
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         keys.connect_key_pressed({
+            let armed = armed.clone();
             let last = last_activity.clone();
             let pending = self.resort_pending.clone();
             let input = sender.input_sender().clone();
@@ -6786,6 +6893,8 @@ impl App {
                 if is_activity_key(key) {
                     last.set(SystemTime::now());
                     request_resort(&pending, &input);
+                } else if is_scroll_key(key) {
+                    arm_later(&armed, armed.scrolled());
                 }
                 gtk::glib::Propagation::Proceed
             }
@@ -6799,13 +6908,18 @@ impl App {
         // after a wall-clock window started here would have closed (every
         // restored tab would then be stamped "now" and its persisted age
         // lost). Known cost: a TUI that repaints while idle (spinner, clock)
-        // keeps its tab fresh.
+        // above its status rows keeps its tab fresh.
         // A change of the grid size is not activity either: tmux repaints
         // every pane on a resize (the window settling after launch, a tab
         // first shown, the sidebar toggled), which would stamp every tab at
         // once. It reopens the settle window instead.
-        let armed = Rc::new(ActivityArm::new());
+        // The bottom `ACTIVITY_STATUS_ROWS` rows do not count at all: a
+        // status line there repaints on a timer in every tab. The signal
+        // carries no region, so the text of the rows above is compared with
+        // its previous reading — on every emission, armed or not, so the
+        // baseline is always the screen as it last was.
         let grid = Cell::new((0, 0));
+        let watch = ScreenWatch::default();
         terminal.connect_contents_changed({
             let armed = armed.clone();
             let last = last_activity.clone();
@@ -6814,16 +6928,32 @@ impl App {
             move |terminal| {
                 let resized = grid.replace((terminal.row_count(), terminal.column_count()))
                     != (terminal.row_count(), terminal.column_count());
+                let changed = watch.changed(watched_text(terminal));
                 if let Some(generation) = armed.output() {
                     arm_later(&armed, generation);
                 } else if resized {
                     arm_later(&armed, armed.disarm());
-                } else if armed.is_armed() {
+                } else if changed && armed.is_armed() {
                     last.set(SystemTime::now());
                     request_resort(&pending, &input);
                 }
             }
         });
+
+        // The wheel is not activity: reading scrollback must not make a tab
+        // "now". There is no scroll event to ignore — the stamp would come
+        // from the repaint tmux sends in answer — so each notch reopens the
+        // settle window. Capture phase and non-consuming, like the keys.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+        wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
+        wheel.connect_scroll({
+            let armed = armed.clone();
+            move |_, _, _| {
+                arm_later(&armed, armed.scrolled());
+                gtk::glib::Propagation::Proceed
+            }
+        });
+        terminal.add_controller(wheel);
 
         #[allow(deprecated)] // successor termprop API needs VTE >= 0.78 feature gates
         terminal.connect_window_title_notify({
@@ -8111,6 +8241,41 @@ impl App {
         dialog.present(Some(&self.window));
     }
 
+    /// Restart into the binary on disk. Writes the handoff for the window,
+    /// then quits the ordinary way — `shutdown` saves the state and stops
+    /// the panes — and `run()` execs once the main loop has returned.
+    fn restart(&mut self) {
+        if restart::current_fingerprint().is_none() {
+            self.show_notice(
+                "Cannot restart: the kabelsalat binary is no longer where it was started from.",
+            );
+            return;
+        }
+        let pid = std::process::id();
+        // One short exchange on niri's socket, bounded by its timeout; the
+        // window is about to go away, so there is nothing to keep responsive.
+        let niri = restart::niri_socket().and_then(|socket| {
+            restart::niri_snapshot(&socket, pid, crate::APP_ID)
+                .map_err(|error| eprintln!("kabelsalat: niri placement not read: {error}"))
+                .ok()
+        });
+        let handoff = restart::Handoff {
+            pid,
+            width: self.window.width(),
+            height: self.window.height(),
+            maximized: self.window.is_maximized(),
+            fullscreen: self.window.is_fullscreen(),
+            niri,
+        };
+        if let Some(path) = restart::handoff_file()
+            && let Err(error) = restart::write_handoff(&path, &handoff)
+        {
+            eprintln!("kabelsalat: window handoff not written: {error}");
+        }
+        restart::request();
+        relm4::main_application().quit();
+    }
+
     fn set_sidebar(&mut self, visible: bool) {
         if self.sidebar_visible == visible {
             return;
@@ -8552,6 +8717,16 @@ impl ActivityArm {
         self.disarm();
     }
 
+    /// The user scrolled: the wheel turned over the terminal, or a scroll
+    /// key was pressed (`is_scroll_key`). The answer is a repaint (tmux's
+    /// copy-mode scrollback, or the pane's program scrolling itself); that
+    /// repaint is the echo of the scroll, not activity, so the settle
+    /// window reopens and the caller `arm`s the returned
+    /// generation later.
+    fn scrolled(&self) -> u32 {
+        self.disarm()
+    }
+
     /// Output arrived. For the first output after spawn this opens the
     /// settle window and returns its generation for the caller to `arm`
     /// later; otherwise `None`, and `is_armed` says whether it counts.
@@ -8570,6 +8745,50 @@ impl ActivityArm {
             self.armed.set(true);
         }
     }
+}
+
+/// The rows whose text decides whether output is activity: the visible
+/// rows from `top` (the first one shown; non-zero only with scrollback above,
+/// i.e. without tmux) minus the bottom `ACTIVITY_STATUS_ROWS`. First and
+/// last row, both inclusive; `None` when the terminal is no taller than the
+/// status rows. Pure.
+fn watched_rows(top: i64, rows: i64) -> Option<(i64, i64)> {
+    let watched = rows - ACTIVITY_STATUS_ROWS;
+    (watched > 0).then(|| (top, top + watched - 1))
+}
+
+/// The last reading of a terminal's watched rows (`watched_rows`), which is
+/// what tells real output from a repaint of the status rows below them:
+/// `contents-changed` says only that something on the screen changed. Text
+/// only — a change of colour alone is not activity. Pure state; the reading
+/// itself is `watched_text`.
+#[derive(Debug, Default)]
+struct ScreenWatch {
+    seen: RefCell<Option<String>>,
+}
+
+impl ScreenWatch {
+    /// Record `text` as the current reading and say whether it differs from
+    /// the previous one. `None` is a terminal with nothing watched.
+    fn changed(&self, text: Option<String>) -> bool {
+        let before = self.seen.replace(text);
+        before != *self.seen.borrow()
+    }
+}
+
+/// The text of the terminal's watched rows, `None` when there are none. GTK
+/// glue for `ScreenWatch`.
+fn watched_text(terminal: &Terminal) -> Option<String> {
+    let top = terminal.vadjustment().map_or(0.0, |a| a.value()).floor() as i64;
+    let (first, last) = watched_rows(top, terminal.row_count())?;
+    let (text, _) = terminal.text_range_format(
+        vte4::Format::Text,
+        first as _,
+        0,
+        last as _,
+        terminal.column_count(),
+    );
+    Some(text.map(String::from).unwrap_or_default())
 }
 
 /// Arm `armed` for `generation` once `ACTIVITY_SETTLE_MS` have passed.
@@ -8593,6 +8812,25 @@ fn is_activity_key(key: gtk::gdk::Key) -> bool {
             | gtk::gdk::Key::Return
             | gtk::gdk::Key::KP_Enter
             | gtk::gdk::Key::ISO_Enter
+    )
+}
+
+/// Whether a key press scrolls what the pane shows: paging and line keys,
+/// which a pager, an agent's transcript view or the shell's history answer
+/// with a repaint. That repaint is the echo of reading, not activity, so the
+/// caller reopens the settle window (`ActivityArm::scrolled`) exactly as for
+/// the wheel. Typing keys are deliberately absent: their echo stays output.
+fn is_scroll_key(key: gtk::gdk::Key) -> bool {
+    matches!(
+        key,
+        gtk::gdk::Key::Page_Up
+            | gtk::gdk::Key::Page_Down
+            | gtk::gdk::Key::KP_Page_Up
+            | gtk::gdk::Key::KP_Page_Down
+            | gtk::gdk::Key::Up
+            | gtk::gdk::Key::Down
+            | gtk::gdk::Key::KP_Up
+            | gtk::gdk::Key::KP_Down
     )
 }
 
@@ -9015,19 +9253,22 @@ impl App {
     /// overview, feed the view. Reached from `sync_pane_host`, so every
     /// switch path restores the new group's mode. Coming back to the
     /// terminals hands focus to the active terminal, as `activate` does.
-    fn sync_overview(&mut self) {
+    fn sync_overview(&mut self, cause: OverviewSync) {
         // The root is read on activation whatever the group's mode: a group
         // whose data is missing (opened since the restore) or in an error
         // state (the root was absent or unreadable then) is read again, so a
         // root that appeared later recovers — unless a read is already on
-        // its way. Only the drawing stays lazy.
+        // its way. Data that just arrived is never a reason to read again.
+        // Only the drawing stays lazy.
         let unloaded = self.active_group().filter(|id| {
             self.groups.iter().any(|g| {
                 g.id == *id
-                    && g.host.is_none()
-                    && g.overview_root.is_some()
-                    && g.overview_load.is_none()
-                    && g.overview.as_ref().is_none_or(|data| data.error.is_some())
+                    && overview_read_wanted(
+                        cause,
+                        g.host.is_none() && g.overview_root.is_some(),
+                        g.overview_load.is_some(),
+                        g.overview.as_ref().map(|data| data.error.is_some()),
+                    )
             })
         });
         if let Some(group_id) = unloaded {
@@ -9228,7 +9469,7 @@ impl App {
     /// new issues. No state save: nothing here is the state file's.
     fn overview_changed(&mut self, group_id: usize) {
         if self.active_group() == Some(group_id) {
-            self.sync_overview();
+            self.sync_overview(OverviewSync::Changed);
         }
         self.publish_snapshot();
     }
@@ -9684,6 +9925,32 @@ fn on_path(program: &str, path: Option<&std::ffi::OsStr>) -> bool {
     path.is_some_and(|path| std::env::split_paths(path).any(|dir| dir.join(program).is_file()))
 }
 
+/// Why `App::sync_overview` runs: the active group or its mode was switched
+/// to, or the active group's overview data was just installed or changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OverviewSync {
+    Activated,
+    Changed,
+}
+
+/// Whether a sync reads the active group's root (again). `rooted_local`: the
+/// group is local and has a root; `pending`: a read is already on its way;
+/// `errored`: `None` while the group has no data yet, else whether its data
+/// is in an error state.
+fn overview_read_wanted(
+    cause: OverviewSync,
+    rooted_local: bool,
+    pending: bool,
+    errored: Option<bool>,
+) -> bool {
+    match cause {
+        OverviewSync::Activated => rooted_local && !pending && errored.unwrap_or(true),
+        // The data just arrived: reading again here would repeat a failed
+        // read without end.
+        OverviewSync::Changed => false,
+    }
+}
+
 /// What a directory monitor event means for the overview: a `*.md` file
 /// changed or went away, a directory appeared (created, moved in or
 /// renamed to), something other than a `*.md` file went away (the handler
@@ -9911,6 +10178,41 @@ mod tests {
                 "This group's browser: its terminals run on another host and do not get KABELSALAT_CDP"
             )
         );
+    }
+
+    #[test]
+    fn activating_a_group_reads_a_missing_or_errored_root() {
+        let wanted = |errored| overview_read_wanted(OverviewSync::Activated, true, false, errored);
+        assert!(wanted(None));
+        assert!(wanted(Some(true)));
+        assert!(!wanted(Some(false)));
+        assert!(!overview_read_wanted(
+            OverviewSync::Activated,
+            false,
+            false,
+            None
+        ));
+        assert!(!overview_read_wanted(
+            OverviewSync::Activated,
+            true,
+            true,
+            Some(true)
+        ));
+    }
+
+    /// A read that ends in an error (a root with too many directories, a
+    /// missing root) is installed and redrawn; that redraw must not read the
+    /// root again, or the failed read repeats without end.
+    #[test]
+    fn installing_overview_data_never_reads_the_root_again() {
+        for errored in [None, Some(true), Some(false)] {
+            assert!(!overview_read_wanted(
+                OverviewSync::Changed,
+                true,
+                false,
+                errored
+            ));
+        }
     }
 
     // --- overview mode ------------------------------------------------------
@@ -10904,6 +11206,34 @@ mod tests {
     }
 
     #[test]
+    fn activity_arm_wheel_scroll_reopens_the_settle_window() {
+        // The wheel goes to tmux, which repaints the pane (copy-mode
+        // scrollback, or the program's own scrolling): output that is the
+        // echo of the scroll, not activity.
+        let arm = ActivityArm::new();
+        arm.arm(arm.output().unwrap());
+        assert!(arm.is_armed());
+        let first = arm.scrolled();
+        assert!(!arm.is_armed(), "the scroll repaint must not count");
+        assert_eq!(arm.output(), None);
+        assert!(!arm.is_armed());
+        // Still scrolling: only the last notch's window arms.
+        let last = arm.scrolled();
+        arm.arm(first);
+        assert!(!arm.is_armed());
+        arm.arm(last);
+        assert!(arm.is_armed());
+    }
+
+    #[test]
+    fn activity_arm_wheel_scroll_before_attach_does_not_arm_ahead_of_it() {
+        let arm = ActivityArm::new();
+        let scroll = arm.scrolled();
+        arm.arm(scroll);
+        assert!(!arm.is_armed());
+    }
+
+    #[test]
     fn only_esc_and_enter_count_as_input_activity() {
         use gtk::gdk::Key;
         assert!(is_activity_key(Key::Escape));
@@ -10925,6 +11255,72 @@ mod tests {
         assert!(!is_activity_key(Key::Left));
         assert!(!is_activity_key(Key::Control_L));
         assert!(!is_activity_key(Key::Tab));
+    }
+
+    #[test]
+    fn the_bottom_status_rows_are_not_watched_for_activity() {
+        // 24 rows shown from the top: rows 0..=19 count, 20..=23 do not.
+        assert_eq!(watched_rows(0, 24), Some((0, 19)));
+        // With scrollback above (no tmux) the visible rows start lower.
+        assert_eq!(watched_rows(100, 24), Some((100, 119)));
+        assert_eq!(watched_rows(0, 5), Some((0, 0)));
+    }
+
+    #[test]
+    fn a_terminal_of_only_status_rows_watches_nothing() {
+        assert_eq!(watched_rows(0, 4), None);
+        assert_eq!(watched_rows(0, 1), None);
+        assert_eq!(watched_rows(0, 0), None);
+    }
+
+    #[test]
+    fn screen_watch_reports_only_a_change_of_the_watched_text() {
+        let watch = ScreenWatch::default();
+        // The attach repaint is the baseline (the gate is deaf then anyway).
+        assert!(watch.changed(Some("$ make\n".into())));
+        // A status-line repaint leaves the watched rows as they were.
+        assert!(!watch.changed(Some("$ make\n".into())));
+        assert!(!watch.changed(Some("$ make\n".into())));
+        // Real output above the status rows.
+        assert!(watch.changed(Some("$ make\ncc main.c\n".into())));
+        assert!(!watch.changed(Some("$ make\ncc main.c\n".into())));
+    }
+
+    #[test]
+    fn screen_watch_with_nothing_watched_never_reports_a_change() {
+        let watch = ScreenWatch::default();
+        assert!(!watch.changed(None));
+        assert!(!watch.changed(None));
+    }
+
+    #[test]
+    fn paging_and_line_keys_are_scroll_keys() {
+        use gtk::gdk::Key;
+        for key in [
+            Key::Page_Up,
+            Key::Page_Down,
+            Key::KP_Page_Up,
+            Key::KP_Page_Down,
+            Key::Up,
+            Key::Down,
+            Key::KP_Up,
+            Key::KP_Down,
+        ] {
+            assert!(is_scroll_key(key), "{key:?}");
+            assert!(!is_activity_key(key), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn typing_and_submitting_keys_are_not_scroll_keys() {
+        use gtk::gdk::Key;
+        // Their echo and their result stay activity.
+        assert!(!is_scroll_key(Key::a));
+        assert!(!is_scroll_key(Key::space));
+        assert!(!is_scroll_key(Key::Return));
+        assert!(!is_scroll_key(Key::Escape));
+        assert!(!is_scroll_key(Key::Left));
+        assert!(!is_scroll_key(Key::Tab));
     }
 
     #[test]

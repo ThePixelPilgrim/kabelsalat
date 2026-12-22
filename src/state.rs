@@ -68,6 +68,11 @@ pub struct SavedGroup {
     /// mode.
     #[serde(default)]
     pub overview_mode: bool,
+    /// Whether the Android pane, not the browser, was in front of this
+    /// group's pane area. `serde(default)` so older state files load with
+    /// the browser in front.
+    #[serde(default)]
+    pub android_front: bool,
     /// The uuid of the browser this group shows, a directory under
     /// `<state_dir>/browser-profiles/`. `None` = no browser linked yet.
     /// `serde(default)` so older state files load unlinked.
@@ -93,6 +98,7 @@ impl SavedGroup {
             host: None,
             overview_root: None,
             overview_mode: false,
+            android_front: false,
             browser: None,
         }
     }
@@ -284,6 +290,10 @@ pub struct SavedState {
     /// `serde(default)` so older state files load with `None`.
     #[serde(default)]
     pub open_browsers: Option<Vec<String>>,
+    /// Width of the sidebar in pixels. `serde(default)` so older state files
+    /// load with none, which is the built-in width.
+    #[serde(default)]
+    pub sidebar_width: Option<i32>,
 }
 
 /// Sidebar ordering of a group's tabs.
@@ -312,6 +322,7 @@ impl Default for SavedState {
             android_owner: None,
             browser_split: None,
             open_browsers: None,
+            sidebar_width: None,
         }
     }
 }
@@ -905,6 +916,16 @@ pub fn saved_split(saved: &SavedState) -> f64 {
     })
 }
 
+/// What `SavedState::sidebar_width` is written as: the divider's position
+/// while the sidebar is shown and laid out, else the width it had. Pure.
+pub fn sidebar_width_to_save(visible: bool, position: i32, previous: Option<i32>) -> Option<i32> {
+    if visible && position > 0 {
+        Some(position)
+    } else {
+        previous
+    }
+}
+
 /// Whether the acting group's area is visible after a quiet open (`kabelsalat
 /// browser [-g G]`): an existing area keeps its state; a first page shows
 /// only in the active group, as a CLI-opened browser always has.
@@ -1210,6 +1231,7 @@ mod tests {
                     host: None,
                     overview_root: None,
                     overview_mode: false,
+                    android_front: false,
                     browser: None,
                 },
                 SavedGroup {
@@ -1223,6 +1245,7 @@ mod tests {
                     host: None,
                     overview_root: None,
                     overview_mode: false,
+                    android_front: true,
                     browser: None,
                 },
             ],
@@ -1260,6 +1283,7 @@ mod tests {
             android_owner: Some("g-bbb".into()),
             browser_split: None,
             open_browsers: None,
+            sidebar_width: Some(310),
         }
     }
 
@@ -2162,6 +2186,7 @@ mod tests {
             host: Some("me@box".into()),
             overview_root: None,
             overview_mode: false,
+            android_front: false,
             browser: None,
         });
         // aaa/bbb/ccc are plain shells. Add a resumable claude, a claude that
@@ -2472,6 +2497,40 @@ mod tests {
         saved.active = Some("bbb".into());
         saved.groups.retain(|g| g.id != 1);
         assert_eq!(saved_split(&saved), DEFAULT_BROWSER_SPLIT);
+    }
+
+    #[test]
+    fn older_state_files_load_with_the_browser_in_front_and_no_sidebar_width() {
+        let json = r#"{
+            "groups": [{"id": 1, "name": "", "palette": 0}],
+            "tabs": [], "active": null, "sidebar_visible": true
+        }"#;
+        let state: SavedState = serde_json::from_str(json).unwrap();
+        assert!(!state.groups[0].android_front);
+        assert_eq!(state.sidebar_width, None);
+    }
+
+    #[test]
+    fn the_front_pane_and_the_sidebar_width_round_trip() {
+        let mut state = SavedState::default();
+        let mut group = SavedGroup::new(1, String::new(), 0);
+        group.android_front = true;
+        state.groups.push(group);
+        state.sidebar_width = Some(310);
+        let back: SavedState =
+            serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(back.groups[0].android_front);
+        assert_eq!(back.sidebar_width, Some(310));
+    }
+
+    #[test]
+    fn a_hidden_sidebar_keeps_the_width_it_had() {
+        // A hidden sidebar's divider reports a meaningless position.
+        assert_eq!(sidebar_width_to_save(true, 310, Some(220)), Some(310));
+        assert_eq!(sidebar_width_to_save(false, 0, Some(310)), Some(310));
+        assert_eq!(sidebar_width_to_save(false, 0, None), None);
+        // Not laid out yet.
+        assert_eq!(sidebar_width_to_save(true, 0, Some(310)), Some(310));
     }
 
     #[test]

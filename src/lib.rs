@@ -16,6 +16,7 @@ mod control;
 pub mod overview;
 pub mod remote;
 pub mod remote_worker;
+pub mod restart;
 mod resume;
 pub mod state;
 pub mod tmuxctl;
@@ -96,6 +97,9 @@ fn instance_is_running() -> Result<bool, String> {
 }
 
 pub fn run() {
+    // First thing, while /proc/self/exe still names the binary this process
+    // was started from.
+    restart::init();
     // args_os + lossy conversion, not args(): the latter panics on non-UTF-8
     // arguments, which would abort with an undocumented exit code instead of
     // one of cli::EXIT_*. handle_command_line in control.rs already does the
@@ -196,5 +200,12 @@ pub fn run() {
     adw::init().expect("failed to initialise libadwaita");
 
     relm4::set_global_css(APP_CSS);
-    RelmApp::from_app(app).with_args(args).run::<app::App>(());
+    RelmApp::from_app(app)
+        .with_args(args.clone())
+        .run::<app::App>(());
+    // The main loop is over and `shutdown` has saved the state: a requested
+    // restart replaces this process by the binary on disk.
+    if let Some(error) = restart::exec_if_requested(&args) {
+        eprintln!("kabelsalat: restart failed: {error}");
+    }
 }

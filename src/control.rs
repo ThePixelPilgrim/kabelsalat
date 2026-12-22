@@ -101,6 +101,16 @@ pub fn request_rename(group_uuid: String, name: String) -> bool {
         .is_ok()
 }
 
+/// Ask the component to restart in place, as its primary menu's item does.
+/// Returns false when there is no component to ask, or when it has already
+/// shut down.
+pub fn request_restart() -> bool {
+    let Some(control) = CONTROL.get() else {
+        return false;
+    };
+    control.sender.send(Msg::Restart).is_ok()
+}
+
 /// Ask the component to bring up a group's browser. Returns false when there
 /// is no component to ask, or when it has already shut down.
 pub fn request_open_browser(group_uuid: String) -> bool {
@@ -238,6 +248,20 @@ pub fn handle_command_line(
                 return glib::ExitCode::new(cli::EXIT_NOT_RUNNING);
             }
         }
+        // Only queued: the reply with the exit status leaves when this
+        // handler returns, before the component shuts down and execs.
+        Some(Action::Restart) => {
+            if let Some(refused) =
+                cli::check_restart(crate::restart::current_fingerprint().is_some())
+            {
+                command_line.printerr_literal(&refused.stderr);
+                return glib::ExitCode::new(refused.code);
+            }
+            if !request_restart() {
+                command_line.printerr_literal("kabelsalat: no window to restart\n");
+                return glib::ExitCode::new(cli::EXIT_NOT_RUNNING);
+            }
+        }
         // The endpoint arrives in the group's tmux sessions once the browser
         // is up; the caller reads it from there, so nothing is printed.
         Some(Action::OpenBrowser { group_uuid }) => {
@@ -333,6 +357,11 @@ mod tests {
     #[test]
     fn a_rename_request_without_a_gui_is_refused() {
         assert!(!request_rename("aaa-111".into(), "frontend".into()));
+    }
+
+    #[test]
+    fn a_restart_request_without_a_gui_is_refused() {
+        assert!(!request_restart());
     }
 
     #[test]
