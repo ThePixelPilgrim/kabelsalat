@@ -968,6 +968,43 @@ pub fn sidebar_width_to_save(visible: bool, position: i32, previous: Option<i32>
     }
 }
 
+/// Who asks to start one named, stopped browser.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StartAsker {
+    /// The `+` menu's Start: the person, in the active group.
+    Menu,
+    /// `kabelsalat browser <name>`: an agent, from outside.
+    Cli,
+}
+
+/// What starting a named browser does in the app.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartPlan {
+    /// Start it (`Event::Start`, or queued behind start-up maintenance).
+    pub start: bool,
+    /// Select it in the active group and show that group's area.
+    pub show_in_active: bool,
+    /// Focus follows (`focus_panes_or_terminal`).
+    pub focus: bool,
+}
+
+/// The plan of a start of browser `stopped` or not, asked by `asker`. Only
+/// a stopped browser is started. The menu's start shows it in the active
+/// group and focuses it; the CLI's is quiet: it selects nothing, shows no
+/// area and moves no focus (its home groups without a selection select the
+/// page when it joins, `selection_after_open`). Pure.
+pub fn start_plan(asker: StartAsker, stopped: bool) -> StartPlan {
+    let interactive = match asker {
+        StartAsker::Menu => true,
+        StartAsker::Cli => false,
+    };
+    StartPlan {
+        start: stopped,
+        show_in_active: stopped && interactive,
+        focus: stopped && interactive,
+    }
+}
+
 /// Whether the acting group's area is visible after a quiet open (`kabelsalat
 /// browser [-g G]`): an existing area keeps its state; a first page shows
 /// only in the active group, as a CLI-opened browser always has.
@@ -2998,6 +3035,36 @@ mod tests {
     }
 
     // sdlint: proves a_cli_start_steals_nothing
+    #[test]
+    fn a_named_start_acts_only_on_a_stopped_browser_and_the_cli_one_is_quiet() {
+        for asker in [StartAsker::Menu, StartAsker::Cli] {
+            assert_eq!(
+                start_plan(asker, false),
+                StartPlan {
+                    start: false,
+                    show_in_active: false,
+                    focus: false
+                }
+            );
+        }
+        assert_eq!(
+            start_plan(StartAsker::Menu, true),
+            StartPlan {
+                start: true,
+                show_in_active: true,
+                focus: true
+            }
+        );
+        assert_eq!(
+            start_plan(StartAsker::Cli, true),
+            StartPlan {
+                start: true,
+                show_in_active: false,
+                focus: false
+            }
+        );
+    }
+
     #[test]
     fn a_quiet_open_shows_the_area_only_for_the_active_groups_first_pane() {
         assert!(quiet_open_visible(false, true, false));

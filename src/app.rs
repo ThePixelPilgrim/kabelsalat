@@ -36,7 +36,7 @@ use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
 use crate::restart;
 use crate::state::{
     self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, PendingStart, RestoreStart,
-    SavedGroup, SavedState, SavedTab, SidebarOrder,
+    SavedGroup, SavedState, SavedTab, SidebarOrder, StartAsker,
 };
 use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl, TmuxError};
 
@@ -5049,24 +5049,43 @@ impl App {
     /// start-up maintenance is done (the menu offers no Start then, but one
     /// may arrive anyway) the start is queued, the area already showing it.
     fn start_browser(&mut self, uuid: &str) {
+        self.start_named(uuid, StartAsker::Menu);
+    }
+
+    /// Start stopped browser `uuid` for `asker`, as `state::start_plan`
+    /// says: the menu's shows it in the active group and focuses it, the
+    /// CLI's is quiet. Behind start-up maintenance the start is queued.
+    fn start_named(&mut self, uuid: &str, asker: StartAsker) {
         let stopped = self
             .browsers
             .get(uuid)
             .is_some_and(|model| model.run_state() == RunState::Stopped);
-        if !stopped {
+        let plan = state::start_plan(asker, stopped);
+        if !plan.start {
             return;
         }
-        self.show_in_active(PaneKind::Browser(uuid.to_string()));
+        if plan.show_in_active {
+            self.show_in_active(PaneKind::Browser(uuid.to_string()));
+        }
         match browsers::spawn_gate(self.browser_maintenance_done) {
             SpawnGate::Now => self.browser_event(uuid, Event::Start),
             SpawnGate::Queue => {
                 let start = PendingStart::Browser(uuid.to_string());
                 queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
-                self.queued_by_user.insert(start, QueuedStart::Menu);
+                match asker {
+                    StartAsker::Menu => {
+                        self.queued_by_user.insert(start, QueuedStart::Menu);
+                    }
+                    StartAsker::Cli => {
+                        self.queued_by_user.entry(start).or_insert(QueuedStart::Cli);
+                    }
+                }
             }
         }
         self.sync_pane_host();
-        self.focus_panes_or_terminal();
+        if plan.focus {
+            self.focus_panes_or_terminal();
+        }
     }
 
     /// "Rename…" confirmed: `Event::Rename` to browser `uuid`, the name
@@ -6338,22 +6357,7 @@ impl App {
     /// start is queued as a CLI start. A browser that is not stopped (the
     /// CLI decided against a snapshot copy) is left alone.
     fn open_named_browser(&mut self, uuid: &str) {
-        let stopped = self
-            .browsers
-            .get(uuid)
-            .is_some_and(|model| model.run_state() == RunState::Stopped);
-        if !stopped {
-            return;
-        }
-        match browsers::spawn_gate(self.browser_maintenance_done) {
-            SpawnGate::Now => self.browser_event(uuid, Event::Start),
-            SpawnGate::Queue => {
-                let start = PendingStart::Browser(uuid.to_string());
-                queue_browser_spawn(&mut self.pending_browser_restore, start.clone());
-                self.queued_by_user.entry(start).or_insert(QueuedStart::Cli);
-            }
-        }
-        self.sync_pane_host();
+        self.start_named(uuid, StartAsker::Cli);
     }
 
     /// A group's name for messages, or its uuid when it has none.
