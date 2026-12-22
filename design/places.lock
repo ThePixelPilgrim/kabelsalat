@@ -1,0 +1,299 @@
+# sdlint place record 1
+# sdlint changes 2026-12-22-explanations
+# sdlint changes 2026-12-22-finding-explanations-state-the-condition
+# sdlint changes 2026-12-22-view-page
+BrowserActions	src/app.rs#App::browser_action	afb1613612019a93	ca449f5
+BrowserActions	src/app.rs#App::open_browser	6e4676a82ccb37ad	ca449f5
+BrowserActions	src/app.rs#App::open_named_browser	e8f5ecff0895e330	ca449f5
+BrowserActions	src/app.rs#App::prune_empty_groups	015b835dd08ec237	ca449f5
+BrowserActions	src/app.rs#App::restore_browser	c3b33bb6f023e204	ca449f5
+BrowserActions	src/app.rs#App::toggle_browser	f09d4aba92119100	ca449f5
+BrowserActions	src/app.rs#queue_browser_spawn	c31984e243ef5d61	ca449f5
+BrowserActions	src/state.rs#PendingStart	600be4630fcb025a	ca449f5
+BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"	src/app.rs#App::create_new_browser	179d62d43939bbe5	ca449f5
+BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"	src/state.rs#PendingStart	600be4630fcb025a	ca449f5
+BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"	src/state.rs#queued_names	d5d619d0fa556685	ca449f5
+BrowserActions "a New browser chosen before start-up maintenance is queued with its uuid, selected in the acting group, its name taken while it waits, and created when maintenance is done if the name is still free; it serves only the groups that selected it and is not listed among the open browsers"	src/state.rs#start_serves	166234ad4475bf1f	ca449f5
+BrowserActions "a named start from the CLI acts only on a stopped browser, quietly: no focus, no raise, no group switch and no area shown"	src/app.rs#App::open_named_browser	e8f5ecff0895e330	ca449f5
+BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"	src/app.rs#App::prune_empty_groups	015b835dd08ec237	ca449f5
+BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"	src/state.rs#in_use_elsewhere	314b0ba873ad1bdd	ca449f5
+BrowserActions "a pruned group's browsers whose origin it was are told; one still a home or the selection of a remaining group stays as it is without an origin; otherwise an ephemeral one is deleted and a persistent one stopped and kept"	src/state.rs#origin_removals	dd9ca70f78ce0d18	ca449f5
+BrowserActions "a start asked before start-up maintenance is queued once and runs when it is done; hiding the area cancels every queued start that serves the group"	src/app.rs#cancel_queued_spawns	5bb5c38450182eb9	ca449f5
+BrowserActions "a start asked before start-up maintenance is queued once and runs when it is done; hiding the area cancels every queued start that serves the group"	src/app.rs#queue_browser_spawn	c31984e243ef5d61	ca449f5
+BrowserActions "a start asked before start-up maintenance is queued once and runs when it is done; hiding the area cancels every queued start that serves the group"	src/state.rs#start_serves	166234ad4475bf1f	ca449f5
+BrowserActions "pruning Android's owner stops Android; Alt-3 elsewhere selects its running page without taking ownership"	src/android.rs#key_step	6c3d9dd4008f5f3d	ca449f5
+BrowserActions "pruning Android's owner stops Android; Alt-3 elsewhere selects its running page without taking ownership"	src/app.rs#App::toggle_android	c98da9b27bbfd946	ca449f5
+BrowserCli	src/app.rs#App::publish_snapshot	ec5022c8fef6a89b	ca449f5
+BrowserCli	src/browsers.rs#cli_browsers	a0e510d74fa1e815	ca449f5
+BrowserCli	src/cli.rs#BrowserCmd	b50c961a43164c49	ca449f5
+BrowserCli	src/cli.rs#Snapshot	b1cd5d8259038b68	ca449f5
+BrowserCli	src/cli.rs#browser_argv	574bded15c4a081c	ca449f5
+BrowserCli	src/cli.rs#dispatch	c434228b7af55608	ca449f5
+BrowserCli	src/cli.rs#parse_browser	5c0d2fb21e06ce71	ca449f5
+BrowserCli	src/cli.rs#resolve_browser	04902c2826663cf7	ca449f5
+BrowserCli	src/control.rs#publish	6bade348f49fd753	ca449f5
+BrowserCli	src/control.rs#request_start_browser	cedd5434f16ecfff	ca449f5
+BrowserCli	src/control.rs#snapshot	cb3212c41088ed07	ca449f5
+BrowserCli "a name together with --group, and list followed by anything, are usage errors; list is always the subcommand"	src/cli.rs#parse_browser	5c0d2fb21e06ce71	ca449f5
+BrowserCli "a ready browser prints its endpoint; a starting one prints a hint on stderr and exits 0 with empty stdout; a stopped one does the same and asks the GUI to start it; a doomed one exits 4; none or several exit 3"	src/cli.rs#dispatch	c434228b7af55608	ca449f5
+BrowserCli "a selector matches an exact uuid first, then an exact, case-sensitive name; several names are ambiguous and list their uuids"	src/cli.rs#resolve_browser	04902c2826663cf7	ca449f5
+BrowserCli "each of the three forms is forwarded to the running instance rebuilt whole, so a name is never dropped"	src/cli.rs#browser_argv	574bded15c4a081c	ca449f5
+BrowserCli "list prints one tab-separated line per browser: uuid, name, origin group or -, running or stopped, persistent or ephemeral, endpoint or -"	src/cli.rs#dispatch	c434228b7af55608	ca449f5
+BrowserCli "no command of the CLI saves, resets, deletes or renames a browser"	src/cli.rs#Action	94ddf4d34a138edb	ca449f5
+BrowserCli "no command of the CLI saves, resets, deletes or renames a browser"	src/cli.rs#parse_browser	5c0d2fb21e06ce71	ca449f5
+BrowserCli "the poll hint repeats the selector as typed, shell-quoted where needed"	src/cli.rs#shell_quote	82db7df40e72287d	ca449f5
+BrowserCli "the snapshot holds every browser with a model, doomed ones included, in strip order, then stopped ones in start-menu order, then the rest; it is republished after every browser change"	src/app.rs#App::publish_snapshot	ec5022c8fef6a89b	ca449f5
+BrowserCli "the snapshot holds every browser with a model, doomed ones included, in strip order, then stopped ones in start-menu order, then the rest; it is republished after every browser change"	src/browsers.rs#cli_browsers	a0e510d74fa1e815	ca449f5
+BrowserDirectory	src/app.rs#App::exec_copy	d35c67a047d46733	ca449f5
+BrowserDirectory	src/app.rs#App::exec_remove_dir	f04205fedbeab02c	ca449f5
+BrowserDirectory	src/browser.rs#remove_dir_in_background	0943a9740a8d04c5	ca449f5
+BrowserDirectory	src/browsers.rs#BrowserMeta	6f4cdf8c250215c4	ca449f5
+BrowserDirectory	src/browsers.rs#copy_profile	1f6ca1488bdb8f54	ca449f5
+BrowserDirectory	src/browsers.rs#read_meta	87e83c7a67c1597c	ca449f5
+BrowserDirectory	src/browsers.rs#swap_copy	392bebdb95c3c9e3	ca449f5
+BrowserDirectory	src/browsers.rs#write_meta	6b41b90f867ac2ac	ca449f5
+BrowserDirectory "Delete completely of a browser still owed its migration rename also removes the owed old directory, whether it finishes at once or at exit, and keeps it while the browser directory itself could not be moved aside"	src/app.rs#App::owed_old	4020487dc297d379	ca449f5
+BrowserDirectory "Delete completely of a browser still owed its migration rename also removes the owed old directory, whether it finishes at once or at exit, and keeps it while the browser directory itself could not be moved aside"	src/browser.rs#ExitRemoval	dde9aa28a6d13b5f	ca449f5
+BrowserDirectory "Delete completely of a browser still owed its migration rename also removes the owed old directory, whether it finishes at once or at exit, and keeps it while the browser directory itself could not be moved aside"	src/browsers.rs#owed_old_dir	628b74857d543438	ca449f5
+BrowserDirectory "a directory is removed by a rename to trash first and a delete on a worker thread; a persistent browser whose directory could not be moved aside is reported with its path"	src/browser.rs#remove_dir_in_background	0943a9740a8d04c5	ca449f5
+BrowserDirectory "a directory is removed by a rename to trash first and a delete on a worker thread; a persistent browser whose directory could not be moved aside is reported with its path"	src/browsers.rs#delete_failure_notice	cd4d8a05a850580c	ca449f5
+BrowserDirectory "meta.json is written atomically, with the directory created 0700, before profile/ exists; unknown fields are ignored on read and a meta this version did not create is never rewritten"	src/browsers.rs#read_meta	87e83c7a67c1597c	ca449f5
+BrowserDirectory "meta.json is written atomically, with the directory created 0700, before profile/ exists; unknown fields are ignored on read and a meta this version did not create is never rewritten"	src/browsers.rs#write_meta	6b41b90f867ac2ac	ca449f5
+BrowserDirectory "save and reset copy into a .tmp, sync it, rename the old target to .old, put the copy in place and only then delete .old; on failure the previous target is untouched"	src/browsers.rs#swap_copy	392bebdb95c3c9e3	ca449f5
+BrowserDirectory "save and reset copy into a .tmp, sync it, rename the old target to .old, put the copy in place and only then delete .old; on failure the previous target is untouched"	src/browsers.rs#swap_copy_by	aace647c6eb2ecb5	ca449f5
+BrowserDirectory "the copy follows no symlink, skips Chromium's lock files and regenerable caches, keeps file modes and creates directories 0700"	src/browsers.rs#CACHE_DIRS	306759ee7af6136d	ca449f5
+BrowserDirectory "the copy follows no symlink, skips Chromium's lock files and regenerable caches, keeps file modes and creates directories 0700"	src/browsers.rs#copy_profile	1f6ca1488bdb8f54	ca449f5
+BrowserLifecycle	src/browsers.rs#BrowserModel	ebd9df1994b6c5f7	ca449f5
+BrowserLifecycle	src/browsers.rs#BrowserModel::create	01eaff97ae90b264	ca449f5
+BrowserLifecycle	src/browsers.rs#BrowserModel::load	4aa2f7c684c89012	ca449f5
+BrowserLifecycle	src/browsers.rs#BrowserModel::step	2f2a44981048e4ef	ca449f5
+BrowserLifecycle	src/browsers.rs#EphemeralLife	caa725f6ea09d44a	ca449f5
+BrowserLifecycle	src/browsers.rs#Identity	fef5eb7b067476bb	ca449f5
+BrowserLifecycle	src/browsers.rs#PersistentLife	5a9d9e54ac79dc85	ca449f5
+BrowserLifecycle "OriginRemoved with keep only clears the origin and writes the meta; without keep it closes a persistent browser and deletes an ephemeral one; afterwards the origin is none or the browser is gone or doomed"	src/browsers.rs#BrowserModel::on_origin_kept	0761797ef1cfd685	ca449f5
+BrowserLifecycle "OriginRemoved with keep only clears the origin and writes the meta; without keep it closes a persistent browser and deletes an ephemeral one; afterwards the origin is none or the browser is gone or doomed"	src/browsers.rs#BrowserModel::on_origin_removed	880dbba035124c40	ca449f5
+BrowserLifecycle "Rename changes only the name and writes the meta, and does nothing in a doomed state"	src/browsers.rs#BrowserModel::on_rename	4d1888f3ae04cb6b	ca449f5
+BrowserLifecycle "Save baseline turns an ephemeral browser persistent before its stop and copy, keeping uuid, port, binary and token, with the meta written first; a persistent browser never becomes ephemeral"	src/browsers.rs#BrowserModel::on_save_baseline	118a67eb06a2aa48	ca449f5
+BrowserLifecycle "a browser without an endpoint 10 s after its start is stopped with a notice and forgets its port; otherwise every spawn carries the session's port and the pinned binary"	src/browsers.rs#BrowserModel::on_cdp_timeout	0ef9c053b95a70f5	ca449f5
+BrowserLifecycle "a browser without an endpoint 10 s after its start is stopped with a notice and forgets its port; otherwise every spawn carries the session's port and the pinned binary"	src/browsers.rs#spawn_effect	5a7611e66c471dfe	ca449f5
+BrowserLifecycle "a copy runs only after a clean stop, never on an ephemeral browser, and never a reset without a saved baseline; the baseline changes only to saved, only by a successful save"	src/browsers.rs#BrowserModel::on_copy_done	73b1308dd38d0647	ca449f5
+BrowserLifecycle "a copy runs only after a clean stop, never on an ephemeral browser, and never a reset without a saved baseline; the baseline changes only to saved, only by a successful save"	src/browsers.rs#BrowserModel::on_reset_to_baseline	cde005e10ff6de56	ca449f5
+BrowserLifecycle "a doomed browser only ends: no event leads out of the doomed set and none spawns it; wants_running and doomed are never both true"	src/browsers.rs#BrowserModel::doomed	c44985035afea69f	ca449f5
+BrowserLifecycle "a doomed browser only ends: no event leads out of the doomed set and none spawns it; wants_running and doomed are never both true"	src/browsers.rs#BrowserModel::wants_running	a334b235e4ca1d9f	ca449f5
+BrowserLifecycle "an ephemeral browser has no stopped state and never copies; stopping one ends it and removes its directory"	src/browsers.rs#EphemeralLife	caa725f6ea09d44a	ca449f5
+BrowserLifecycle "an ephemeral browser has no stopped state and never copies; stopping one ends it and removes its directory"	src/browsers.rs#stop_ephemeral	c17e24c0367832cd	ca449f5
+BrowserLifecycle "an event that carries a token other than the current incarnation's changes nothing and emits nothing"	src/browsers.rs#BrowserModel::step	2f2a44981048e4ef	ca449f5
+BrowserLifecycle "an event that carries a token other than the current incarnation's changes nothing and emits nothing"	src/browsers.rs#Token	55239a5510bfabc8	ca449f5
+BrowserLifecycle "an event that carries a token other than the current incarnation's changes nothing and emits nothing"	src/browsers.rs#TokenSource::next	071b79e690640d7d	ca449f5
+BrowserLifecycle "every pair of state and event is stepped by a test against transition tables encoded apart from the code"	src/browsers.rs#tests	c21bd77795f8c1dd	ca449f5
+BrowserLifecycle "the directory is removed exactly when the model is gone, and of a persistent browser only on Delete completely or from a doomed state"	src/browsers.rs#BrowserModel::on_delete	0f1f9bbba4d953b0	ca449f5
+BrowserLifecycle "the directory is removed exactly when the model is gone, and of a persistent browser only on Delete completely or from a doomed state"	src/browsers.rs#gone	d42287364ef9b3c6	ca449f5
+BrowserMenus	src/browsers.rs#Menu	06b476eddf2a2cb9	ca449f5
+BrowserMenus	src/browsers.rs#auto_name	ffe596ec38355422	ca449f5
+BrowserMenus	src/browsers.rs#check_name	5d3b60e73a54c814	ca449f5
+BrowserMenus	src/browsers.rs#confirm	e793104a575ffbd7	ca449f5
+BrowserMenus	src/browsers.rs#name_base	3c434feddc31a41f	ca449f5
+BrowserMenus	src/browsers.rs#start_menu	ba9dd78896829121	ca449f5
+BrowserMenus	src/browsers.rs#submenu_entries	ee46ecf163ecbc15	ca449f5
+BrowserMenus "Save, Reset and Delete, New browser and Start are held until start-up maintenance is done; Rename is not"	src/browsers.rs#Menu::gated	30fb0d53029b9aa9	ca449f5
+BrowserMenus "Save, Reset and Delete, New browser and Start are held until start-up maintenance is done; Rename is not"	src/browsers.rs#action_allowed	c42926e628a2c0d9	ca449f5
+BrowserMenus "Update baseline, Reset and Delete completely ask for a confirmation; a first Save baseline and Close do not, also for another group's home"	src/browsers.rs#confirm	e793104a575ffbd7	ca449f5
+BrowserMenus "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"	src/browsers.rs#check_name	5d3b60e73a54c814	ca449f5
+BrowserMenus "a new or changed name is trimmed, non-empty, free of control characters, does not start with -, is not list, and is unique exactly and case-sensitively; legacy names are shown as they are"	src/browsers.rs#display_name	ec4800dadccc47d7	ca449f5
+BrowserMenus "the start menu lists stopped persistent browsers by origin group in sidebar order, then No group, by name then uuid; New browser comes first; the header popover carries the same menu"	src/browsers.rs#start_entries	ff56b3f5dda9edca	ca449f5
+BrowserMenus "the start menu lists stopped persistent browsers by origin group in sidebar order, then No group, by name then uuid; New browser comes first; the header popover carries the same menu"	src/browsers.rs#start_menu	ba9dd78896829121	ca449f5
+BrowserMenus "the tab menu acts on the clicked tab's browser, not on the active group's"	src/app.rs#PaneHost::new	5bc596417fe25dbc	ca449f5
+BrowserMenus "the tab menu acts on the clicked tab's browser, not on the active group's"	src/app.rs#browser_menu_msg	eab0360d2191405b	ca449f5
+BrowserRunner	src/app.rs#App::browser_event	08d8e23e8fe26f1c	ca449f5
+BrowserRunner	src/app.rs#App::browser_run	0863a31f403bef3c	ca449f5
+BrowserRunner	src/app.rs#App::commit_browser	d086fc6a236ce3a5	ca449f5
+BrowserRunner	src/app.rs#App::run_effect	94975e4ab4c93f02	ca449f5
+BrowserRunner "a failed meta write is a toast and is retried, except for a browser that is gone or doomed"	src/app.rs#App::exec_write_meta	863fbe8fe654f183	ca449f5
+BrowserRunner "a failed meta write is a toast and is retried, except for a browser that is gone or doomed"	src/browsers.rs#meta_to_retry	f8619cb90bec66a7	ca449f5
+BrowserRunner "an ephemeral browser turning persistent has its meta on disk before the new model is installed, or the step is undone and the user told"	src/app.rs#App::commit_browser	d086fc6a236ce3a5	ca449f5
+BrowserRunner "an ephemeral browser turning persistent has its meta on disk before the new model is installed, or the step is undone and the user told"	src/browsers.rs#commit	4bbc27db678ba8ce	ca449f5
+BrowserRunner "an ephemeral browser turning persistent has its meta on disk before the new model is installed, or the step is undone and the user told"	src/browsers.rs#meta_first	190598cc2461792c	ca449f5
+BrowserRunner "events are taken from one queue in a loop, never by recursion, and a synchronous effect queues its result event"	src/app.rs#App::browser_run	0863a31f403bef3c	ca449f5
+BrowserRunner "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"	src/app.rs#App::exec_notice	81d9c14ff7d71cbf	ca449f5
+BrowserRunner "failed spawns of the start-up batch, and changed binaries, are shown once as one dialog when the batch is done; a start the user queued always shows its failure"	src/browsers.rs#notice_show	b6b46bfa8a780af5	ca449f5
+BrowserRunner "the executor decides nothing: one exhaustive match hands each effect to its exec helper"	src/app.rs#App::run_effect	94975e4ab4c93f02	ca449f5
+EndpointFanOut	src/app.rs#App::endpoint_groups	3c26edba2148b580	ca449f5
+EndpointFanOut	src/app.rs#App::exec_publish_endpoint	4c210c785eb9b101	ca449f5
+EndpointFanOut	src/app.rs#App::exec_unpublish_endpoint	606aaa2623e32f60	ca449f5
+EndpointFanOut	src/state.rs#endpoint_groups	bbb9731dcfab4732	ca449f5
+EndpointFanOut "a browser's endpoint is set in every local group whose home it is when it is ready, and unset in all of them when it stops"	src/app.rs#App::exec_publish_endpoint	4c210c785eb9b101	ca449f5
+EndpointFanOut "a browser's endpoint is set in every local group whose home it is when it is ready, and unset in all of them when it stops"	src/app.rs#App::exec_unpublish_endpoint	606aaa2623e32f60	ca449f5
+EndpointFanOut "a browser's endpoint is set in every local group whose home it is when it is ready, and unset in all of them when it stops"	src/state.rs#endpoint_groups	bbb9731dcfab4732	ca449f5
+EndpointFanOut "a remote group keeps a local home but never gets KABELSALAT_CDP"	src/app.rs#App::cdp_env_set	83b7a09d38d02452	ca449f5
+EndpointFanOut "a remote group keeps a local home but never gets KABELSALAT_CDP"	src/app.rs#App::session_env_refresh	63dea490b8a884d5	ca449f5
+EndpointFanOut "a remote group keeps a local home but never gets KABELSALAT_CDP"	src/state.rs#endpoint_groups	bbb9731dcfab4732	ca449f5
+EndpointFanOut "the endpoint stays the same across a save or reset restart within a session"	src/browsers.rs#BrowserModel::on_cdp_ready	8a4fb3a1c8706cd6	ca449f5
+EndpointFanOut "the endpoint stays the same across a save or reset restart within a session"	src/browsers.rs#spawn_effect	5a7611e66c471dfe	ca449f5
+HomeLinks	src/app.rs#App::create_home	1959be728e43461a	ca449f5
+HomeLinks	src/app.rs#App::start_home	be511c8be43d48dc	ca449f5
+HomeLinks	src/app.rs#Group::browser_uuid	f583717033e97b19	ca449f5
+HomeLinks	src/browsers.rs#home_candidates	e1938a8b305fae73	ca449f5
+HomeLinks	src/browsers.rs#home_choice	4834a764366b451b	ca449f5
+HomeLinks "a group rename renames no browser"	src/browsers.rs#BrowserModel::on_rename	4d1888f3ae04cb6b	ca449f5
+HomeLinks "a group that needs a home adopts the first persistent, non-doomed browser named exactly its name base, running or not; a group without a real name, and any group without such a browser, gets a new ephemeral one with a free name"	src/browsers.rs#home_choice	4834a764366b451b	ca449f5
+HomeLinks "a home is cleared when its browser is gone or doomed; a stopped persistent home is kept"	src/app.rs#App::browser_run	0863a31f403bef3c	ca449f5
+HomeLinks "several groups may share a home; only the start of a group's own home makes a browser its home"	src/app.rs#App::start_home	be511c8be43d48dc	ca449f5
+HomeLinks restart_keeps(home_link)	src/state.rs#SavedGroup::browser	025a5e9fa327c15b	ca449f5
+PaneHost	src/app.rs#App::remove_browser_page	0d9607254af9bb18	ca449f5
+PaneHost	src/app.rs#App::sync_pane_host	17b58fdefb894eea	ca449f5
+PaneHost	src/app.rs#PaneHost	12b12ebf34dd295c	ca449f5
+PaneHost	src/app.rs#PaneHost::add	76c2eb41daeb5a0e	ca449f5
+PaneHost	src/app.rs#PaneHost::remove	cc7af65515819373	ca449f5
+PaneHost	src/app.rs#PaneHost::set_page_markers	538482018f9ce5dd	ca449f5
+PaneHost	src/state.rs#PaneKind	055cfd618ee1a063	ca449f5
+PaneHost "a page joins the host when its process starts, even while the browser is still starting, and leaves it when its process stops; it never leaves the one tab view"	src/app.rs#App::exec_spawn	6bbf3b4c87b28a85	ca449f5
+PaneHost "a page joins the host when its process starts, even while the browser is still starting, and leaves it when its process stops; it never leaves the one tab view"	src/app.rs#App::remove_browser_page	0d9607254af9bb18	ca449f5
+PaneHost "a page removed while its browser still wants to run keeps its strip position and comes back there; the slot is given up when the browser is gone, doomed, or settles stopped"	src/app.rs#App::remove_browser_page	0d9607254af9bb18	ca449f5
+PaneHost "a page removed while its browser still wants to run keeps its strip position and comes back there; the slot is given up when the browser is gone, doomed, or settles stopped"	src/state.rs#restart_given_up	83a51c61f28d1e6d	ca449f5
+PaneHost "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"	src/app.rs#App::mark_pages	e7735f444fe5cd8a	ca449f5
+PaneHost "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"	src/browsers.rs#display_name	ec4800dadccc47d7	ca449f5
+PaneHost "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"	src/browsers.rs#tab_title	988a18c681e2dceb	ca449f5
+PaneHost "in the active group the home's tab is titled with · home; every tab carries its origin group's dot, grey without one, and a persistent one the lock"	src/state.rs#dot_rgba	7ca1b642aff4e9ac	ca449f5
+PaneHost "the host is the end child of the split exactly while the active group's area is visible and the host has a page, and is never put into another parent"	src/app.rs#App::sync_pane_host	17b58fdefb894eea	ca449f5
+PaneHost restart_keeps(browser_split)	src/state.rs#saved_split	c0bdd535cb733eda	ca449f5
+PaneSelection	src/app.rs#App::open_selections	46a8aa71e323f74e	ca449f5
+PaneSelection	src/app.rs#App::settle_areas	9c6030ca3999f98d	ca449f5
+PaneSelection	src/app.rs#Group::selected	6c19b8b2d6549430	ca449f5
+PaneSelection	src/app.rs#area_wants_running	db725efff766b159	ca449f5
+PaneSelection	src/app.rs#settled_area	4f0681537d8217c4	ca449f5
+PaneSelection	src/state.rs#quiet_open_visible	35dda79057081eef	ca449f5
+PaneSelection	src/state.rs#resolve_selection	d4a0ccbe2c3369d2	ca449f5
+PaneSelection	src/state.rs#selection_after_close	13a48a5e10bae10a	ca449f5
+PaneSelection	src/state.rs#selection_after_open	d9dd0457d0366ba2	ca449f5
+PaneSelection "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"	src/app.rs#App::toggle_browser	f09d4aba92119100	ca449f5
+PaneSelection "Alt-2 hides a visible area, or shows the area with the home selected, starting or creating the home when it has no page"	src/state.rs#browser_key_step	d817a43b45c99e46	ca449f5
+PaneSelection "a group shows its selection while that page is open, else its home's page, else the first page"	src/state.rs#resolve_selection	d4a0ccbe2c3369d2	ca449f5
+PaneSelection "a saved selection is applied at start-up only when its page comes back with the restore, otherwise the group resolves to its home; a saved android_front without a selection reads as Android selected"	src/state.rs#SavedGroup::saved_selection	b03ee3b41cc8ab18	ca449f5
+PaneSelection "a saved selection is applied at start-up only when its page comes back with the restore, otherwise the group resolves to its home; a saved android_front without a selection reads as Android selected"	src/state.rs#restored_selection	1f18424034d8925c	ca449f5
+PaneSelection "an area visible with nothing in the host stays so only while its home or selected browser wants to run or a start for it is queued; settling only ever hides"	src/app.rs#area_wants_running	db725efff766b159	ca449f5
+PaneSelection "an area visible with nothing in the host stays so only while its home or selected browser wants to run or a start for it is queued; settling only ever hides"	src/app.rs#settled_area	4f0681537d8217c4	ca449f5
+PaneSelection "an interactive open selects the page in the acting group; a quiet open sets the selection only of the browser's home groups, or Android's owner, that had none; no other group's selection or area changes"	src/app.rs#App::open_selections	46a8aa71e323f74e	ca449f5
+PaneSelection "an interactive open selects the page in the acting group; a quiet open sets the selection only of the browser's home groups, or Android's owner, that had none; no other group's selection or area changes"	src/app.rs#App::show_in_active	d8fa7a33b7238a32	ca449f5
+PaneSelection "an interactive open selects the page in the acting group; a quiet open sets the selection only of the browser's home groups, or Android's owner, that had none; no other group's selection or area changes"	src/state.rs#selection_after_open	d9dd0457d0366ba2	ca449f5
+PaneSelection "closing a page drops it from every group's selection, unless the page comes back for a save or reset restart"	src/state.rs#selection_after_close	13a48a5e10bae10a	ca449f5
+PaneSelection restart_keeps(selected_pane)	src/state.rs#SavedGroup::selected	6c19b8b2d6549430	ca449f5
+ProcessLayer	src/app.rs#App::exec_spawn	6bbf3b4c87b28a85	ca449f5
+ProcessLayer	src/app.rs#App::exec_stop	01c1085d84141b74	ca449f5
+ProcessLayer	src/browser.rs#Browser	aaba54981903f544	ca449f5
+ProcessLayer	src/browser.rs#Browser::into_parts	d321185e8bb77b64	ca449f5
+ProcessLayer	src/browser.rs#Browser::spawn	59d7befe7695890b	ca449f5
+ProcessLayer	src/browser.rs#LivePids	9d31002917e3d8e7	ca449f5
+ProcessLayer "a Browser dropped without being taken apart kills its group without waiting, deletes nothing and says so on stderr"	src/browser.rs#Browser::drop	cb6d75e0fa3fe371	ca449f5
+ProcessLayer "a Browser dropped without being taken apart kills its group without waiting, deletes nothing and says so on stderr"	src/browser.rs#kill_now	5adef4290bfdadaa	ca449f5
+ProcessLayer "a pid leaves the registry only after its child was reaped, so a pid in it cannot have been reused"	src/browser.rs#LivePids	9d31002917e3d8e7	ca449f5
+ProcessLayer "a pid leaves the registry only after its child was reaped, so a pid in it cannot have been reused"	src/browser.rs#reap_dead	9040d674ddd24b41	ca449f5
+ProcessLayer "a start before the browser's profile is in place first puts a set-aside profile.old back, or retries an owed migration rename; if that fails the browser is not started and nothing is deleted"	src/browser.rs#spawn_existing	b01e81856f493c89	ca449f5
+ProcessLayer "a start before the browser's profile is in place first puts a set-aside profile.old back, or retries an owed migration rename; if that fails the browser is not started and nothing is deleted"	src/browsers.rs#start_step	a29ec983ec75603e	ca449f5
+ProcessLayer "a stop deletes nothing; a browser's directory is removed only by its model's RemoveDir"	src/browser.rs#stop_in_background	ed27241c6e3da397	ca449f5
+ProcessLayer "a stop sends SIGTERM to Chromium's process group, waits up to 3 s for the leader, then SIGKILLs the group"	src/browser.rs#BROWSER_STOP_GRACE	46f2481e759aee74	ca449f5
+ProcessLayer "a stop sends SIGTERM to Chromium's process group, waits up to 3 s for the leader, then SIGKILLs the group"	src/browser.rs#terminate_child	f5e80ab20e3d6095	ca449f5
+ProcessLayer "a stop the user or a prune asks for runs on a worker thread; if no thread can be spawned the group is killed and reaped at once, never waited for"	src/browser.rs#stop_in_background	ed27241c6e3da397	ca449f5
+ProcessLayer "a stop the user or a prune asks for runs on a worker thread; if no thread can be spawned the group is killed and reaped at once, never waited for"	src/browser.rs#stop_without_thread	5180d026b5ef0205	ca449f5
+ProcessLayer "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"	src/browser.rs#orphan_candidates	d5dfe7da85b70269	ca449f5
+ProcessLayer "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"	src/browser.rs#reap_orphans	1e4fb234ec05985e	ca449f5
+ProcessLayer "an orphan counts only when its lock names this host and its command line names one of the browser's profile paths; orphans are ended at start-up within one shared grace"	src/browsers.rs#lock_owner	894ff130c60c073e	ca449f5
+ProcessLayer "the pane outlives its process: it is closed on the GTK thread only after the process has gone"	src/app.rs#App::exec_stop	01c1085d84141b74	ca449f5
+ProcessLayer "the pinned binary is used when it is on PATH, else the first candidate, and the name used is reported"	src/browser.rs#resolve_pinned_in	f84f483f8dddeda1	ca449f5
+ShutdownPath	src/app.rs#App::shutdown	1f2516e4e827a375	ca449f5
+ShutdownPath	src/browser.rs#remove_all_at_exit	d138055831270583	ca449f5
+ShutdownPath	src/browser.rs#stop_all_at_exit	e46f8274c14fc4a9	ca449f5
+ShutdownPath	src/browsers.rs#BrowserModel::quit	2b7454d40a8cc57a	ca449f5
+ShutdownPath "a copy running at exit is abandoned; its browser is persistent by then and kept, and either the old or the new version of its target is intact"	src/browsers.rs#swap_copy_by	aace647c6eb2ecb5	ca449f5
+ShutdownPath "a restart for a new binary is the ordinary shutdown followed by an exec in place, so browsers come back as after any exit"	src/restart.rs#exec_if_requested	b59453e10bf70885	ca449f5
+ShutdownPath "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"	src/browser.rs#ExitRemoval	dde9aa28a6d13b5f	ca449f5
+ShutdownPath "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"	src/browser.rs#remove_all_at_exit	d138055831270583	ca449f5
+ShutdownPath "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"	src/browser.rs#stop_all_at_exit	e46f8274c14fc4a9	ca449f5
+ShutdownPath "the exit stops every process with one shared deadline, also those a stop worker holds, and removes only the directories of ephemeral and doomed browsers, renamed to trash before any delete, each with the old directory it still owes its migration"	src/browsers.rs#BrowserModel::quit	2b7454d40a8cc57a	ca449f5
+ShutdownPath "the exit takes at most 5 s in all, the stop grace included; what it could not delete is left as trash for the next start's sweep"	src/browser.rs#EXIT_BUDGET	cc6e0089deded345	ca449f5
+ShutdownPath "the state file is written before any browser is stopped"	src/app.rs#App::shutdown	1f2516e4e827a375	ca449f5
+StartupMaintenance	src/app.rs#App::restore_or_fresh	54bd120067ee7a2e	ca449f5
+StartupMaintenance	src/app.rs#App::start_browser_maintenance	8e9fbd4242105f8f	ca449f5
+StartupMaintenance	src/browser.rs#run_migration	4346d2ffa5fa930d	ca449f5
+StartupMaintenance	src/browser.rs#run_sweep	b8f06240ad28e0f3	ca449f5
+StartupMaintenance	src/browsers.rs#plan_links	4bcff8168820720d	ca449f5
+StartupMaintenance	src/browsers.rs#plan_migration	71458c271bb22e39	ca449f5
+StartupMaintenance	src/browsers.rs#plan_sweep	2fa43aea5dd5bcc7	ca449f5
+StartupMaintenance	src/browsers.rs#scan	f405a73b32f594b6	ca449f5
+StartupMaintenance	src/browsers.rs#startup_models	2ea735433050391b	ca449f5
+StartupMaintenance "a link to a missing, unreadable or model-less browser is cleared; links shared by several groups are kept; nothing is deleted for a link"	src/browsers.rs#effective_links	40bdeb5c9af2fb03	ca449f5
+StartupMaintenance "a link to a missing, unreadable or model-less browser is cleared; links shared by several groups are kept; nothing is deleted for a link"	src/browsers.rs#plan_links	4bcff8168820720d	ca449f5
+StartupMaintenance "an ephemeral directory is removed only after its executor re-read the meta and found it ephemeral and naming that directory"	src/browser.rs#run_sweep	b8f06240ad28e0f3	ca449f5
+StartupMaintenance "orphans are reaped, the migration and the sweep run before any spawn; a start asked for earlier is queued until maintenance is done"	src/app.rs#App::start_browser_maintenance	8e9fbd4242105f8f	ca449f5
+StartupMaintenance "orphans are reaped, the migration and the sweep run before any spawn; a start asked for earlier is queued until maintenance is done"	src/browsers.rs#spawn_gate	eeebe9310dae6b39	ca449f5
+StartupMaintenance "the migration writes every meta first, then the links in one state write, then the renames; a crash or failure at any point is finished by the next start, and nothing is deleted"	src/browser.rs#run_migration	4346d2ffa5fa930d	ca449f5
+StartupMaintenance "the migration writes every meta first, then the links in one state write, then the renames; a crash or failure at any point is finished by the next start, and nothing is deleted"	src/browsers.rs#plan_migration	71458c271bb22e39	ca449f5
+StartupMaintenance "the sweep reads each directory's meta, never state.json: it removes trash, copy temporaries and the directories of ephemeral browsers, puts a lone .old back, and leaves unknown and unreadable metas wholly alone"	src/browser.rs#run_sweep	b8f06240ad28e0f3	ca449f5
+StartupMaintenance "the sweep reads each directory's meta, never state.json: it removes trash, copy temporaries and the directories of ephemeral browsers, puts a lone .old back, and leaves unknown and unreadable metas wholly alone"	src/browsers.rs#plan_sweep	2fa43aea5dd5bcc7	ca449f5
+StartupMaintenance "unknown persistence kinds and unreadable metas are reported together in one notice and get no model"	src/browsers.rs#startup_models	2ea735433050391b	ca449f5
+StateFile	src/app.rs#App::save_state	4335cde9726b9b69	ca449f5
+StateFile	src/app.rs#browser_open_desired	db6f39401d2deb9d	ca449f5
+StateFile	src/state.rs#SavedGroup	ba79e4cc7c278dad	ca449f5
+StateFile	src/state.rs#SavedState	a849538e3110ae9d	ca449f5
+StateFile	src/state.rs#load	cf19aba0e8829678	ca449f5
+StateFile	src/state.rs#open_browsers	1adfaad77d0b68ca	ca449f5
+StateFile	src/state.rs#restore_starts	33764288223f1640	ca449f5
+StateFile	src/state.rs#save	bcade1f62c676afa	ca449f5
+StateFile "each group's selected pane is written as Android or a browser uuid; android_front is read from older files and no longer written"	src/state.rs#SavedGroup::android_front	ef0700202cee198d	ca449f5
+StateFile "each group's selected pane is written as Android or a browser uuid; android_front is read from older files and no longer written"	src/state.rs#SavedGroup::selected	6c19b8b2d6549430	ca449f5
+StateFile "state.json holds no browser list of its own: per group only the home's uuid and whether it wants to run, globally the browsers that want to run in strip order"	src/state.rs#SavedGroup::browser	025a5e9fa327c15b	ca449f5
+StateFile "state.json holds no browser list of its own: per group only the home's uuid and whether it wants to run, globally the browsers that want to run in strip order"	src/state.rs#SavedState::open_browsers	7eacb87b76f558ce	ca449f5
+StateFile "the restore starts each listed browser that has a model, in order, then each group's home that ran and is not covered, a shared home once; a file without the list restores the homes only"	src/state.rs#restore_starts	33764288223f1640	ca449f5
+StateFile "the split is written globally and into every group, so an older version keeps the width"	src/state.rs#saved_split	c0bdd535cb733eda	ca449f5
+StateFile "the state file is written atomically and a corrupt or missing one loads as defaults, which costs no browser"	src/state.rs#load	cf19aba0e8829678	ca449f5
+StateFile "the state file is written atomically and a corrupt or missing one loads as defaults, which costs no browser"	src/state.rs#save	bcade1f62c676afa	ca449f5
+StateFile "whether a home should run is derived at save time from its model, so it stays true through a save or reset restart and a start still queued"	src/app.rs#browser_open_desired	db6f39401d2deb9d	ca449f5
+decision PBP-BINARY-PIN	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-CDP-TIMEOUT	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-CLEAN-STOP	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-EXHAUSTIVE	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-EXIT-BUDGET	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-META-TRUTH	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-MIGRATION	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-NO-AUTO-DELETE	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-ORPHANS	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-SAVE-PERSISTS	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-STABLE-PORT	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-TAB-GONE	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision PBP-UNKNOWN-META	docs/superpowers/specs/2026-12-02-persistent-browser-profiles-design.md	e7a8d538c833028f	ca449f5
+decision SB-AGENTS	docs/superpowers/specs/2026-12-02-shared-browsers-design.md	0b71cec5413b8f09	ca449f5
+decision SB-AREA	docs/superpowers/specs/2026-12-02-shared-browsers-design.md	0b71cec5413b8f09	ca449f5
+decision SB-EPHEMERAL	docs/superpowers/specs/2026-12-02-shared-browsers-design.md	0b71cec5413b8f09	ca449f5
+decision SB-OWNERSHIP	docs/superpowers/specs/2026-12-02-shared-browsers-design.md	0b71cec5413b8f09	ca449f5
+decision SB-SNAPSHOT	docs/superpowers/specs/2026-12-02-shared-browsers-design.md	0b71cec5413b8f09	ca449f5
+decision SB-STRIP	docs/superpowers/specs/2026-12-02-shared-browsers-design.md	0b71cec5413b8f09	ca449f5
+decision SB-UNIT	docs/superpowers/specs/2026-12-02-shared-browsers-design.md	0b71cec5413b8f09	ca449f5
+decision SBT-D1	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D10	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D11	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D12	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D13	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D14	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D15	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D2	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D3	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D4	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D5	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D6	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D7	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D8	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-D9	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-NO-FOCUS	CLAUDE.md	cd0e366f361e5ce3	ca449f5
+decision SBT-NO-FOCUS	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+decision SBT-ONE-HOST	docs/superpowers/specs/2026-12-11-shared-browser-tabs-design.md	a6d8b280f6c72213	ca449f5
+rule a_cli_start_steals_nothing	src/app.rs#App::open_browser	6e4676a82ccb37ad	ca449f5
+rule a_cli_start_steals_nothing	src/app.rs#App::open_named_browser	e8f5ecff0895e330	ca449f5
+rule a_cli_start_steals_nothing	src/state.rs#quiet_open_visible	35dda79057081eef	ca449f5
+rule meta_is_the_browsers_truth	src/browsers.rs#plan_sweep	2fa43aea5dd5bcc7	ca449f5
+rule meta_is_the_browsers_truth	src/browsers.rs#startup_models	2ea735433050391b	ca449f5
+rule no_automatic_deletion	src/browsers.rs#BrowserModel::on_delete	0f1f9bbba4d953b0	ca449f5
+rule no_automatic_deletion	src/browsers.rs#BrowserModel::quit	2b7454d40a8cc57a	ca449f5
+rule no_automatic_deletion	src/browsers.rs#plan_sweep	2fa43aea5dd5bcc7	ca449f5
+rule no_group_owns_a_browser	src/state.rs#home_groups	3a7059dfe9f9bd67	ca449f5
+rule no_group_owns_a_browser	src/state.rs#in_use_elsewhere	314b0ba873ad1bdd	ca449f5
+rule no_group_owns_a_browser	src/state.rs#origin_removals	dd9ca70f78ce0d18	ca449f5
+rule the_lifecycle_fence	src/browsers.rs#lifecycle_violations	a05680e6df864f67	ca449f5
