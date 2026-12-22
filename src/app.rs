@@ -10212,21 +10212,31 @@ fn run_tagger_within(argv: &[String], prompt: &str, timeout: Duration) -> Result
             .max(Duration::from_secs(1))
     };
     // A child that exited before reading the whole prompt broke the
-    // writer's pipe; that is only worth reporting when it also failed.
-    if let Some(rx) = written
-        && let Ok(Err(err)) = rx.recv_timeout(remaining())
-        && !status.success()
-    {
-        return Err(format!("writing the prompt: {err}"));
-    }
+    // writer's pipe; that is only worth reporting when it also failed, and
+    // then as an addition to its exit status, which is the cause.
+    let unread = written
+        .and_then(|rx| rx.recv_timeout(remaining()).ok())
+        .and_then(Result::err);
     let Ok(out) = answer.recv_timeout(remaining()) else {
         return Err("the tagger's output did not close".to_string());
     };
     if status.success() {
         Ok(out)
     } else {
-        Err(format!("exited with {status}: {}", out.trim()))
+        Err(tagger_failure(&status.to_string(), &out, unread.as_ref()))
     }
+}
+
+/// The message for a tagger that exited with a failure status: the status
+/// and what it printed, then, if its stdin broke before the whole prompt was
+/// written, that as an addition. Never the write error alone, which hides
+/// the cause.
+fn tagger_failure(status: &str, out: &str, unread: Option<&std::io::Error>) -> String {
+    let mut message = format!("exited with {status}: {}", out.trim());
+    if let Some(err) = unread {
+        message.push_str(&format!(" (it did not read the prompt: {err})"));
+    }
+    message
 }
 
 #[cfg(test)]
@@ -10522,17 +10532,30 @@ mod tests {
     }
 
     #[test]
+    fn a_tagger_that_closed_stdin_and_then_failed_is_reported_by_its_status() {
+        // Deterministic ordering: the child closes stdin at once, so the long
+        // prompt's write breaks its pipe while the child is still alive, and
+        // only afterwards does it exit with a failure.
+        let prompt = "x".repeat(300_000);
+        let result = run_tagger_within(
+            &sh("exec 0<&-; sleep 1; exit 3"),
+            &prompt,
+            Duration::from_secs(20),
+        )
+        .unwrap_err();
+        assert!(result.starts_with("exited with"), "{result}");
+        assert!(result.contains("did not read the prompt"), "{result}");
+    }
+
+    #[test]
     fn a_failing_tagger_reports_its_status_and_a_prompt_it_did_not_read() {
         let result = run_tagger_within(&sh("exit 3"), "p", Duration::from_secs(5)).unwrap_err();
         assert!(result.starts_with("exited with"), "{result}");
-        // A child that quit without reading a long prompt: the broken pipe
+        // A child that quit without reading a long prompt: its exit status
         // is the reported failure.
         let prompt = "x".repeat(300_000);
         let result = run_tagger_within(&sh("exit 3"), &prompt, Duration::from_secs(5)).unwrap_err();
-        assert!(
-            result.starts_with("writing the prompt") || result.starts_with("exited with"),
-            "{result}"
-        );
+        assert!(result.starts_with("exited with"), "{result}");
         // ...and one that succeeded without reading it all is still a
         // success: the answer is what counts.
         let ok = run_tagger_within(&sh("echo done"), &prompt, Duration::from_secs(5)).unwrap();
