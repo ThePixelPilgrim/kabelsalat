@@ -944,6 +944,29 @@ pub fn browser_key_step(facts: BrowserKeyFacts) -> BrowserKeyStep {
     }
 }
 
+/// What the split does with the global pane host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostStep {
+    /// Make the host the split's end child.
+    Attach,
+    /// Take it out of the split; its pages keep running, unmapped.
+    Detach,
+    /// Leave it as it is.
+    Keep,
+}
+
+/// Whether the host is to be the split's end child: exactly while the host
+/// has a page and the active group's area (`active_visible`, `None` without
+/// an active group) is visible; `attached` is how it is now. Pure.
+pub fn host_step(attached: bool, has_page: bool, active_visible: Option<bool>) -> HostStep {
+    let want = has_page && active_visible == Some(true);
+    match (attached, want) {
+        (false, true) => HostStep::Attach,
+        (true, false) => HostStep::Detach,
+        (true, true) | (false, false) => HostStep::Keep,
+    }
+}
+
 /// One step of the app's shutdown, which `App::shutdown` runs in the order
 /// of [`shutdown_plan`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2801,6 +2824,24 @@ mod tests {
             ..key_facts()
         };
         assert_eq!(browser_key_step(queued), BrowserKeyStep::Start);
+    }
+
+    #[test]
+    fn the_host_is_attached_exactly_while_it_has_a_page_and_the_active_area_is_visible() {
+        for attached in [false, true] {
+            for has_page in [false, true] {
+                for active_visible in [None, Some(false), Some(true)] {
+                    let want = has_page && active_visible == Some(true);
+                    let step = host_step(attached, has_page, active_visible);
+                    let expected = match (attached, want) {
+                        (false, true) => HostStep::Attach,
+                        (true, false) => HostStep::Detach,
+                        _ => HostStep::Keep,
+                    };
+                    assert_eq!(step, expected, "{attached} {has_page} {active_visible:?}");
+                }
+            }
+        }
     }
 
     #[test]

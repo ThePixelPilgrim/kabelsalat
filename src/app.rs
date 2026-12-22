@@ -35,7 +35,7 @@ use crate::remote::{self, HostState, RemoteError};
 use crate::remote_worker::{self, RemoteEvent, RemoteWorker, SshRunner};
 use crate::restart;
 use crate::state::{
-    self, AgentKind, AgentSession, BrowserKeyStep, PaneKind, PendingStart, RestoreStart,
+    self, AgentKind, AgentSession, BrowserKeyStep, HostStep, PaneKind, PendingStart, RestoreStart,
     SavedGroup, SavedState, SavedTab, ShutdownStep, SidebarOrder, StartAsker,
 };
 use crate::tmuxctl::{self, LingerStatus, SessionInfo, TmuxAvailability, TmuxCtl, TmuxError};
@@ -4490,21 +4490,27 @@ impl App {
         let active = self
             .active_group()
             .and_then(|id| self.groups.iter().find(|g| g.id == id));
-        let want = !self.panes.is_empty() && active.is_some_and(|g| g.panes_visible);
-        if self.host_attached != want {
-            if self.host_attached {
+        let step = state::host_step(
+            self.host_attached,
+            !self.panes.is_empty(),
+            active.map(|g| g.panes_visible),
+        );
+        match step {
+            HostStep::Detach => {
                 let split = self.browser_paned.position() as f64;
                 if split > 0.0 {
                     self.browser_split = split;
                 }
                 self.host_attached = false;
                 self.browser_paned.set_end_child(gtk::Widget::NONE);
-            } else {
+            }
+            HostStep::Attach => {
                 let widget: gtk::Widget = self.panes.root.clone().upcast();
                 self.browser_paned.set_end_child(Some(&widget));
                 self.host_attached = true;
                 self.apply_browser_split(self.browser_split as i32, widget);
             }
+            HostStep::Keep => {}
         }
         // The active group's page, attached or not, so showing the area
         // lands on the right tab without a flash of another one. None (an
