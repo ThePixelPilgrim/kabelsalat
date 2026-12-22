@@ -3245,7 +3245,7 @@ impl App {
                 android: None,
                 // Restored as "wanted"; the actual pane comes up later, one
                 // group at a time, in start_browser_maintenance().
-                panes_visible: group.browser_open,
+                panes_visible: group.area_was_visible(),
                 selected: None,
                 default_url: group.default_url.clone(),
                 host: group.host.clone(),
@@ -3416,7 +3416,7 @@ impl App {
         let restored_open: Vec<usize> = saved
             .groups
             .iter()
-            .filter(|g| g.browser_open)
+            .filter(|g| g.area_was_visible())
             .map(|g| g.id)
             .collect();
         self.start_browser_maintenance(&scan, starts, &restored_open);
@@ -3485,6 +3485,9 @@ impl App {
                 // Read from 0.9.0 files, never written: `selected` says it.
                 android_front: false,
                 selected: g.selected.clone(),
+                // What the area shows, whichever page: `browser_open` only
+                // says the home should run.
+                area_visible: Some(g.panes_visible),
                 browser: g.browser_uuid.clone(),
             })
             .collect();
@@ -5955,7 +5958,7 @@ impl App {
             let _ = self.input.send(Msg::BrowserMaintenanceDone);
         }
 
-        let mut pending: Vec<PendingStart> = starts
+        let pending: Vec<PendingStart> = starts
             .into_iter()
             .filter_map(|start| match start {
                 RestoreStart::Browser(uuid) => Some(PendingStart::Browser(uuid)),
@@ -5968,21 +5971,33 @@ impl App {
             })
             .collect();
         let active = self.active_group();
-        // The browser the user can actually see becomes usable first.
-        let active_group = self.groups.iter().find(|g| Some(g.id) == active);
-        pending
-            .sort_by_key(|start| !active_group.is_some_and(|g| self.start_serves(start, g, false)));
-        // Only the active group's browser is shown, and only if one comes
-        // for it; the rest come back hidden and announce themselves with the
-        // header-bar icon.
-        let shown = active_group.filter(|g| {
-            pending
+        // The page the active group shows becomes usable first, and only the
+        // active group's area shows again, when it was visible and that page
+        // comes back (`state::restore_for_active`); the rest come back
+        // hidden and announce themselves with the header-bar icon.
+        let restoring =
+            self.groups
                 .iter()
-                .any(|start| self.start_serves(start, g, false))
-        });
-        let shown = shown.map(|g| g.id);
+                .find(|g| Some(g.id) == active)
+                .map(|g| state::RestoringGroup {
+                    id: g.id,
+                    home: g.browser_uuid.as_deref(),
+                    selected: g.selected.as_ref(),
+                    was_visible: restored_open.contains(&g.id),
+                    android_comes: self.pending_android_restore == Some(g.id),
+                });
+        let start_home = |start: &PendingStart| match start {
+            PendingStart::Home(id) => self
+                .groups
+                .iter()
+                .find(|g| g.id == *id)
+                .and_then(|g| g.browser_uuid.as_deref()),
+            PendingStart::Browser(_) | PendingStart::New { .. } => None,
+        };
+        let (pending, shown) = state::restore_for_active(pending, start_home, restoring);
+        let shown = active.filter(|_| shown);
         for group in self.groups.iter_mut() {
-            group.panes_visible = Some(group.id) == shown && restored_open.contains(&group.id);
+            group.panes_visible = Some(group.id) == shown;
         }
         for start in pending {
             queue_browser_spawn(&mut self.pending_browser_restore, start);

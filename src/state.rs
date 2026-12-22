@@ -34,10 +34,11 @@ pub struct SavedGroup {
     pub id: usize,
     pub name: String, // empty = unnamed, no header shown
     pub palette: usize,
-    /// Whether this group had a browser pane when the app last exited. Restored
+    /// Whether this group's home browser should run (it wanted to run at the
+    /// save, or its start was queued): the restore starts it. Restored
     /// browsers are spawned fresh; Chromium restores its own session from the
-    /// profile directory. `serde(default)` so older state files load with
-    /// `false` (no browser).
+    /// profile directory. Whether the area was visible is `area_visible`.
+    /// `serde(default)` so older state files load with `false` (no browser).
     #[serde(default)]
     pub browser_open: bool,
     /// Divider position of the terminal/browser split, in pixels.
@@ -81,6 +82,12 @@ pub struct SavedGroup {
     /// older state files load with none.
     #[serde(default)]
     pub selected: Option<PaneKind>,
+    /// Whether this group's pane area was visible at the save, whichever
+    /// page it showed. `None` in files written before it was saved: there
+    /// `browser_open` stands in, which said whether the home was open
+    /// (see [`SavedGroup::area_was_visible`]). `serde(default)`.
+    #[serde(default)]
+    pub area_visible: Option<bool>,
     /// The uuid of the browser this group shows, a directory under
     /// `<state_dir>/browser-profiles/`. `None` = no browser linked yet.
     /// `serde(default)` so older state files load unlinked.
@@ -108,6 +115,7 @@ impl SavedGroup {
             overview_mode: false,
             android_front: false,
             selected: None,
+            area_visible: None,
             browser: None,
         }
     }
@@ -118,6 +126,12 @@ impl SavedGroup {
         self.selected
             .clone()
             .or_else(|| self.android_front.then_some(PaneKind::Android))
+    }
+
+    /// Whether the pane area was visible at the save: `area_visible`, else
+    /// (an older file) `browser_open`. Pure.
+    pub fn area_was_visible(&self) -> bool {
+        self.area_visible.unwrap_or(self.browser_open)
     }
 }
 
@@ -1116,6 +1130,60 @@ pub fn restored_selection(
     group.saved_selection().filter(comes_back)
 }
 
+/// The active group as the start-up restore sees it, after its saved
+/// selection was restored ([`restored_selection`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RestoringGroup<'a> {
+    pub id: usize,
+    pub home: Option<&'a str>,
+    pub selected: Option<&'a PaneKind>,
+    /// [`SavedGroup::area_was_visible`].
+    pub was_visible: bool,
+    /// Its Android comes back ([`android_restore_target`]).
+    pub android_comes: bool,
+}
+
+/// The start-up restore for the active group: the queue in the order it
+/// runs, and whether the group's area shows. The start that brings up the
+/// page the group shows comes first — its selection, else its home — then
+/// those of its home, then the rest, each in queue order. The area shows
+/// when it was visible at the save and the page it shows comes back: a
+/// start serves its selection or home (`start_serves`), or its Android
+/// comes back while Android is selected. Every other group's area comes
+/// back hidden. Reorders, never adds a start. `start_home` is the home of
+/// a `Home` start's group. Pure.
+pub fn restore_for_active<'a>(
+    pending: Vec<PendingStart>,
+    start_home: impl Fn(&PendingStart) -> Option<&'a str>,
+    active: Option<RestoringGroup>,
+) -> (Vec<PendingStart>, bool) {
+    let Some(group) = active else {
+        return (pending, false);
+    };
+    let serves_home =
+        |start: &PendingStart| start_serves(start, start_home(start), group.id, group.home, None);
+    // The browser the group shows: its selection, else its home; none
+    // while Android is selected.
+    let shows = match group.selected {
+        Some(PaneKind::Browser(uuid)) => Some(uuid.as_str()),
+        Some(PaneKind::Android) => None,
+        None => group.home,
+    };
+    let brings_shown = |start: &PendingStart| {
+        let brought = match start {
+            PendingStart::Home(_) => start_home(start),
+            PendingStart::Browser(uuid) | PendingStart::New { uuid, .. } => Some(uuid.as_str()),
+        };
+        shows.is_some_and(|shows| brought == Some(shows))
+            || (group.selected.is_none() && serves_home(start))
+    };
+    let mut pending = pending;
+    pending.sort_by_key(|start| (!brings_shown(start), !serves_home(start)));
+    let android_shown = group.selected == Some(&PaneKind::Android) && group.android_comes;
+    let shown = group.was_visible && (android_shown || pending.iter().any(brings_shown));
+    (pending, shown)
+}
+
 /// A browser start waiting for start-up maintenance: the start-up restore's
 /// and those asked for before maintenance was done.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -1359,6 +1427,7 @@ mod tests {
                     overview_mode: false,
                     android_front: false,
                     selected: None,
+                    area_visible: None,
                     browser: None,
                 },
                 SavedGroup {
@@ -1374,6 +1443,7 @@ mod tests {
                     overview_mode: false,
                     android_front: false,
                     selected: Some(PaneKind::Android),
+                    area_visible: None,
                     browser: None,
                 },
             ],
@@ -2318,6 +2388,7 @@ mod tests {
             overview_mode: false,
             android_front: false,
             selected: None,
+            area_visible: None,
             browser: None,
         });
         // aaa/bbb/ccc are plain shells. Add a resumable claude, a claude that
@@ -2766,6 +2837,99 @@ mod tests {
             restored_selection(&saved, &saved.groups[0], &starts, has_model, None),
             browser("h")
         );
+    }
+
+    #[test]
+    fn the_area_visibility_is_saved_and_an_older_file_reads_browser_open() {
+        let mut group = SavedGroup::new(1, String::new(), 0);
+        // An older file: the home's flag stands in.
+        assert!(!group.area_was_visible());
+        group.browser_open = true;
+        assert!(group.area_was_visible());
+        // A newer one says it, whatever the home did.
+        group.area_visible = Some(false);
+        assert!(!group.area_was_visible());
+        group.browser_open = false;
+        group.area_visible = Some(true);
+        assert!(group.area_was_visible());
+        let json = serde_json::to_string(&group).unwrap();
+        let back: SavedGroup = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.area_visible, Some(true));
+        let old: SavedGroup =
+            serde_json::from_str(r#"{"id": 1, "name": "", "palette": 0, "browser_open": true}"#)
+                .unwrap();
+        assert_eq!(old.area_visible, None);
+        assert!(old.area_was_visible());
+    }
+
+    /// The active group 1, home "h", as the restore sees it.
+    fn restoring(
+        selected: Option<&PaneKind>,
+        was_visible: bool,
+        android_comes: bool,
+    ) -> RestoringGroup<'_> {
+        RestoringGroup {
+            id: 1,
+            home: Some("h"),
+            selected,
+            was_visible,
+            android_comes,
+        }
+    }
+
+    #[test]
+    fn the_active_groups_selected_page_is_restored_first_and_shown() {
+        // The group showed browser "x", not its home "h".
+        let x = PaneKind::Browser("x".into());
+        let pending = vec![
+            PendingStart::Browser("y".into()),
+            PendingStart::Home(1),
+            PendingStart::Browser("x".into()),
+        ];
+        let home_of = |start: &PendingStart| match start {
+            PendingStart::Home(1) => Some("h"),
+            _ => None,
+        };
+        let run =
+            |pending: &[PendingStart], group| restore_for_active(pending.to_vec(), home_of, group);
+        let (order, shown) = run(&pending, Some(restoring(Some(&x), true, false)));
+        assert_eq!(
+            order,
+            vec![
+                PendingStart::Browser("x".into()),
+                PendingStart::Home(1),
+                PendingStart::Browser("y".into()),
+            ]
+        );
+        assert!(shown);
+        // Only "x" comes back, the home was stopped: still shown.
+        let only_x = [
+            PendingStart::Browser("y".into()),
+            PendingStart::Browser("x".into()),
+        ];
+        let (order, shown) = run(&only_x, Some(restoring(Some(&x), true, false)));
+        assert_eq!(order[0], PendingStart::Browser("x".into()));
+        assert!(shown);
+        // Hidden at the save: comes back hidden.
+        assert!(!run(&pending, Some(restoring(Some(&x), false, false))).1);
+        // No selection: the home, as before.
+        let (order, shown) = run(&pending, Some(restoring(None, true, false)));
+        assert_eq!(order[0], PendingStart::Home(1));
+        assert!(shown);
+        // Nothing for the group comes back: hidden; no active group: as is.
+        let other = [PendingStart::Browser("y".into())];
+        assert!(!run(&other, Some(restoring(None, true, false))).1);
+        assert_eq!(run(&other, None), (other.to_vec(), false));
+    }
+
+    #[test]
+    fn an_active_group_that_showed_android_shows_it_again() {
+        let android = PaneKind::Android;
+        let other = vec![PendingStart::Browser("y".into())];
+        let run = |group| restore_for_active(other.clone(), |_: &PendingStart| None, Some(group));
+        assert!(run(restoring(Some(&android), true, true)).1);
+        assert!(!run(restoring(Some(&android), false, true)).1);
+        assert!(!run(restoring(Some(&android), true, false)).1);
     }
 
     #[test]

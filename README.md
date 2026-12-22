@@ -428,8 +428,10 @@ owns it); otherwise the group shows its home again.
 - **At start-up** the persistent browsers that were open at exit come back in
   their old strip order (the active group's first), together with the homes
   of the groups that had their home open (an ephemeral home comes back as a
-  new browser; other ephemeral browsers do not come back); only the active
-  group's area is shown.
+  new browser; other ephemeral browsers do not come back). The active group's
+  area is shown again if it was shown at exit and the tab it showed comes
+  back, and that tab's browser starts first; every other group's area comes
+  back hidden.
 
 ### Persistent browser profiles
 

@@ -530,10 +530,11 @@ pub fn tab_title(name: &str, uuid: &str, home: bool) -> String;
 - `pending_browser_restore: Vec<usize>` becomes `Vec<PendingStart>`
   (`PendingStart { Home(usize), Browser(String) }`).
   - `queue_browser_spawn` / `cancel_queued_spawn` take a `PendingStart`.
-  - The maintenance gate, the order (active group's home first) and the
-    one-per-idle restore are kept.
-- At start-up, only the active group's area may be visible (its
-  `browser_open`), as today. A group's saved selection (`SavedGroup.selected`,
+  - The maintenance gate, the order (the page the active group shows
+    first, note 35) and the one-per-idle restore are kept.
+- At start-up, only the active group's area may be visible: when it was
+  visible at the save (`SavedGroup.area_visible`, older files
+  `browser_open`) and the page it shows comes back (note 35). A group's saved selection (`SavedGroup.selected`,
   decision 9) is applied at start-up only when its page comes back with the
   restore (`state::restored_selection`); every other selection starts empty
   and resolves to the home.
@@ -1168,8 +1169,9 @@ by name.
     settles every area (`settle_areas`) while nothing is queued and hides a
     restored, still-empty one. `start_browser_maintenance` therefore sets
     every area's visibility itself: visible exactly for the active group
-    when it was saved `browser_open` and a start for it is queued, hidden
-    for every other group. The saved open groups are passed in; a group
+    when it was saved visible and the page it shows comes back (note 35;
+    first written as "saved `browser_open` and a start for its home is
+    queued"), hidden for every other group. The saved open groups are passed in; a group
     saved closed stays hidden even when a listed browser serves it.
 30. **The poll hint quotes its selector.** `cli::shell_quote` leaves a
     selector of ASCII letters, digits and `-_./:,+@%=` alone and puts
@@ -1229,5 +1231,20 @@ width and the front pane kept in `state.json`).
     exists. When that group is removed while it waits, it is cancelled
     unless a remaining group has selected it (`state::cancelled_by_prune`,
     the rule `origin_removals` applies to a browser with a model); one kept
-    that way is created without an origin. The menus stay insensitive before maintenance, as
-    for Start.
+    that way is created without an origin. The menus stay insensitive
+    before maintenance, as for Start.
+35. **The active group's area comes back as it was shown.**
+    `SavedGroup.area_visible` (`Option<bool>`, `serde(default)`) records
+    whether the area was visible at the save, whichever page it showed;
+    `browser_open` keeps saying whether the home should run. A file
+    without it reads `browser_open` instead (`area_was_visible`), so older
+    files restore as before. `state::restore_for_active` orders the
+    restore queue so the start that brings up the page the active group
+    shows (its restored selection, else its home) runs first, then its
+    home's, then the rest; and shows the active group's area when it was
+    visible and that page comes back (a start serves it, or its Android
+    comes back while Android is selected). It only reorders: what starts
+    is still `restore_starts`'s, and every other group comes back hidden.
+    This amends note 29 and the restore section, which keyed both on the
+    home alone, so a group that showed Android or another browser with
+    its home stopped came back hidden.
